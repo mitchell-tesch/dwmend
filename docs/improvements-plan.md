@@ -4,9 +4,9 @@ Handoff from the review and bug-fix session of 2026-12-03, for continuing in a f
 
 ## 1. Where things stand
 
-**Code state:** `main` at `505ae4e`, plus uncommitted bug-fix work (39 files). Commit it before starting new work, so each improvement lands as its own reviewable change.
+**Code state:** the bug-fix work (39 files) is committed as `f3b6e26` on `main`, on top of `505ae4e`. Each improvement since then lands as its own commit.
 
-That uncommitted work fixes the ten bugs from the review and the problems found while fixing them:
+That commit fixes the ten bugs from the review and the problems found while fixing them:
 
 | Area | What changed |
 |---|---|
@@ -82,16 +82,18 @@ cargo build --workspace --release   # quit the daemon first: Windows locks the r
 - PowerShell passes `$null` to a P/Invoke `string` parameter as `""`. To find DWMend's windows, use `EnumWindows` filtered by process rather than `FindWindowW(class, $null)`.
 - Don't run cargo in the same parallel batch as file edits.
 
-## 3. Decisions to make first
+## 3. Decisions
 
-| # | Decision | Options | Recommendation |
+Settled on 2026-12-04, after rechecking crate versions, action versions and WiX's status that day. Every recommendation was accepted.
+
+| # | Decision | Options | Decided |
 |---|---|---|---|
-| D1 | Minimum Rust version | Stay at 1.85, which blocks notify 8.2.2 and later. Or move to 1.88, 1.91 (needed for notify 9) or 1.95 (needed for parking_lot 0.13). | 1.91, and actually enforce it (Q3). Releases already build on current stable. |
-| D2 | Keybinding layering (#16) | Keep the user's table replacing the defaults, or layer it over them. | Layer it, with `"none"` to unbind and a `$mod` variable. This also removes the "empty table drops every hotkey" hazard. |
-| D3 | IPC contract (#18) | Fire-and-forget (today), replying with the real result, or that plus an event stream. | Real results on the same `v1` pipe (an additive change), plus a `subscribe` request for an event stream. |
-| D4 | Focus border tracking (N1) | Hide it during a drag (today), or follow the focused window's location events. | Follow location events for the focused window only. That also covers maximise, Win+Arrow and FancyZones. |
-| D5 | Fullscreen policy (#13) | What counts as fullscreen, and what to hide. | A window that covers its monitor and has no caption leaves the layout, and the bar and border hide on that monitor. Add a `toggle_fullscreen` action. |
-| D6 | Installer | WiX v3 (unsupported since February 2025), WiX v7 (requires accepting its Open Source Maintenance Fee terms), or something else. | WiX v7 via `wix convert` and `wix build`. Consider winget and Scoop packages too. |
+| D1 | Minimum Rust version | Stay at 1.85, which blocks notify 8.2.2 and later. Or move to 1.88, 1.91 (needed for notify 9) or 1.95 (needed for parking_lot 0.13). | **1.91**, enforced through Q3. Releases already build on current stable (1.100.1 on 2026-12-04). |
+| D2 | Keybinding layering (#16) | Keep the user's table replacing the defaults, or layer it over them. | **Layer it**, with `"none"` to unbind and a `$mod` variable. This also removes the "empty table drops every hotkey" hazard. |
+| D3 | IPC contract (#18) | Fire-and-forget (today), replying with the real result, or that plus an event stream. | **Real results** on the same `v1` pipe (an additive change), **plus a `subscribe`** request for an event stream. |
+| D4 | Focus border tracking (N1) | Hide it during a drag (today), or follow the focused window's location events. | **Follow location events for the focused window only.** That also covers maximise, Win+Arrow and FancyZones. |
+| D5 | Fullscreen policy (#13) | What counts as fullscreen, and what to hide. | **A window that covers its monitor and has no caption** leaves the layout (keeping its slot), and the bar and border hide on that monitor. Add a `toggle_fullscreen` action. No `SHQueryUserNotificationState` check for now. |
+| D6 | Installer | WiX v3 (no fixes since 2025-02-06), WiX v6 (security fixes until 2027-02-05), WiX v7, or something else. | **WiX v7** via `wix convert` and `wix build`, **plus winget and Scoop** manifests. The OSMF fee only applies to organisations with more than $10k annual revenue. WiX v7 enforces EULA acceptance, so CI must pass `-acceptEula wix7`. |
 
 ## 4. Quick wins
 
@@ -223,13 +225,13 @@ Fix:
 
 ### E. Dependencies
 
-From the review; recheck versions on the day.
+From the review; rechecked on 2026-12-04 with no changes except the notes below.
 
 | Update | Verdict | Notes |
 |---|---|---|
 | `cargo update` | Do now (Q1) | The fixes listed in Q1. notify 8.2.2 needs Rust 1.88. |
-| notify 9 | Adopt if D1 is 1.91 | Our usage is API-compatible. It drops idle polling, uses larger buffers and surfaces watch errors. Retest hot reload live, including a half-written save. |
-| windows 0.101 | Optional | Built from the same API definitions as 0.62; no user-facing gain. |
+| notify 9 | Adopt (D1 is 1.91) | 9.0.0 needs Rust 1.91. Our usage is API-compatible. It drops idle polling, uses larger buffers and surfaces watch errors. Retest hot reload live, including a half-written save. |
+| windows 0.101 | Optional | Released 2026-11-30, needs Rust 1.85. Built from the same API definitions as 0.62; no user-facing gain. |
 | dirs 7 | Optional | Only changes a function DWMend doesn't use. |
 | parking_lot 0.13 | Skip | Needs Rust 1.95, and DWMend only uses `Mutex`. Moving to `std::sync::Mutex` is the longer-term option. |
 | color-eyre, tracing-* | Already latest | — |
@@ -243,7 +245,7 @@ No security advisories affected the lockfile at review time. The `cargo deny` or
   - Convert [main.wxs](../crates/dwmend/wix/main.wxs) with `wix convert`.
   - Build with `wix build` directly in [release.yml](../.github/workflows/release.yml).
   - Retest upgrading over a running DWMend, which exercises `CloseApplication`.
-  - WiX v7 requires accepting its Open Source Maintenance Fee terms (D6).
+  - WiX v7 enforces acceptance of its OSMF EULA: pass `-acceptEula wix7` to `wix build` in CI (D6). The fee itself only applies to organisations with more than $10k annual revenue.
 - Consider winget and Scoop manifests for one-line installs and updates.
 
 ### G. Verification debt and tooling
@@ -258,7 +260,7 @@ No security advisories affected the lockfile at review time. The `cargo deny` or
 
 ## 6. Suggested order
 
-1. Commit the bug-fix work and settle D1–D6.
+1. ~~Commit the bug-fix work and settle D1–D6.~~ Done: committed as `f3b6e26`; decisions settled on 2026-12-04.
 2. **Batch 1, quick wins:** Q1–Q12, plus notify 9 if D1 allows it.
 3. **Batch 2, configuration and feedback:** #16, #17, #18.
 4. **Batch 3, look and feel:** N1 first, since #13 builds on it; then #12, #14, #15, #11.
