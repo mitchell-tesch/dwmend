@@ -111,4 +111,30 @@ mod tests {
         drop(changes_tx);
         worker.join().unwrap();
     }
+
+    #[test]
+    fn a_half_written_save_reloads_once_and_other_files_are_ignored() {
+        let dir = std::env::temp_dir().join(format!("dwmend-watch-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = dir.join("config.toml");
+        std::fs::write(&config, "").unwrap();
+
+        let (tx, rx) = unbounded();
+        let watcher = start(&config, tx).unwrap();
+
+        std::fs::write(dir.join("other.toml"), "x = 1").unwrap();
+        assert!(rx.recv_timeout(SETTLE * 3).is_err());
+
+        std::fs::write(&config, "[general]\n").unwrap();
+        std::thread::sleep(SETTLE / 4);
+        std::fs::write(&config, "[general]\nworkspace_count = 5\n").unwrap();
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(Command::ConfigChanged)
+        ));
+        assert!(rx.recv_timeout(SETTLE * 3).is_err());
+
+        drop(watcher);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

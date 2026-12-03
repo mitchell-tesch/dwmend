@@ -230,7 +230,7 @@ From the review; rechecked on 2026-12-04 with no changes except the notes below.
 | Update | Verdict | Notes |
 |---|---|---|
 | `cargo update` | Do now (Q1) | The fixes listed in Q1. notify 8.2.2 needs Rust 1.88. |
-| notify 9 | Adopt (D1 is 1.91) | 9.0.0 needs Rust 1.91. Our usage is API-compatible. It drops idle polling, uses larger buffers and surfaces watch errors. Retest hot reload live, including a half-written save. |
+| notify 9 | **Done** (9.0.0). | 9.0.0 needs Rust 1.91. Our usage compiled unchanged. It drops idle polling, uses larger buffers and surfaces watch errors. A new unit test runs the real watcher on a temp directory: a half-written save reloads once, and sibling files are ignored. A live hot-reload retest is still owed at the end of batch 1. |
 | windows 0.101 | Optional | Released 2026-11-30, needs Rust 1.85. Built from the same API definitions as 0.62; no user-facing gain. |
 | dirs 7 | Optional | Only changes a function DWMend doesn't use. |
 | parking_lot 0.13 | Skip | Needs Rust 1.95, and DWMend only uses `Mutex`. Moving to `std::sync::Mutex` is the longer-term option. |
