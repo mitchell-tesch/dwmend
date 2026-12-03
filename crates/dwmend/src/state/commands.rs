@@ -254,7 +254,7 @@ impl WindowManager {
             .map(|ws| ws.tree.toggle_stack_focused())
             .unwrap_or(false);
         // Logged at info! (not debug!) so the user can confirm the
-        // keybinding fires by tailing `%LOCALAPPDATA%\dwmend\dwmend.log.*`.
+        // keybinding fires by tailing `%LOCALAPPDATA%\dwmend\dwmend.*.log`.
         tracing::info!(
             workspace = ws_id.0,
             changed,

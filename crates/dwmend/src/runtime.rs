@@ -5,6 +5,7 @@
 use crate::config;
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
+use std::path::Path;
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
@@ -14,15 +15,25 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
 use windows::core::{PCWSTR, w};
 
-/// Configure tracing: a daily-rolling file appender under
-/// `%LOCALAPPDATA%\dwmend\dwmend.log.<date>`, plus a colorised stderr layer
-/// for the console build (`console_logs`). The returned guard must be kept
-/// alive for the duration of the process so the non-blocking writer can
-/// drain on shutdown.
+/// How many daily log files to keep, today's included.
+const MAX_LOG_FILES: usize = 14;
+
+/// Configure tracing: a daily-rolling file appender writing
+/// `%LOCALAPPDATA%\dwmend\dwmend.<date>.log` and keeping the newest
+/// [`MAX_LOG_FILES`], plus a colorised stderr layer for the console build
+/// (`console_logs`). The returned guard must be kept alive for the duration
+/// of the process so the non-blocking writer can drain on shutdown.
 pub fn setup_tracing(console_logs: bool) -> Result<tracing_appender::non_blocking::WorkerGuard> {
     let dir = config::data_dir()?;
     std::fs::create_dir_all(&dir)?;
-    let appender = tracing_appender::rolling::daily(&dir, "dwmend.log");
+    rename_legacy_logs(&dir);
+    let appender = tracing_appender::rolling::RollingFileAppender::builder()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("dwmend")
+        .filename_suffix("log")
+        .max_log_files(MAX_LOG_FILES)
+        .build(&dir)
+        .map_err(|e| eyre!("open log file in {}: {e}", dir.display()))?;
     let (nb, guard) = tracing_appender::non_blocking(appender);
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
     // Console layer — direct, unbuffered writes to stderr so the operator
@@ -44,6 +55,25 @@ pub fn setup_tracing(console_logs: bool) -> Result<tracing_appender::non_blockin
         .try_init()
         .map_err(|e| eyre!("tracing init: {e}"))?;
     Ok(guard)
+}
+
+/// Rename logs written by DWMend 0.2.1 and earlier (`dwmend.log.<date>`)
+/// to the current `dwmend.<date>.log`, so they open on double-click and
+/// count towards [`MAX_LOG_FILES`] instead of being kept forever.
+fn rename_legacy_logs(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(date) = name.to_str().and_then(|n| n.strip_prefix("dwmend.log.")) else {
+            continue;
+        };
+        let target = dir.join(format!("dwmend.{date}.log"));
+        if !target.exists() {
+            let _ = std::fs::rename(entry.path(), target);
+        }
+    }
 }
 
 /// Attach to the console of the process that started us — the terminal a
@@ -143,4 +173,32 @@ pub fn ensure_single_instance() -> Result<InstanceGuard> {
         ));
     }
     Ok(InstanceGuard(handle))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_logs_are_renamed_without_overwriting() {
+        let dir = std::env::temp_dir().join(format!("dwmend-log-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("dwmend.log.2026-12-01"), "old").unwrap();
+        std::fs::write(dir.join("dwmend.log.2026-12-02"), "old").unwrap();
+        std::fs::write(dir.join("dwmend.2026-12-02.log"), "new").unwrap();
+        std::fs::write(dir.join("hwnds.json"), "[]").unwrap();
+
+        rename_legacy_logs(&dir);
+
+        assert!(dir.join("dwmend.2026-12-01.log").exists());
+        assert!(!dir.join("dwmend.log.2026-12-01").exists());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("dwmend.2026-12-02.log")).unwrap(),
+            "new"
+        );
+        assert!(dir.join("dwmend.log.2026-12-02").exists());
+        assert!(dir.join("hwnds.json").exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

@@ -63,7 +63,7 @@ cargo build --workspace --release   # quit the daemon first: Windows locks the r
 - **Starting it:** `target\release\dwmend.exe` starts the daemon in the background. `dwmendc.exe` with no arguments runs it in the foreground with live logs. Set `RUST_LOG=debug` for more detail.
 - **Files:**
   - Config: `%APPDATA%\dwmend\config.toml`, written on first run from [assets/config.toml](../assets/config.toml).
-  - Logs: `%LOCALAPPDATA%\dwmend\dwmend.log.<UTC date>`.
+  - Logs: `%LOCALAPPDATA%\dwmend\dwmend.<UTC date>.log`, newest 14 kept (`dwmend.log.<UTC date>` before Q5).
   - Crash-recovery snapshot: `%LOCALAPPDATA%\dwmend\hwnds.json`.
 - **Driving it from scripts:** for example `dwmendc cmd "workspace 2"`, `dwmendc cmd toggle_pause`, `dwmendc cmd quit` or `dwmendc query state`. The pipe protocol is one JSON line per connection to `\\.\pipe\DwmendDaemon-v1`, such as `{"kind":"cmd","action":"workspace 2"}` or `{"kind":"query","topic":"state"}`.
 - **Log lines that confirm behaviour:**
@@ -107,7 +107,7 @@ Small, low-risk and mostly independent: a good first batch.
 | Q2 | **Done.** `workspace_count` defaults to 5 in code but 10 in the shipped config and the README. Make the code default 10. A test now checks that the code defaults for `[general]`, `[bar]`, `[notifications]` and `[peek]` match the shipped config; no other field had drifted. | `General::default` in [config.rs](../crates/dwmend/src/config.rs) |
 | Q3 | **Done.** Enforce the minimum Rust version: add `rust-version.workspace = true` (and the other `workspace.package` fields) to each crate, and switch to `resolver = "3"`. This clears the 5 "unused field" build warnings. `homepage` was dropped instead of inherited, since it equals `repository` and Cargo warns about that (`cargo::redundant_homepage`). | [Cargo.toml](../Cargo.toml) and each crate's manifest |
 | Q4 | **Done.** CI updates: <ul><li>Upgrade `actions/checkout` from v4 to v7.</li><li>Upgrade `softprops/action-gh-release` from v2 to v3.</li><li>Fix the workflow comments claiming `dtolnay/rust-toolchain` reads `rust-toolchain.toml`.</li><li>Add `.github/dependabot.yml` covering cargo and GitHub Actions.</li><li>Add a `cargo deny` or `cargo audit` step.</li></ul> Also added: a CI job that runs `cargo +1.91 check --locked`, so the MSRV from Q3 is actually tested (Q3 alone only stops older compilers). cargo-deny runs in its own [deny.yml](../.github/workflows/deny.yml), weekly as well as on push, against [deny.toml](../deny.toml), which covers advisories, licenses, bans and sources for the Windows target. All three workflows pass `actionlint`. | [.github/workflows](../.github/workflows) |
-| Q5 | Logs: cap how many files are kept (`max_log_files`) and use a `.log` suffix, e.g. `dwmend.2026-12-03.log`, so they open on double-click. Update the README to match. | `setup_tracing` in [runtime.rs](../crates/dwmend/src/runtime.rs) |
+| Q5 | **Done.** Logs: cap how many files are kept (`max_log_files`) and use a `.log` suffix, e.g. `dwmend.2026-12-03.log`, so they open on double-click. Update the README to match. The cap is a constant (14), not a config option, because logging starts before the config is read. Old `dwmend.log.<date>` files are renamed to the new format at startup; the appender's pruning only matches the new names, so they would otherwise be kept forever. | `setup_tracing` in [runtime.rs](../crates/dwmend/src/runtime.rs) |
 | Q6 | Create the named pipe with `PIPE_REJECT_REMOTE_CLIENTS`, so the README's "local-only" claim is true. | `CreateNamedPipeW` in [ipc.rs (platform)](../crates/dwmend-platform/src/ipc.rs) |
 | Q7 | Add `dwmendc --version` and `dwmendc config check`. The check parses the config, compiles the rules and parses the bindings, and exits non-zero on any error. | [cli.rs](../crates/dwmend/src/cli.rs), [lib.rs](../crates/dwmend/src/lib.rs) |
 | Q8 | Add a `send_to_workspace N` action that moves a window without following it. The state method already exists. | `send_window_to_workspace` in [state/workspaces.rs](../crates/dwmend/src/state/workspaces.rs); `parse_action` in [hotkey.rs](../crates/dwmend/src/hotkey.rs) |
@@ -215,7 +215,7 @@ Fix:
 - Re-add the icon when Explorer restarts (Q10).
 - Fall back to Notepad for "Open config file" (Q9).
 
-**#25 Log files (S).** See Q5.
+**#25 Log files (S).** Done in Q5.
 
 **#26 Small touches.**
 - **Commands:** add `--version` and `config check` (Q7).

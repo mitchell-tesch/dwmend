@@ -115,7 +115,8 @@ cargo wix -p dwmend --no-build --output target\wix\dwmend.msi
 
 On first launch a default config is emitted to
 `%APPDATA%\dwmend\config.toml`. Logs go to
-`%LOCALAPPDATA%\dwmend\dwmend.log.<date>`.
+`%LOCALAPPDATA%\dwmend\dwmend.<date>.log`, one file per day (UTC); the
+newest 14 are kept.
 
 ## Default hotkeys
 
