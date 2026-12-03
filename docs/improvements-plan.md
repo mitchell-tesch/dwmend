@@ -40,7 +40,19 @@ That commit fixes the ten bugs from the review and the problems found while fixi
   - Autostart enable/disable.
   - A clean quit.
 
+**Batch 1 (quick wins), 2026-12-04:** Q1–Q12 and notify 9, one commit each from `08c2c37` to `c664569`. Each was checked with fmt, clippy and tests, now 107 + 39 + 1. The final tree also passes `cargo +1.91 check --locked` and `cargo deny check`. Live checks on the release build:
+- Startup: `registered=43 failed=1`, and the Q11 toast naming Alt+Shift+R.
+- `dwmendc --version`, `config check` and `query ping` over the pipe (Q6, Q7).
+- `send_to_workspace 3` on a Notepad window: it moved to hidden workspace 3, and focus went back to VS Code on workspace 1 (Q8).
+- A half-written save (truncate, then write 50 ms later) caused exactly one `config reloaded` under notify 9.
+- A keybinding edit hot-reloaded (`registered=44 failed=1`) and showed both "Bindings reloaded" and the Q11 warning.
+- The tray's "Open Config File" opened VS Code, which is registered for `.toml` through `OpenWithProgids`. So the Notepad fallback (Q9) is still unexercised.
+- Killing Explorer logged `tray icon re-added after the taskbar was recreated` (Q10).
+- The first run renamed yesterday's `dwmend.log.2026-12-03` to `dwmend.2026-12-03.log` (Q5).
+- A clean quit re-showed the window on workspace 3.
+
 **Not yet verified:**
+- The Notepad fallback for "Open Config File" (Q9). It needs a machine where nothing handles `.toml`, VS Code included.
 - The MSI build (WiX isn't installed on the dev machine), and whether WiX's `CloseApplication` reaches DWMend's hidden helper window.
 - Sign-out: the `WM_ENDSESSION` handler waits up to 2 s for DWMend to finish cleaning up.
 - Windows of apps running as administrator (needs a UAC prompt).
@@ -83,6 +95,10 @@ cargo build --workspace --release   # quit the daemon first: Windows locks the r
 - Start the daemon from a detached shell so it keeps running between turns.
 - PowerShell passes `$null` to a P/Invoke `string` parameter as `""`. To find DWMend's windows, use `EnumWindows` filtered by process rather than `FindWindowW(class, $null)`.
 - Don't run cargo in the same parallel batch as file edits.
+- `dwmend.exe` is a GUI-subsystem app, so the detached shell that starts it exits at once; the daemon keeps running. Check it with `dwmendc query ping`.
+- Toasts aren't logged, so ask the user whether one appeared, or add logging (see G).
+- `Copy-Item` keeps the source's modification time. Copying an older file back over a source file can leave cargo thinking the crate is fresh, so touch the file afterwards.
+- rustfmt writes LF line endings into files it reformats, while the checkout is CRLF (`core.autocrlf=true`). Git normalises both, so the "LF will be replaced by CRLF" warnings are harmless.
 
 ## 3. Decisions
 
@@ -108,12 +124,12 @@ Small, low-risk and mostly independent: a good first batch.
 | Q3 | **Done.** Enforce the minimum Rust version: add `rust-version.workspace = true` (and the other `workspace.package` fields) to each crate, and switch to `resolver = "3"`. This clears the 5 "unused field" build warnings. `homepage` was dropped instead of inherited, since it equals `repository` and Cargo warns about that (`cargo::redundant_homepage`). | [Cargo.toml](../Cargo.toml) and each crate's manifest |
 | Q4 | **Done.** CI updates: <ul><li>Upgrade `actions/checkout` from v4 to v7.</li><li>Upgrade `softprops/action-gh-release` from v2 to v3.</li><li>Fix the workflow comments claiming `dtolnay/rust-toolchain` reads `rust-toolchain.toml`.</li><li>Add `.github/dependabot.yml` covering cargo and GitHub Actions.</li><li>Add a `cargo deny` or `cargo audit` step.</li></ul> Also added: a CI job that runs `cargo +1.91 check --locked`, so the MSRV from Q3 is actually tested (Q3 alone only stops older compilers). cargo-deny runs in its own [deny.yml](../.github/workflows/deny.yml), weekly as well as on push, against [deny.toml](../deny.toml), which covers advisories, licenses, bans and sources for the Windows target. All three workflows pass `actionlint`. | [.github/workflows](../.github/workflows) |
 | Q5 | **Done.** Logs: cap how many files are kept (`max_log_files`) and use a `.log` suffix, e.g. `dwmend.2026-12-03.log`, so they open on double-click. Update the README to match. The cap is a constant (14), not a config option, because logging starts before the config is read. Old `dwmend.log.<date>` files are renamed to the new format at startup; the appender's pruning only matches the new names, so they would otherwise be kept forever. | `setup_tracing` in [runtime.rs](../crates/dwmend/src/runtime.rs) |
-| Q6 | **Done.** Create the named pipe with `PIPE_REJECT_REMOTE_CLIENTS`, so the README's "local-only" claim is true. Remote rejection can't be exercised on one machine; the live check at the end of batch 1 confirms local clients still connect. | `CreateNamedPipeW` in [ipc.rs (platform)](../crates/dwmend-platform/src/ipc.rs) |
+| Q6 | **Done; checked live.** Create the named pipe with `PIPE_REJECT_REMOTE_CLIENTS`, so the README's "local-only" claim is true. Remote rejection can't be exercised on one machine; local clients still connect (checked live). | `CreateNamedPipeW` in [ipc.rs (platform)](../crates/dwmend-platform/src/ipc.rs) |
 | Q7 | **Done.** Add `dwmendc --version` and `dwmendc config check`. The check parses the config, compiles the rules and parses the bindings, and exits non-zero on any error. It also takes an optional path, and reports colours that aren't `#RRGGBB` (the daemon silently falls back for those). #17's unknown-key warnings should be added to it too. | [cli.rs](../crates/dwmend/src/cli.rs), [lib.rs](../crates/dwmend/src/lib.rs) |
-| Q8 | **Done** (unit-tested parser; live check owed). Add a `send_to_workspace N` action that moves a window without following it. The state method already exists. Ships unbound; the README suggests `ALT+CTRL+N`. If nothing is left on the source workspace and the target is visible on another monitor, focus stays with the window. | `send_window_to_workspace` in [state/workspaces.rs](../crates/dwmend/src/state/workspaces.rs); `parse_action` in [hotkey.rs](../crates/dwmend/src/hotkey.rs) |
-| Q9 | **Done** (live check owed). The tray's "Open config file" does nothing when no app is associated with `.toml` files. Fall back to Notepad. `.toml` has no association on the dev machine, so the live check exercises the fallback. | [tray.rs](../crates/dwmend/src/ui/tray.rs) |
-| Q10 | **Done** (live check owed: needs an Explorer restart). Re-add the tray icon when Explorer restarts, by handling the `TaskbarCreated` registered message. The tray window had to become a hidden top-level window, because message-only windows don't receive that broadcast. It ignores `WM_CLOSE` (taskkill, installers), leaving shutdown to the display-change window, and allows `TaskbarCreated` through UIPI for when DWMend runs elevated. | [tray.rs](../crates/dwmend/src/ui/tray.rs) |
-| Q11 | **Done** (live check owed). Show a toast naming any hotkeys that failed to register. Today only the log says so. The toast appears at startup and after a keybinding reload, not on pause/resume or supervisor restarts, where the same combos would fail again. Combos are named as written in the config. A platform test claims a combo and checks `restart` reports it. | `run_listener_thread` in [keyboard.rs](../crates/dwmend-platform/src/keyboard.rs): return the conflicts to the daemon |
+| Q8 | **Done; checked live.** Add a `send_to_workspace N` action that moves a window without following it. The state method already exists. Ships unbound; the README suggests `ALT+CTRL+N`. If nothing is left on the source workspace and the target is visible on another monitor, focus stays with the window. | `send_window_to_workspace` in [state/workspaces.rs](../crates/dwmend/src/state/workspaces.rs); `parse_action` in [hotkey.rs](../crates/dwmend/src/hotkey.rs) |
+| Q9 | **Done; fallback not exercised.** The tray's "Open config file" does nothing when no app is associated with `.toml` files. Fall back to Notepad. On the dev machine VS Code handles `.toml` through `OpenWithProgids` (`assoc` reports nothing), so the live check opened VS Code and the fallback never ran. | [tray.rs](../crates/dwmend/src/ui/tray.rs) |
+| Q10 | **Done; checked live** by killing Explorer. Re-add the tray icon when Explorer restarts, by handling the `TaskbarCreated` registered message. The tray window had to become a hidden top-level window, because message-only windows don't receive that broadcast. It ignores `WM_CLOSE` (taskkill, installers), leaving shutdown to the display-change window, and allows `TaskbarCreated` through UIPI for when DWMend runs elevated. | [tray.rs](../crates/dwmend/src/ui/tray.rs) |
+| Q11 | **Done; checked live** (startup and keybinding reload). Show a toast naming any hotkeys that failed to register. Today only the log says so. The toast appears at startup and after a keybinding reload, not on pause/resume or supervisor restarts, where the same combos would fail again. Combos are named as written in the config. A platform test claims a combo and checks `restart` reports it. | `run_listener_thread` in [keyboard.rs](../crates/dwmend-platform/src/keyboard.rs): return the conflicts to the daemon |
 | Q12 | **Done.** Replace the literal `\u2014` and `\u00a0` escapes left in Rust comments, e.g. in recovery.rs, daemon.rs and watcher.rs. There were 71, also in Cargo.toml, release.yml and main.wxs, plus four `\"` in comments. main.wxs declares `windows-1252`, so it got ASCII hyphens (including a UTF-8 em dash that was already there). | Cosmetic |
 
 ## 5. Backlog
@@ -214,6 +230,7 @@ Fix:
 - Add a "Start with Windows" toggle. The `autostart` module already has enable, disable and status, but MSI users can't turn autostart on today without a terminal.
 - Re-add the icon when Explorer restarts (Q10, done).
 - Fall back to Notepad for "Open config file" (Q9, done).
+- **Found 2026-12-04: the icon may outlive a quit.** `tray::stop` posts `WM_QUIT`, but the daemon doesn't wait for the tray thread, which removes the icon (`NIM_DELETE`) only once it gets that message. None of the clean exits in the logs has a `tray thread exited` line, so the process probably ends first. That leaves a ghost icon until the mouse passes over it. Fix: join the tray thread with a short timeout on shutdown, like `keyboard::stop_listener`. Pre-existing, not caused by Q10.
 
 **#25 Log files (S).** Done in Q5.
 
@@ -232,7 +249,7 @@ From the review; rechecked on 2026-12-04 with no changes except the notes below.
 | Update | Verdict | Notes |
 |---|---|---|
 | `cargo update` | Do now (Q1) | The fixes listed in Q1. notify 8.2.2 needs Rust 1.88. |
-| notify 9 | **Done** (9.0.0). | 9.0.0 needs Rust 1.91. Our usage compiled unchanged. It drops idle polling, uses larger buffers and surfaces watch errors. A new unit test runs the real watcher on a temp directory: a half-written save reloads once, and sibling files are ignored. A live hot-reload retest is still owed at the end of batch 1. |
+| notify 9 | **Done** (9.0.0). | 9.0.0 needs Rust 1.91. Our usage compiled unchanged. It drops idle polling, uses larger buffers and surfaces watch errors. A new unit test runs the real watcher on a temp directory: a half-written save reloads once, and sibling files are ignored. Retested live: a half-written save gave exactly one reload, and a keybinding edit hot-reloaded. |
 | windows 0.101 | Optional | Released 2026-11-30, needs Rust 1.85. Built from the same API definitions as 0.62; no user-facing gain. |
 | dirs 7 | Optional | Only changes a function DWMend doesn't use. |
 | parking_lot 0.13 | Skip | Needs Rust 1.95, and DWMend only uses `Mutex`. Moving to `std::sync::Mutex` is the longer-term option. |
@@ -257,13 +274,14 @@ No security advisories affected the lockfile at review time. The `cargo deny` or
   - Signing out with DWMend running: the log should end with "DWMend exited cleanly".
   - A window running as administrator, which should stay untiled.
   - Multi-monitor behaviour.
-- **Smoke-test script:** add `scripts/smoke.ps1` to automate the live checks done on 2026-12-03 against `target\release`: pause hotkey counts, a half-written save, the bar toggle, crash recovery, a broken config at startup, and autostart.
+- **Smoke-test script:** add `scripts/smoke.ps1` to automate the live checks done on 2026-12-03 and 2026-12-04 against `target\release`: pause hotkey counts, a half-written save, the bar toggle, crash recovery, a broken config at startup, autostart, `send_to_workspace`, and `config check` exit codes.
+- **Log toasts:** `ui::toast::show` doesn't log, so a script can't confirm a toast appeared (Q11's had to be confirmed by eye). Log each toast's level and text at `debug`, or at `info` for warnings and errors.
 - **Platform crate tests:** it has one test. Add focused tests where behaviour doesn't need a desktop, e.g. the process start-time and integrity-level helpers run against DWMend's own process.
 
 ## 6. Suggested order
 
 1. ~~Commit the bug-fix work and settle D1–D6.~~ Done: committed as `f3b6e26`; decisions settled on 2026-12-04.
-2. **Batch 1, quick wins:** Q1–Q12, plus notify 9 if D1 allows it.
+2. ~~**Batch 1, quick wins:** Q1–Q12, plus notify 9 if D1 allows it.~~ Done on 2026-12-04 (see section 1).
 3. **Batch 2, configuration and feedback:** #16, #17, #18.
 4. **Batch 3, look and feel:** N1 first, since #13 builds on it; then #12, #14, #15, #11.
 5. **Batch 4, navigation:** #22, #21, #20, #23.
