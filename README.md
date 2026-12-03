@@ -132,7 +132,7 @@ newest 14 are kept.
 | `Alt+Shift+H/J/K/L` | move focused tile (or translate float by 32 px) |
 | `Alt+Ctrl+H/J/K/L` | resize 32 px (tiled split or floating edge) |
 | `Alt+1`..`Alt+0` | switch to workspace 1..10 |
-| `Alt+Shift+1`..`Alt+Shift+0` | move focused window to workspace |
+| `Alt+Shift+1`..`Alt+Shift+0` | move focused window to workspace and follow it |
 | `Alt+T` / `Alt+F` / `Alt+W` | toggle float / monocle / close |
 | `Alt+G` | smart toggle stack (merge with sibling, or 1-member fallback) |
 | `Alt+Shift+G` | pop focused stack member back out into its own tile |
@@ -144,6 +144,8 @@ newest 14 are kept.
 | Bar pill click | switch the clicked bar's monitor to that workspace |
 
 The `toggle_layout` action (Dwindle ↔ Spiral on the focused workspace) ships unbound; add an unused combo such as `"ALT+SHIFT+T" = "toggle_layout"` to your `[keybindings]` to wire it up. (Each combo can only appear once in the table, so pick one that isn't already bound.)
+
+`send_to_workspace N` also ships unbound. It moves the focused window to workspace N without following it, so you stay where you are. For example, `"ALT+CTRL+1" = "send_to_workspace 1"`; it also works from scripts as `dwmendc cmd "send_to_workspace 3"`.
 
 If any binding fails to register (because another app already claimed it),
 **DWMend** logs a warning at startup and that binding is silently no-op.

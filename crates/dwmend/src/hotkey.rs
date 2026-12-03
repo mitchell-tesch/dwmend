@@ -235,6 +235,14 @@ pub fn parse_action(s: &str) -> Result<Command> {
                 .map_err(|e| eyre!("move_to_workspace: bad N: {e}"))?;
             Ok(Command::MoveFocusedToWorkspace(WorkspaceId(n)))
         }
+        "send_to_workspace" => {
+            let n: u32 = parts
+                .next()
+                .ok_or_else(|| eyre!("send_to_workspace: missing N"))?
+                .parse()
+                .map_err(|e| eyre!("send_to_workspace: bad N: {e}"))?;
+            Ok(Command::SendFocusedToWorkspace(WorkspaceId(n)))
+        }
         "focus_monitor" => {
             let dir = parse_dir(parts.next())?;
             Ok(Command::FocusMonitor(dir))
@@ -388,6 +396,16 @@ mod tests {
             Command::MoveFocusedToWorkspace(WorkspaceId(10)) => {}
             other => panic!("got {other:?}"),
         }
+    }
+
+    #[test]
+    fn parse_send_to_workspace_action() {
+        match parse_action("send_to_workspace 3").unwrap() {
+            Command::SendFocusedToWorkspace(WorkspaceId(3)) => {}
+            other => panic!("got {other:?}"),
+        }
+        assert!(parse_action("send_to_workspace").is_err());
+        assert!(parse_action("send_to_workspace three").is_err());
     }
 
     #[test]

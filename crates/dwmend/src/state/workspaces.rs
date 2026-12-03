@@ -299,13 +299,47 @@ impl WindowManager {
         }
         self.hide_managed(id);
         if self.focused_window == Some(id) {
-            let next = self.workspaces.get(&src).and_then(|ws| ws.tree.focused());
-            self.apply_focus_borders(next);
-            self.focused_window = next;
-            if let Some(w) = next {
-                let _ = dwmend_platform::window::Window(w.0).focus();
-            }
+            self.focus_left_behind(src, true);
         }
         Ok(())
+    }
+
+    /// Send the focused window to `target` and stay put: focus moves to the
+    /// next window on the workspace it left. If `target` is visible on
+    /// another monitor and nothing is left behind, focus stays with the
+    /// window.
+    pub fn send_focused_to_workspace(&mut self, target: WorkspaceId) -> Result<()> {
+        let Some(id) = self.focused_window else {
+            return Ok(());
+        };
+        let Some(src) = self.workspace_of_window(id) else {
+            return Ok(());
+        };
+        if src == target {
+            return Ok(());
+        }
+        if !self.workspaces.contains_key(&target) {
+            return Err(eyre!("workspace {} does not exist", target.0));
+        }
+        self.send_window_to_workspace(id, target)?;
+        if self.focused_window == Some(id) {
+            self.focus_left_behind(src, false);
+        }
+        Ok(())
+    }
+
+    /// Focus the window the layout of `src` now considers focused. With
+    /// nothing left there, `clear_if_empty` decides whether focus is
+    /// dropped or stays where it was.
+    fn focus_left_behind(&mut self, src: WorkspaceId, clear_if_empty: bool) {
+        let next = self.workspaces.get(&src).and_then(|ws| ws.tree.focused());
+        if next.is_none() && !clear_if_empty {
+            return;
+        }
+        self.apply_focus_borders(next);
+        self.focused_window = next;
+        if let Some(w) = next {
+            let _ = dwmend_platform::window::Window(w.0).focus();
+        }
     }
 }

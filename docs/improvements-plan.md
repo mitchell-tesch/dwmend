@@ -110,7 +110,7 @@ Small, low-risk and mostly independent: a good first batch.
 | Q5 | **Done.** Logs: cap how many files are kept (`max_log_files`) and use a `.log` suffix, e.g. `dwmend.2026-12-03.log`, so they open on double-click. Update the README to match. The cap is a constant (14), not a config option, because logging starts before the config is read. Old `dwmend.log.<date>` files are renamed to the new format at startup; the appender's pruning only matches the new names, so they would otherwise be kept forever. | `setup_tracing` in [runtime.rs](../crates/dwmend/src/runtime.rs) |
 | Q6 | **Done.** Create the named pipe with `PIPE_REJECT_REMOTE_CLIENTS`, so the README's "local-only" claim is true. Remote rejection can't be exercised on one machine; the live check at the end of batch 1 confirms local clients still connect. | `CreateNamedPipeW` in [ipc.rs (platform)](../crates/dwmend-platform/src/ipc.rs) |
 | Q7 | **Done.** Add `dwmendc --version` and `dwmendc config check`. The check parses the config, compiles the rules and parses the bindings, and exits non-zero on any error. It also takes an optional path, and reports colours that aren't `#RRGGBB` (the daemon silently falls back for those). #17's unknown-key warnings should be added to it too. | [cli.rs](../crates/dwmend/src/cli.rs), [lib.rs](../crates/dwmend/src/lib.rs) |
-| Q8 | Add a `send_to_workspace N` action that moves a window without following it. The state method already exists. | `send_window_to_workspace` in [state/workspaces.rs](../crates/dwmend/src/state/workspaces.rs); `parse_action` in [hotkey.rs](../crates/dwmend/src/hotkey.rs) |
+| Q8 | **Done** (unit-tested parser; live check owed). Add a `send_to_workspace N` action that moves a window without following it. The state method already exists. Ships unbound; the README suggests `ALT+CTRL+N`. If nothing is left on the source workspace and the target is visible on another monitor, focus stays with the window. | `send_window_to_workspace` in [state/workspaces.rs](../crates/dwmend/src/state/workspaces.rs); `parse_action` in [hotkey.rs](../crates/dwmend/src/hotkey.rs) |
 | Q9 | The tray's "Open config file" does nothing when no app is associated with `.toml` files. Fall back to Notepad. | [tray.rs](../crates/dwmend/src/ui/tray.rs) |
 | Q10 | Re-add the tray icon when Explorer restarts, by handling the `TaskbarCreated` registered message. | [tray.rs](../crates/dwmend/src/ui/tray.rs) |
 | Q11 | Show a toast naming any hotkeys that failed to register. Today only the log says so. | `run_listener_thread` in [keyboard.rs](../crates/dwmend-platform/src/keyboard.rs): return the conflicts to the daemon |
@@ -199,7 +199,7 @@ Fix:
 - Dragging a tiled window with the mouse snaps it back. Make a drop onto another tile swap the two, and an edge drag adjust the split ratio (`MoveSizeEnd` in [events.rs](../crates/dwmend/src/events.rs)).
 
 **#22 Workspace conveniences (M).**
-- New actions: `back_and_forth`, next/previous workspace, and `send_to_workspace` (Q8).
+- New actions: `back_and_forth` and next/previous workspace. (`send_to_workspace` was done in Q8.)
 - Bar: optional workspace names, mouse-wheel cycling over the bar, and a monocle/layout indicator.
 - Files: `parse_action` in [hotkey.rs](../crates/dwmend/src/hotkey.rs), `Command` in [commands.rs](../crates/dwmend/src/commands.rs), [state/workspaces.rs](../crates/dwmend/src/state/workspaces.rs), [ui/bar.rs](../crates/dwmend/src/ui/bar.rs).
 

@@ -42,6 +42,8 @@ pub enum Command {
     /// user's focus is currently on monitor A.
     SwitchWorkspaceOnMonitor(WorkspaceId, MonitorId),
     MoveFocusedToWorkspace(WorkspaceId),
+    /// Move the focused window to a workspace without following it.
+    SendFocusedToWorkspace(WorkspaceId),
 
     // ---- monitors --------------
     FocusMonitor(Direction),
@@ -123,6 +125,7 @@ pub fn dispatch(wm: &mut WindowManager, cmd: Command) -> Result<()> {
         SwitchWorkspace(ws) => wm.switch_workspace(ws),
         SwitchWorkspaceOnMonitor(ws, mid) => wm.switch_workspace_on_monitor(ws, mid),
         MoveFocusedToWorkspace(ws) => wm.move_focused_to_workspace(ws),
+        SendFocusedToWorkspace(ws) => wm.send_focused_to_workspace(ws),
 
         FocusMonitor(d) => wm.focus_monitor_direction(d),
 

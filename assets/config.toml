@@ -137,7 +137,8 @@ highlight     = ""
 #                            (tiled: nudge the nearest split;
 #                              floating: grow the matching edge)
 #   workspace <N>            (switch to workspace N)
-#   move_to_workspace <N>    (move focused window to workspace N)
+#   move_to_workspace <N>    (move focused window to workspace N and follow it)
+#   send_to_workspace <N>    (move focused window to workspace N; you stay put)
 #   focus_monitor  <left|right|up|down>
 #   toggle_float
 #   toggle_monocle
