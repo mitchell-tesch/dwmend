@@ -17,13 +17,14 @@
 //! 13. Enter `select!` loop
 //! 14. On exit: restore visibility of every managed window + clear snapshot
 
-use crate::commands::{Command, admit, dispatch};
+use crate::commands::{Command, admit, dispatch, resync_after_pause};
 use crate::state::{Gaps, WindowManager};
 use crate::{config, events, filter, hotkey, ipc, reaper, recovery, runtime, ui, watcher};
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use crossbeam_channel::{Receiver, Sender, select, unbounded};
 use parking_lot::Mutex;
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -61,6 +62,7 @@ pub fn run_dryrun() -> Result<()> {
         let cloaked_shell = win.is_cloaked_by_shell();
         let owner = win.owner().is_some();
         let alive = win.is_alive();
+        let elevated = win.has_higher_integrity_than_self();
         let manage = filter::is_manageable(*win, &rules);
 
         if !alive || !visible {
@@ -74,8 +76,8 @@ pub fn run_dryrun() -> Result<()> {
             skipped += 1;
         }
         println!(
-            "{tag} hwnd={:#x} class={:?} exe={:?} title={:?} owner={} cloaked_shell={}",
-            win.0, class, exe, title, owner, cloaked_shell
+            "{tag} hwnd={:#x} class={:?} exe={:?} title={:?} owner={} cloaked_shell={} elevated={}",
+            win.0, class, exe, title, owner, cloaked_shell, elevated
         );
     }
     println!("\n=== SUMMARY ===\nwould-manage: {managed}\nwould-skip:   {skipped}");
@@ -98,8 +100,10 @@ pub fn run_daemon() -> Result<()> {
     if config::ensure_default(&config_path)? {
         tracing::info!(path = %config_path.display(), "wrote default config");
     }
-    let cfg = config::Config::load(&config_path)?;
-    let mut rules = cfg.compile_rules()?;
+    // A broken config must not stop DWMend from starting: run on the
+    // built-in defaults and report the problem once toasts are up. Saving a
+    // fixed config hot-reloads it.
+    let (cfg, mut rules, config_error) = load_startup_config(&config_path);
     // Bar height drives both the bar HWND geometry and the top outer
     // gap reservation. Made `mut` so the config-reload path can
     // hot-resize the bar (`ui::bar::set_height`) and recompose the
@@ -199,6 +203,13 @@ pub fn run_daemon() -> Result<()> {
     if let Err(e) = ui::toast::start(toast_specs, toast_cfg) {
         tracing::warn!(error = %e, "toast subsystem init failed; logs are the only feedback");
     }
+    if let Some(error) = config_error {
+        ui::toast::show(
+            ui::toast::ToastLevel::Error,
+            "Config error, using defaults".to_string(),
+        );
+        ui::toast::show(ui::toast::ToastLevel::Error, error);
+    }
 
     // ---- window peek (sticky-mode picker) -------------------------------
     // Failure is non-fatal: peek_* actions just become silent no-ops.
@@ -240,10 +251,23 @@ pub fn run_daemon() -> Result<()> {
         gaps,
         cfg.general.on_workspace_already_visible.into(),
     )?;
+    wm.on_hidden_activation = cfg.general.on_hidden_window_activated.into();
     // Apply the configured layout to every workspace before the initial
     // top-level scan so admitted windows split using the right mode from
     // their very first insert.
     wm.apply_layout_mode_all(map_layout(cfg.general.layout));
+
+    // If the previous session didn't shut down cleanly (crash, killed
+    // process), the windows it hid on other workspaces are still hidden.
+    // Show them before the scan so they're managed again: the snapshot that
+    // lists them is overwritten right after.
+    let recovered = recovery::unhide_after_unclean_exit();
+    if recovered > 0 {
+        ui::toast::show(
+            ui::toast::ToastLevel::Warn,
+            format!("Recovered {recovered} hidden windows"),
+        );
+    }
 
     // Initial top-level scan.
     for win in dwmend_platform::enumerate::enumerate_top_level()? {
@@ -253,13 +277,12 @@ pub fn run_daemon() -> Result<()> {
     }
     let _ = wm.retile_all();
     recovery::save(&wm)?;
-    // Cache of the last sorted id-list we wrote to `hwnds.json`. Used by
-    // the periodic save in the select! loop to skip redundant disk writes
-    // when the managed-window set hasn't changed since the previous tick
+    // Cache of the last id-list we wrote to `hwnds.json`. Used by the
+    // periodic save in the select! loop to skip redundant disk writes
+    // when the hidden-window set hasn't changed since the previous tick
     // — important when `%LOCALAPPDATA%` is on a network home / OneDrive
     // path where atomic-rename can stall arbitrarily.
-    let mut last_saved_ids: Vec<isize> = wm.windows.keys().map(|w| w.0).collect();
-    last_saved_ids.sort_unstable();
+    let mut last_saved_ids: Vec<isize> = wm.hidden_window_ids();
 
     // Background writer that owns the snapshot disk path. The daemon
     // submits id-lists and never blocks on `std::fs::write`/`rename`,
@@ -316,6 +339,11 @@ pub fn run_daemon() -> Result<()> {
     let mut winevent_health = ListenerHealth::new("winevent");
     let mut keyboard_health = ListenerHealth::new("hotkey");
     let mut display_health = ListenerHealth::new("display");
+    // Close / sign-out requests delivered as window messages (see
+    // `dwmend_platform::shutdown`).
+    let shutdown_rx = dwmend_platform::shutdown::receiver();
+    // How far the hotkeys and window layout have caught up with pausing.
+    let mut pause_sync = PauseSync::default();
     loop {
         select! {
             recv(alive_tick) -> _ => {
@@ -328,6 +356,10 @@ pub fn run_daemon() -> Result<()> {
                     "select! loop alive"
                 );
                 last_alive = std::time::Instant::now();
+            }
+            recv(shutdown_rx) -> reason => {
+                tracing::info!(reason = ?reason.ok(), "shutting down at Windows' request");
+                break;
             }
             recv(supervisor_tick) -> _ => {
                 // Poll each listener's alive flag and attempt restart on
@@ -343,8 +375,17 @@ pub fn run_daemon() -> Result<()> {
                 supervise(
                     &mut keyboard_health,
                     dwmend_platform::keyboard::is_alive(),
-                    || dwmend_platform::keyboard::restart(router.table.clone()),
+                    || {
+                        let paused = wm.lock().paused;
+                        dwmend_platform::keyboard::restart(router.active_table(paused))?;
+                        pause_sync.hotkeys = paused;
+                        Ok(())
+                    },
                 );
+                // Retry a pause toggle whose hotkey swap failed.
+                if dwmend_platform::keyboard::is_alive() {
+                    apply_pause_change(&wm, &router, &rules, &mut pause_sync);
+                }
                 supervise(
                     &mut display_health,
                     dwmend_platform::display_change::is_alive(),
@@ -373,11 +414,7 @@ pub fn run_daemon() -> Result<()> {
                 // keystrokes pass to the focused app.
                 let paused = dwmend_platform::keyboard::PAUSED
                     .load(std::sync::atomic::Ordering::Relaxed);
-                let allow_while_paused = matches!(
-                    cmd,
-                    Command::TogglePause | Command::Quit | Command::ReloadConfig
-                );
-                if paused && !allow_while_paused {
+                if paused && !cmd.allowed_while_paused() {
                     tracing::debug!(?cmd, "ignored while paused");
                     continue;
                 }
@@ -396,6 +433,7 @@ pub fn run_daemon() -> Result<()> {
                         wm.publish_bar_state();
                     }
                 }
+                apply_pause_change(&wm, &router, &rules, &mut pause_sync);
             }
             recv(display_rx) -> _ => {
                 event_count += 1;
@@ -456,10 +494,12 @@ pub fn run_daemon() -> Result<()> {
                                             tracing::warn!(%err,
                                                 "ignored malformed binding in reloaded config");
                                         }
+                                        let paused = wm.lock().paused;
                                         match dwmend_platform::keyboard::restart(
-                                            new_router.table.clone(),
+                                            new_router.active_table(paused),
                                         ) {
                                             Ok(()) => {
+                                                pause_sync.hotkeys = paused;
                                                 let n = new_router.id_to_command.len();
                                                 router = new_router;
                                                 original_keybindings = new_cfg.keybindings.clone();
@@ -495,7 +535,6 @@ pub fn run_daemon() -> Result<()> {
                                         0
                                     };
                                     if new_bar_h != bar_height {
-                                        ui::bar::set_height(new_bar_h);
                                         // Toasts anchor BELOW the bar, so a
                                         // height change shifts every per-monitor
                                         // toast work-area. Push a fresh spec
@@ -516,16 +555,21 @@ pub fn run_daemon() -> Result<()> {
                                                 Vec::new()
                                             }
                                         };
+                                        // Turning the bar off hides it (rather
+                                        // than shrinking it); turning it on
+                                        // starts it if it was off at launch.
+                                        let applied =
+                                            apply_bar_height(new_bar_h, &infos, &new_cfg.bar);
                                         if !infos.is_empty() {
                                             ui::toast::sync_monitors(
-                                                build_toast_specs(&infos, new_bar_h),
+                                                build_toast_specs(&infos, applied),
                                             );
                                         }
                                         tracing::info!(
-                                            old = bar_height, new = new_bar_h,
+                                            old = bar_height, new = applied,
                                             "bar height hot-reloaded"
                                         );
-                                        bar_height = new_bar_h;
+                                        bar_height = applied;
                                     }
                                     rules = new_rules;
                                     let mut wm = wm.lock();
@@ -561,6 +605,8 @@ pub fn run_daemon() -> Result<()> {
                                     ui::peek::set_config(parse_peek_config(&new_cfg.peek, &new_cfg.general));
                                     wm.on_already_visible =
                                         new_cfg.general.on_workspace_already_visible.into();
+                                    wm.on_hidden_activation =
+                                        new_cfg.general.on_hidden_window_activated.into();
                                     let _ = wm.retile_all();
                                     wm.publish_bar_state();
                                     tracing::info!("config reloaded");
@@ -588,6 +634,11 @@ pub fn run_daemon() -> Result<()> {
                     }
                     Command::Reap => {
                         let mut wm = wm.lock();
+                        // Resuming drops dead windows anyway; reaping now
+                        // would retile windows the user is arranging by hand.
+                        if wm.paused {
+                            continue;
+                        }
                         let dead: Vec<_> = wm
                             .windows
                             .keys()
@@ -600,31 +651,36 @@ pub fn run_daemon() -> Result<()> {
                         wm.publish_bar_state();
                     }
                     other => {
-                        let mut wm = wm.lock();
-                        if let Err(e) = dispatch(&mut wm, other) {
-                            tracing::warn!(error = %e, "command failed");
+                        {
+                            let mut wm = wm.lock();
+                            // Bar clicks and `dwmend cmd` respect pause like
+                            // hotkeys do.
+                            if wm.paused && !other.allowed_while_paused() {
+                                tracing::debug!(cmd = ?other, "ignored while paused");
+                                continue;
+                            }
+                            if let Err(e) = dispatch(&mut wm, other) {
+                                tracing::warn!(error = %e, "command failed");
+                            }
+                            wm.publish_bar_state();
                         }
-                        wm.publish_bar_state();
+                        apply_pause_change(&wm, &router, &rules, &mut pause_sync);
                     }
                 }
             }
         }
 
-        if last_save.elapsed() > Duration::from_secs(5) {
-            // Snapshot the id list under a SHORT critical section so the
-            // (potentially slow) disk write does not block events / hotkeys.
-            // The atomic-rename in `save_ids` can stall arbitrarily on
-            // OneDrive sync, antivirus scan, or a network home directory.
+        if last_save.elapsed() > Duration::from_secs(1) {
+            // Snapshot the hidden-window list under a SHORT critical section
+            // so the (potentially slow) disk write does not block events /
+            // hotkeys. The atomic-rename in `save_ids` can stall arbitrarily
+            // on OneDrive sync, antivirus scan, or a network home directory.
             //
-            // Skip the write entirely when the managed-window set is
-            // identical to the last saved snapshot. The vec compare runs in
-            // a few microseconds for typical desktops (<100 windows); the
-            // disk path it gates is orders of magnitude more expensive.
-            let mut ids: Vec<isize> = {
-                let g = wm.lock();
-                g.windows.keys().map(|w| w.0).collect()
-            };
-            ids.sort_unstable();
+            // The list only changes when a workspace switch or stack cycle
+            // hides or shows windows, so most ticks skip the write entirely;
+            // checking every second keeps a crash right after a switch from
+            // losing track of the windows it just hid.
+            let ids = wm.lock().hidden_window_ids();
             if ids != last_saved_ids {
                 // Hand off to the dedicated writer thread so the disk
                 // path is fully off the event loop. The fallback (sync
@@ -665,11 +721,110 @@ pub fn run_daemon() -> Result<()> {
         w.shutdown();
     }
     let _ = recovery::clear();
+    dwmend_platform::shutdown::cleanup_finished();
     tracing::info!("DWMend exited cleanly");
     Ok(())
 }
 
 // ---- helpers ---------------------------------------------------------------
+
+/// Load the user's config, falling back to the built-in default when it
+/// doesn't parse or its rules don't compile. The returned one-line error is
+/// shown as a toast once the toast subsystem is up.
+fn load_startup_config(path: &Path) -> (config::Config, Vec<config::Rule>, Option<String>) {
+    let loaded = config::Config::load(path).and_then(|cfg| {
+        let rules = cfg.compile_rules()?;
+        Ok((cfg, rules))
+    });
+    match loaded {
+        Ok((cfg, rules)) => (cfg, rules, None),
+        Err(e) => {
+            tracing::error!(path = %path.display(), error = %e,
+                "config is invalid; running on the built-in defaults until it is fixed");
+            let summary = e.to_string().lines().next().unwrap_or_default().to_string();
+            let cfg = config::Config::builtin_default();
+            let rules = cfg.compile_rules().unwrap_or_default();
+            (cfg, rules, Some(summary))
+        }
+    }
+}
+
+/// How far the daemon has caught up with the current pause state. The two
+/// parts are tracked separately because re-registering hotkeys can fail and
+/// is then retried, while the window resync must run once per resume.
+#[derive(Default)]
+struct PauseSync {
+    /// Pause state the window layout was last brought in line with.
+    layout: bool,
+    /// Pause state the registered hotkeys reflect. While paused only pause /
+    /// reload / quit stay registered.
+    hotkeys: bool,
+}
+
+/// Bring the registered hotkeys and window state in line with a pause
+/// toggle. Pausing releases every binding except pause / reload / quit, so
+/// apps get their shortcuts back; resuming re-registers them all and
+/// catches up on windows opened, closed or moved while paused. A failed
+/// hotkey swap is retried on the next call.
+fn apply_pause_change(
+    wm: &Mutex<WindowManager>,
+    router: &hotkey::HotkeyRouter,
+    rules: &[config::Rule],
+    sync: &mut PauseSync,
+) {
+    let paused = wm.lock().paused;
+    if paused != sync.hotkeys {
+        match dwmend_platform::keyboard::restart(router.active_table(paused)) {
+            Ok(()) => sync.hotkeys = paused,
+            Err(e) => tracing::error!(error = %e, paused,
+                "re-registering hotkeys for the pause state failed; will retry"),
+        }
+    }
+    if paused != sync.layout {
+        sync.layout = paused;
+        if !paused {
+            let mut wm = wm.lock();
+            resync_after_pause(&mut wm, rules);
+            wm.publish_bar_state();
+        }
+    }
+}
+
+/// Apply a new bar reservation from a config reload: `0` hides the bars,
+/// anything else shows them at that height, starting the bar thread if the
+/// bar was disabled at launch. Returns the height actually reserved.
+fn apply_bar_height(
+    height: i32,
+    monitors: &[dwmend_platform::monitor::MonitorInfo],
+    bar_cfg: &config::Bar,
+) -> i32 {
+    if height == 0 {
+        ui::bar::set_visible(false);
+        return 0;
+    }
+    ui::bar::set_visible(true);
+    if ui::bar::is_running() {
+        ui::bar::set_height(height);
+        return height;
+    }
+    let specs = monitors
+        .iter()
+        .map(|m| ui::bar::BarSpec {
+            monitor_id: m.stable_id.clone(),
+            bounds: m.bounds,
+        })
+        .collect();
+    match ui::bar::start(specs, height, parse_bar_colors(bar_cfg)) {
+        Ok(()) => {
+            ui::bar::set_segments(bar_segments_from_cfg(bar_cfg));
+            height
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, "status bar init failed; continuing without bar");
+            0
+        }
+    }
+}
 
 /// Build a `Gaps` from the config plus the bar's reserved pixel height.
 /// Used at startup AND on config reload so the bar reservation is never lost.

@@ -244,16 +244,7 @@ impl WindowManager {
                 .unwrap_or_default();
             self.bind_workspace_to_monitor(ws_id, &m.id);
             for id in &ids {
-                if let Err(e) = dwmend_platform::window::Window(id.0).show() {
-                    tracing::warn!(
-                        hwnd = format!("{:#x}", id.0),
-                        error = %e,
-                        "show failed on new-monitor window"
-                    );
-                }
-                if let Some(mw) = self.windows.get_mut(id) {
-                    mw.hidden_by_us = false;
-                }
+                self.show_managed(*id);
             }
             let mut m = m;
             m.current_workspace = ws_id;
@@ -289,10 +280,7 @@ impl WindowManager {
                         .map(|w| w.all_windows())
                         .unwrap_or_default();
                     for id in &ids {
-                        let _ = dwmend_platform::window::Window(id.0).hide();
-                        if let Some(mw) = self.windows.get_mut(id) {
-                            mw.hidden_by_us = true;
-                        }
+                        self.hide_managed(*id);
                     }
                 }
             } else {
@@ -337,10 +325,7 @@ impl WindowManager {
                         .map(|w| w.all_windows())
                         .unwrap_or_default();
                     for id in &ids {
-                        let _ = dwmend_platform::window::Window(id.0).hide();
-                        if let Some(mw) = self.windows.get_mut(id) {
-                            mw.hidden_by_us = true;
-                        }
+                        self.hide_managed(*id);
                     }
                 }
             }

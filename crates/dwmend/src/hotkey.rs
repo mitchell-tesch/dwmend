@@ -61,6 +61,24 @@ impl HotkeyRouter {
     pub fn command_for(&self, id: HotkeyId) -> Option<Command> {
         self.id_to_command.get(&id).cloned()
     }
+
+    /// The bindings to register for the current pause state. While paused
+    /// only the ones that control DWMend itself stay registered, so every
+    /// other combo (Alt+F, Alt+Enter, ...) reaches the focused app again.
+    pub fn active_table(&self, paused: bool) -> HotkeyTable {
+        if !paused {
+            return self.table.clone();
+        }
+        self.table
+            .iter()
+            .filter(|(_, id)| {
+                self.id_to_command
+                    .get(id)
+                    .is_some_and(Command::allowed_while_paused)
+            })
+            .map(|(combo, id)| (*combo, *id))
+            .collect()
+    }
 }
 
 // ---- combo parser ----------------------------------------------------------
@@ -500,5 +518,38 @@ mod tests {
             parse_action("peek_confirm").unwrap(),
             Command::PeekConfirm
         ));
+    }
+
+    #[test]
+    fn builtin_default_keybindings_all_parse() {
+        let cfg = crate::config::Config::builtin_default();
+        let (router, errors) = HotkeyRouter::build(&cfg.keybindings);
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(router.table.len(), cfg.keybindings.len());
+    }
+
+    #[test]
+    fn paused_table_keeps_only_daemon_control_bindings() {
+        let bindings: HashMap<String, String> = [
+            ("ALT+P", "toggle_pause"),
+            ("ALT+SHIFT+R", "reload_config"),
+            ("ALT+SHIFT+Q", "quit"),
+            ("ALT+F", "toggle_monocle"),
+            ("ALT+RETURN", "peek_confirm"),
+            ("ALT+1", "workspace 1"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let (router, _) = HotkeyRouter::build(&bindings);
+
+        let paused = router.active_table(true);
+        let mut kept: Vec<String> = paused
+            .values()
+            .map(|id| format!("{:?}", router.command_for(*id).unwrap()))
+            .collect();
+        kept.sort();
+        assert_eq!(kept, ["Quit", "ReloadConfig", "TogglePause"]);
+        assert_eq!(router.active_table(false).len(), bindings.len());
     }
 }

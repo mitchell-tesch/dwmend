@@ -13,6 +13,10 @@ default-run = "dwmend"
 name = "dwmend"
 path = "src/main.rs"
 
+[[bin]]
+name = "dwmendc"
+path = "src/bin/dwmendc.rs"
+
 [dependencies]
 dwmend-platform = { workspace = true }
 dwmend-layout = { workspace = true }
@@ -48,6 +52,7 @@ features = [
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_System_LibraryLoader",
+    "Win32_System_Console",
     "Win32_System_Power",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

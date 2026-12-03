@@ -27,10 +27,11 @@
     "simplify" it away.
 
   * **Running-instance handling.** `util:CloseApplication` sends WM_CLOSE
-    to any `dwmend.exe` in the user session before the install replaces
-    the binary. The daemon's Ctrl-C handler treats that as a clean Quit,
-    so an in-place upgrade doesn't leave the user with a window-frozen
-    desktop.
+    to every top-level window of a running `dwmend.exe` / `dwmendc.exe`
+    before the install replaces the binaries. DWMend's hidden display
+    listener window turns that into a clean shutdown (every hidden window
+    is shown again), so an in-place upgrade doesn't leave the user with a
+    window-frozen desktop.
 -->
 <Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
      xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
@@ -74,10 +75,17 @@
 
     <!-- Tell any running daemon to exit cleanly before the upgrade
          overwrites its .exe. Without this the install would fail with
-         a sharing-violation error when the OS holds the binary open. -->
+         a sharing-violation error when the OS holds the binary open.
+         dwmendc.exe is covered too, for a daemon started in a terminal. -->
     <util:CloseApplication
         Id="StopDwmendDaemon"
         Target="dwmend.exe"
+        CloseMessage="yes"
+        RebootPrompt="no"
+        ElevatedCloseMessage="no" />
+    <util:CloseApplication
+        Id="StopDwmendcDaemon"
+        Target="dwmendc.exe"
         CloseMessage="yes"
         RebootPrompt="no"
         ElevatedCloseMessage="no" />
@@ -137,6 +145,20 @@
         <RemoveFolder Id="RemoveProgramsFolder"
                       Directory="ProgramsFolder"
                       On="uninstall" />
+      </Component>
+      <!-- The console build for terminals and scripts. Its own component
+           (and permanent GUID) so the dwmend.exe component's contents
+           never change across versions. -->
+      <Component Id="DwmendcExe" Guid="43A8B389-1C48-4D80-B794-E983BF08DE90">
+        <File Id="DwmendcExe"
+              Source="$(var.CargoTargetBinDir)\dwmendc.exe"
+              KeyPath="no" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\DWMend\Install"
+                       Name="console"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
       </Component>
     </ComponentGroup>
 

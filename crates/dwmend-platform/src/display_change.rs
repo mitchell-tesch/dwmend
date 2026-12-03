@@ -13,8 +13,13 @@
 //! window with `WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE` and never set
 //! `WS_VISIBLE`. Tool-window keeps it out of Alt-Tab and out of every
 //! reasonable tiling WM's manage list (including our own `filter.rs`).
+//!
+//! Being DWMend's always-present hidden top-level window, it is also where
+//! `WM_CLOSE` (an installer closing running copies) and `WM_ENDSESSION`
+//! (sign-out, Restart Manager) become a [`crate::shutdown`] request.
 
 use crate::Result;
+use crate::shutdown::{self, ShutdownReason};
 use color_eyre::eyre::eyre;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -22,8 +27,9 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
-    RegisterClassExW, TranslateMessage, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    RegisterClassExW, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_ENDSESSION, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 
@@ -34,6 +40,11 @@ pub enum DisplayEvent {
 }
 
 static EVENT_TX: std::sync::OnceLock<Sender<DisplayEvent>> = std::sync::OnceLock::new();
+
+/// Longest a sign-out or shutdown waits for DWMend's cleanup. It normally
+/// takes milliseconds; Windows starts flagging apps that hold up sign-out
+/// after about 5 s.
+const SESSION_END_CLEANUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
 /// `true` while the listener thread is running. Set on thread entry and
 /// cleared by an RAII guard on exit (including panic). Polled by the
@@ -192,6 +203,24 @@ unsafe extern "system" fn wnd_proc(
                 && let Some(tx) = EVENT_TX.get()
             {
                 let _ = tx.try_send(DisplayEvent::TopologyChanged);
+            }
+            LRESULT(0)
+        }
+        WM_CLOSE => {
+            // DefWindowProc would destroy only this helper window and silently
+            // end display-change monitoring; shut the whole daemon down instead.
+            shutdown::request(ShutdownReason::CloseRequested);
+            LRESULT(0)
+        }
+        WM_ENDSESSION => {
+            if wparam.0 != 0 {
+                shutdown::request(ShutdownReason::SessionEnding);
+                // Windows may end the process as soon as this returns, so
+                // give the daemon time to show its hidden windows again and
+                // remove the crash-recovery snapshot.
+                if !shutdown::wait_for_cleanup(SESSION_END_CLEANUP_TIMEOUT) {
+                    tracing::warn!("session ending before DWMend finished cleaning up");
+                }
             }
             LRESULT(0)
         }

@@ -8,8 +8,9 @@
 //! is needed, and uninstall is a single subcommand or one click in
 //! Settings → Apps → Startup.
 //!
-//! The recorded command line is the absolute path of the currently-running
-//! `dwmend.exe`, quoted to survive spaces. We deliberately do NOT add CLI
+//! The recorded command line is the absolute path of the windowless
+//! `dwmend.exe` (even when `dwmendc autostart enable` was typed in a
+//! terminal), quoted to survive spaces. We deliberately do NOT add CLI
 //! flags — running plain `dwmend` invokes the daemon, which is what we
 //! want.
 
@@ -43,11 +44,11 @@ impl Drop for OpenKey {
     }
 }
 
-/// Enable autostart. The path of the currently-running executable is
+/// Enable autostart. The path of the windowless daemon executable is
 /// quoted and written to the Run key. Returns the path written so the
 /// caller can echo it.
 pub fn enable() -> Result<PathBuf> {
-    let exe = std::env::current_exe().map_err(|e| eyre!("current_exe(): {e}"))?;
+    let exe = daemon_exe()?;
     let quoted = quote_path(&exe);
 
     let key = open_run_key(KEY_SET_VALUE)?;
@@ -141,6 +142,23 @@ pub fn status() -> Result<Option<PathBuf>> {
 }
 
 // ---- helpers ---------------------------------------------------------------
+
+/// The executable to launch at sign-in: the windowless `dwmend.exe`. When
+/// run from the console build (`dwmendc.exe`), use its sibling instead —
+/// registering a console program would open a window at every sign-in.
+fn daemon_exe() -> Result<PathBuf> {
+    let exe = std::env::current_exe().map_err(|e| eyre!("current_exe(): {e}"))?;
+    let is_console_build = exe
+        .file_stem()
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("dwmendc"));
+    if is_console_build {
+        let windowless = exe.with_file_name("dwmend.exe");
+        if windowless.exists() {
+            return Ok(windowless);
+        }
+    }
+    Ok(exe)
+}
 
 fn open_run_key(access: REG_SAM_FLAGS) -> Result<OpenKey> {
     let path = wide(RUN_KEY_PATH);

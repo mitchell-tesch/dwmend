@@ -36,11 +36,15 @@ bar_enabled = true
 #   "spiral"  -> alternating axis splits (canonical BSP spiral)
 # Use the `toggle_layout` action below to flip a single workspace at runtime.
 layout = "dwindle"
+# What to do when an app brings forward a window that lives on a hidden
+# workspace (e.g. clicking a link opens your browser on another workspace,
+# or you restore a minimised window from the taskbar):
+#   "switch"    -> bring that workspace to the focused monitor (default)
+#   "move_here" -> move the window onto the focused workspace
+on_hidden_window_activated = "switch"
 
 [bar]
-# Bar height in pixels. Changes require a daemon restart (the value is
-# baked into the gap composer at bring-up). Other [bar] settings are
-# hot-reloadable.
+# Bar height in pixels.
 height = 28
 # Per-zone toggles. Disabling a zone collapses it; the surrounding zones
 # reflow to fill the freed space rather than leaving an empty slot.
@@ -151,7 +155,10 @@ highlight     = ""
 #   focus_stack_next         (cycle forward through the focused stack)
 #   focus_stack_prev         (cycle backward through the focused stack)
 #   close
-#   toggle_pause
+#   toggle_pause             (while paused, only toggle_pause, reload_config
+#                              and quit stay bound, so every other combo
+#                              reaches the focused app; DWMend leaves windows
+#                              alone and catches up when resumed)
 #   reload_config
 #   peek_toggle              (open or close the workspace picker overlay;
 #                              while open, focus actions cycle the
@@ -234,14 +241,25 @@ highlight     = ""
 
 # Rules are matched in order; first match wins.
 # Match keys: exe (basename, equals), class (regex), title (regex).
+# Rules are checked when a window appears, and again on title changes during
+# its first few seconds (for apps that set their title late).
 # Action keys:
 #   action = "ignore"     -> never manage matching windows.
-#   action = "float"      -> manage but mark as floating on first show.
-#   action = "tile"       -> if the window started floating, force tiled.
+#   action = "float"      -> manage, floating at the size and position the
+#                            app chose.
+#   action = "tile"       -> keep tiled. Windows tile by default, so this
+#                            mainly stops later rules (e.g. a broader
+#                            "ignore") from matching.
+#   action = "manage"     -> tile even windows DWMend normally skips (owned,
+#                            tool or no-activate windows). Use class / title
+#                            matchers: an exe-only rule would also tile the
+#                            app's popups and menus.
 #   action = "workspace"  -> route to a specific workspace at admit time.
 #                            REQUIRES a sibling `workspace = N` field.
 #                            The user's focus stays where it is unless N
 #                            is already the focused workspace.
+# Windows of apps running as administrator are left alone unless DWMend is
+# also elevated: Windows doesn't let a normal process move or hide them.
 
 [[rules]]
 match.exe = "Spotify.exe"

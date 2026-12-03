@@ -1,10 +1,13 @@
 //! WinEvent → state mutation glue.
 
-use crate::commands::admit;
+use crate::commands::{admit, recheck_rules_after_title_change};
 use crate::config::Rule;
 use crate::ids::WindowId;
 use crate::state::WindowManager;
+use crate::window::{HiddenEvent, ShownEvent, WindowMode, classify_hidden, classify_shown};
+use dwmend_platform::window::Window;
 use dwmend_platform::winevent::WinEvent;
+use std::time::Instant;
 
 /// Dispatch a single WinEvent against the WM state.
 ///
@@ -17,8 +20,7 @@ use dwmend_platform::winevent::WinEvent;
 pub fn handle(wm: &mut WindowManager, rules: &[Rule], event: WinEvent) -> bool {
     if wm.paused {
         // While paused, still track foreground (so re-focus works post-resume)
-        // but skip everything structural. Foreground change refreshes the
-        // bar's focused-title text, so flag it as bar-dirty.
+        // but skip everything structural; resuming rescans the desktop.
         if let WinEvent::Foreground(h) = event {
             wm.set_foreground(WindowId(h));
             return true;
@@ -29,42 +31,51 @@ pub fn handle(wm: &mut WindowManager, rules: &[Rule], event: WinEvent) -> bool {
     match event {
         WinEvent::Shown(h) => {
             let id = WindowId(h);
-            let win = dwmend_platform::window::Window(h);
-            if wm.windows.contains_key(&id) {
-                // Already managed. Skip if it's our own workspace-switch
-                // SW_SHOWNOACTIVATE — swap_workspace_onto_monitor drives its
-                // own retile. Otherwise the window came back from being
-                // hidden by the app itself (tray un-minimise); reinsert into
-                // the BSP tree.
-                if wm.windows.get(&id).is_some_and(|mw| mw.hidden_by_us) {
-                    return false;
+            let Some(mw) = wm.windows.get_mut(&id) else {
+                if admit(wm, rules, Window(h)) {
+                    tracing::debug!(?h, "admitted new window");
                 }
-                let _ = wm.soft_restore(id);
                 return true;
+            };
+            let own_echo = mw.take_echo(true, Instant::now());
+            match classify_shown(own_echo, mw.hidden_by_us, Window(h).is_visible()) {
+                // Our own show arriving (whoever issued it already retiled),
+                // or a show that has since been undone.
+                ShownEvent::OwnShow | ShownEvent::Stale => false,
+                ShownEvent::AppShow => {
+                    // The app showed its window again (e.g. restored from the
+                    // tray); put it back into the layout.
+                    window_returned(wm, id);
+                    true
+                }
+                ShownEvent::Activation => {
+                    if let Err(e) = wm.activate_hidden_window(id) {
+                        tracing::warn!(error = %e, "bringing a hidden window forward failed");
+                    }
+                    true
+                }
             }
-            if admit(wm, rules, win) {
-                tracing::debug!(?h, "admitted new window");
-            }
-            true
         }
         WinEvent::Destroyed(h) => {
             let _ = wm.unmanage(WindowId(h));
             true
         }
         WinEvent::Hidden(h) => {
-            // App hid its own window (typically tray-minimise via
-            // ShowWindow(SW_HIDE)). Soft-remove from the BSP tree so the
-            // slot doesn't sit blank. Skip events caused by our own
-            // workspace-switch cloak — those are flagged via hidden_by_us.
             let id = WindowId(h);
-            if wm.windows.get(&id).is_some_and(|mw| mw.hidden_by_us) {
+            let Some(mw) = wm.windows.get_mut(&id) else {
                 return false;
+            };
+            let own_echo = mw.take_echo(false, Instant::now());
+            match classify_hidden(own_echo, mw.hidden_by_us, Window(h).is_visible()) {
+                HiddenEvent::OwnHide | HiddenEvent::Stale => false,
+                HiddenEvent::AppHide => {
+                    // App hid its own window (typically tray-minimise via
+                    // ShowWindow(SW_HIDE)). Soft-remove it from the layout so
+                    // the slot doesn't sit blank.
+                    let _ = wm.soft_remove(id);
+                    true
+                }
             }
-            if wm.windows.contains_key(&id) {
-                let _ = wm.soft_remove(id);
-                return true;
-            }
-            false
         }
         WinEvent::Cloaked(h) => {
             // Another way to tray-minimise on modern Win11 (some apps cloak
@@ -79,7 +90,6 @@ pub fn handle(wm: &mut WindowManager, rules: &[Rule], event: WinEvent) -> bool {
         }
         WinEvent::Uncloaked(h) => {
             let id = WindowId(h);
-            let win = dwmend_platform::window::Window(h);
             if wm.windows.contains_key(&id) {
                 let _ = wm.soft_restore(id);
                 return true;
@@ -87,30 +97,48 @@ pub fn handle(wm: &mut WindowManager, rules: &[Rule], event: WinEvent) -> bool {
             // OS uncloaked a window we don't know about — it may now be
             // newly manageable (typical pattern after a Virtual Desktop
             // switch back to ours).
-            let _ = admit(wm, rules, win);
+            let _ = admit(wm, rules, Window(h));
             true
         }
         WinEvent::Foreground(h) => {
-            wm.set_foreground(WindowId(h));
+            let id = WindowId(h);
+            // A window that wasn't manageable when it appeared (e.g. it was
+            // minimised when DWMend started) is picked up once it's focused.
+            if !wm.windows.contains_key(&id) {
+                admit(wm, rules, Window(h));
+            }
+            wm.set_foreground(id);
             true
         }
-        WinEvent::MoveSizeStart(_) => {
-            // Pause tiling for this window — user is dragging. We don't
-            // expose drag-to-tile in v1, so just no-op. No bar change.
+        WinEvent::MoveSizeStart(h) => {
+            // DWMend doesn't follow a window while it's being dragged or
+            // resized (it skips per-pixel location events), so hide the
+            // focus border rather than leave it at the old bounds; the end
+            // of the drag puts it back. No bar change.
+            if wm.focused_window == Some(WindowId(h)) {
+                dwmend_platform::focus_border::hide();
+            }
             false
         }
         WinEvent::MoveSizeEnd(h) => {
-            // Window stopped moving. If it's tiled, snap it back to its
-            // assigned rect (the BSP tree still owns the layout). Retile
-            // doesn't change which workspace/window is focused, so the bar
-            // pills and focused title are unchanged — no republish needed.
-            let ws_id = wm.windows.get(&WindowId(h)).map(|mw| mw.workspace);
-            if let Some(ws_id) = ws_id
-                && wm.workspaces.get(&ws_id).is_some_and(|ws| ws.is_visible())
-            {
-                let _ = wm.retile_workspace(ws_id);
-            }
-            false
+            let id = WindowId(h);
+            let Some((mode, ws_id)) = wm.windows.get(&id).map(|mw| (mw.mode, mw.workspace)) else {
+                return false;
+            };
+            let bar_changed = if mode == WindowMode::Floating {
+                // Keep the floating window where the user dropped it.
+                wm.floating_window_moved(id).unwrap_or(false)
+            } else {
+                // A tiled window snaps back to its assigned rect (the BSP
+                // tree still owns the layout). Retile doesn't change which
+                // workspace/window is focused, so no bar republish is needed.
+                if wm.workspaces.get(&ws_id).is_some_and(|ws| ws.is_visible()) {
+                    let _ = wm.retile_workspace(ws_id);
+                }
+                false
+            };
+            wm.refresh_focus_border();
+            bar_changed
         }
         WinEvent::Minimized(h) => {
             // Title-bar minimise. Same shape as tray-minimise — free the
@@ -123,13 +151,17 @@ pub fn handle(wm: &mut WindowManager, rules: &[Rule], event: WinEvent) -> bool {
             false
         }
         WinEvent::Restored(h) => {
-            // Window came back from minimise; reinsert into the BSP tree.
+            // Window came back from minimise (e.g. clicked on the taskbar).
             let id = WindowId(h);
             if wm.windows.contains_key(&id) {
-                let _ = wm.soft_restore(id);
+                window_returned(wm, id);
                 return true;
             }
-            false
+            // Minimised windows aren't managed, so one that was minimised
+            // when DWMend started joins the layout when it's restored. (If
+            // it still reads as minimised here, the Foreground event that
+            // follows the restore admits it.)
+            admit(wm, rules, Window(h))
         }
         WinEvent::LocationChanged(_h) => {
             // The platform crate's `winevent` callback now drops
@@ -142,17 +174,32 @@ pub fn handle(wm: &mut WindowManager, rules: &[Rule], event: WinEvent) -> bool {
             false
         }
         WinEvent::NameChanged(h) => {
-            // Refresh the cached title so logging and rule re-eval stay
-            // accurate. The bar only displays the *focused* window's title,
-            // so a non-focused title change does not need a repaint.
+            // Refresh the cached title so logging and IPC stay accurate. The
+            // bar only displays the *focused* window's title, so a
+            // non-focused title change does not need a repaint.
             let id = WindowId(h);
             let is_focused = wm.focused_window == Some(id);
             if let Some(mw) = wm.windows.get_mut(&id)
-                && let Ok(t) = dwmend_platform::window::Window(h).title()
+                && let Ok(t) = Window(h).title()
             {
                 mw.title = t;
             }
-            is_focused
+            recheck_rules_after_title_change(wm, rules, id) || is_focused
         }
+    }
+}
+
+/// A managed window the app made visible again (restored from the taskbar or
+/// tray) rejoins its workspace's layout. If that workspace isn't on screen,
+/// the window is now showing over another one, so handle it like any hidden
+/// window being brought forward.
+fn window_returned(wm: &mut WindowManager, id: WindowId) {
+    let _ = wm.soft_restore(id);
+    let on_screen = wm
+        .workspace_of_window(id)
+        .and_then(|ws_id| wm.workspaces.get(&ws_id))
+        .is_some_and(|ws| ws.is_visible());
+    if !on_screen && let Err(e) = wm.activate_hidden_window(id) {
+        tracing::warn!(error = %e, "bringing a returning window forward failed");
     }
 }

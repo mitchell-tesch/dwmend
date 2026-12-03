@@ -1,9 +1,17 @@
-//! Crash-recovery: persist the set of managed HWNDs to disk so that, if DWMend
-//! dies hard, the user can run `dwmend restore` and get every hidden window
-//! visible again.
+//! Crash-recovery: persist the set of windows DWMend is keeping hidden so
+//! that, if DWMend dies hard, they can be made visible again. The next
+//! daemon start does that automatically; `dwmend restore` does it on demand.
 //!
 //! File: `%LOCALAPPDATA%\dwmend\hwnds.json`
-//! Format: `[<isize>, <isize>, ...]`
+//! Format: `[{"hwnd": <isize>, "pid": <u32>, "started": <u64>}, ...]` — the
+//! windows DWMend hid (other workspaces, inactive stack members), each with
+//! its owning process's id and start time. Windows recycles window handles,
+//! so by the time a snapshot is read (after a reboot, say) a handle can name
+//! an unrelated window; an entry is only acted on while the same process
+//! still owns it. Windows an app hid itself (e.g. minimised to the tray) are
+//! left out so recovery never pops them open. Older versions wrote bare
+//! handles for every managed window; `dwmend restore` still accepts those,
+//! automatic recovery skips them.
 //!
 //! Writes are atomic: write to `.tmp` then rename. The reaper does NOT
 //! manage this file \u2014 only `manage` / `unmanage` paths in main do.
@@ -30,8 +38,49 @@ use crate::state::WindowManager;
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use crossbeam_channel::{Sender, TrySendError, bounded};
+use dwmend_platform::window::Window;
+use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::thread::JoinHandle;
+
+/// A hidden window as recorded in the snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+struct HiddenWindow {
+    hwnd: isize,
+    pid: u32,
+    /// Start time of process `pid` (`FILETIME` ticks); 0 if it couldn't be read.
+    started: u64,
+}
+
+impl HiddenWindow {
+    /// `hwnd` with its current owning process, or `None` if it's gone.
+    fn capture(hwnd: isize) -> Option<Self> {
+        let w = Window(hwnd);
+        let pid = w.process_id();
+        (pid != 0).then(|| Self {
+            hwnd,
+            pid,
+            started: w.process_start_time().unwrap_or(0),
+        })
+    }
+
+    /// The window, if it still exists and the same process owns it.
+    fn live_window(self) -> Option<Window> {
+        (Self::capture(self.hwnd) == Some(self)).then_some(Window(self.hwnd))
+    }
+}
+
+#[derive(Debug, PartialEq, Deserialize)]
+#[serde(untagged)]
+enum SnapshotEntry {
+    Checked(HiddenWindow),
+    /// A bare handle, as written by older versions.
+    Legacy(isize),
+}
+
+fn parse_snapshot(bytes: &[u8]) -> serde_json::Result<Vec<SnapshotEntry>> {
+    serde_json::from_slice(bytes)
+}
 
 pub fn snapshot_path() -> Result<PathBuf> {
     let dir = data_dir()?;
@@ -39,14 +88,18 @@ pub fn snapshot_path() -> Result<PathBuf> {
     Ok(dir.join("hwnds.json"))
 }
 
-/// Atomically write `ids` to the snapshot file. Caller is expected to
-/// already have copied the id list out of `WindowManager` so this function
-/// can be invoked WITHOUT holding the WM mutex — every operation here is
-/// disk I/O.
+/// Atomically write the windows `ids` to the snapshot file, each with its
+/// owning process. Caller is expected to already have copied the id list
+/// out of `WindowManager` so this function can be invoked WITHOUT holding
+/// the WM mutex — everything here is process queries and disk I/O.
 pub fn save_ids(ids: &[isize]) -> Result<()> {
+    let entries: Vec<HiddenWindow> = ids
+        .iter()
+        .filter_map(|&id| HiddenWindow::capture(id))
+        .collect();
     let path = snapshot_path()?;
     let tmp = path.with_extension("json.tmp");
-    let bytes = serde_json::to_vec(ids).map_err(|e| eyre!("serialize hwnds: {e}"))?;
+    let bytes = serde_json::to_vec(&entries).map_err(|e| eyre!("serialize hwnds: {e}"))?;
     std::fs::write(&tmp, bytes).map_err(|e| eyre!("write {}: {e}", tmp.display()))?;
     std::fs::rename(&tmp, &path).map_err(|e| eyre!("rename {}: {e}", path.display()))?;
     Ok(())
@@ -57,8 +110,42 @@ pub fn save_ids(ids: &[isize]) -> Result<()> {
 /// the event loop while holding `wm.lock()` — copy the ids first and use
 /// `save_ids` instead.
 pub fn save(wm: &WindowManager) -> Result<()> {
-    let ids: Vec<isize> = wm.windows.keys().map(|w| w.0).collect();
-    save_ids(&ids)
+    save_ids(&wm.hidden_window_ids())
+}
+
+/// Called at daemon startup, before anything overwrites the snapshot. A
+/// snapshot only survives an unclean exit (a clean one deletes it), so any
+/// window it lists that is still hidden was hidden by a DWMend that crashed
+/// or was killed: show it again so this session can manage it. Returns how
+/// many windows were shown.
+pub fn unhide_after_unclean_exit() -> usize {
+    let entries = match snapshot_path()
+        .and_then(|p| std::fs::read(&p).map_err(|e| eyre!("read {}: {e}", p.display())))
+    {
+        Ok(bytes) => parse_snapshot(&bytes).unwrap_or_default(),
+        Err(_) => return 0, // no snapshot: the last session exited cleanly
+    };
+    let mut shown = 0;
+    for entry in entries {
+        // Bare handles can't be checked, and older versions also listed
+        // windows apps had hidden themselves.
+        let SnapshotEntry::Checked(hidden) = entry else {
+            continue;
+        };
+        if let Some(w) = hidden.live_window()
+            && !w.is_visible()
+            && w.show().is_ok()
+        {
+            shown += 1;
+        }
+    }
+    if shown > 0 {
+        tracing::warn!(
+            shown,
+            "previous session ended uncleanly; showed the windows it had hidden"
+        );
+    }
+    shown
 }
 
 /// Remove the snapshot — called on clean shutdown so a subsequent `restore`
@@ -84,17 +171,20 @@ pub fn run_restore() -> Result<()> {
         }
         Err(e) => return Err(eyre!("read {}: {e}", path.display())),
     };
-    let ids: Vec<isize> = serde_json::from_slice(&bytes)
-        .map_err(|e| eyre!("parse snapshot {}: {e}", path.display()))?;
+    let entries =
+        parse_snapshot(&bytes).map_err(|e| eyre!("parse snapshot {}: {e}", path.display()))?;
 
     let mut ok = 0usize;
-    let mut dead = 0usize;
-    for id in ids {
-        let w = dwmend_platform::window::Window(id);
-        if !w.is_alive() {
-            dead += 1;
+    let mut gone = 0usize;
+    for entry in entries {
+        let window = match entry {
+            SnapshotEntry::Checked(hidden) => hidden.live_window(),
+            SnapshotEntry::Legacy(hwnd) => Some(Window(hwnd)).filter(|w| w.is_alive()),
+        };
+        let Some(w) = window else {
+            gone += 1;
             continue;
-        }
+        };
         // `show()` is `ShowWindowAsync(SW_SHOWNOACTIVATE)` — brings the
         // window back without stealing focus. `restore` un-minimises any
         // window that was minimised when DWMend died.
@@ -102,7 +192,7 @@ pub fn run_restore() -> Result<()> {
         let _ = w.restore();
         ok += 1;
     }
-    tracing::info!(restored = ok, dead, "restore complete");
+    tracing::info!(restored = ok, gone, "restore complete");
     // Whether successful or not, drop the snapshot — the next normal run
     // will rebuild it from scratch.
     let _ = std::fs::remove_file(&path);
@@ -196,5 +286,28 @@ impl Writer {
 impl Drop for Writer {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_current_and_legacy_snapshots() {
+        let hidden = HiddenWindow {
+            hwnd: 0x1234,
+            pid: 42,
+            started: 133_900_000_000_000_000,
+        };
+        let current = serde_json::to_vec(&[hidden]).unwrap();
+        assert_eq!(
+            parse_snapshot(&current).unwrap(),
+            vec![SnapshotEntry::Checked(hidden)]
+        );
+        assert_eq!(
+            parse_snapshot(b"[4660, 22]").unwrap(),
+            vec![SnapshotEntry::Legacy(4660), SnapshotEntry::Legacy(22)]
+        );
     }
 }

@@ -79,8 +79,10 @@ jobs:
       - name: Compute SHA-256
         shell: pwsh
         run: |
-          $hash = (Get-FileHash -Algorithm SHA256 target\release\dwmend.exe).Hash.ToLower()
-          "$hash *dwmend.exe" | Out-File -Encoding ASCII -NoNewline target\release\dwmend.exe.sha256
+          foreach ($exe in 'dwmend.exe', 'dwmendc.exe') {
+            $hash = (Get-FileHash -Algorithm SHA256 "target\release\$exe").Hash.ToLower()
+            "$hash *$exe" | Out-File -Encoding ASCII -NoNewline "target\release\$exe.sha256"
+          }
 
       # ---- MSI installer build ------------------------------------------
       #
@@ -173,6 +175,8 @@ jobs:
           New-Item -ItemType Directory -Force -Path artifacts | Out-Null
           Copy-Item target\release\dwmend.exe artifacts\
           Copy-Item target\release\dwmend.exe.sha256 artifacts\
+          Copy-Item target\release\dwmendc.exe artifacts\
+          Copy-Item target\release\dwmendc.exe.sha256 artifacts\
           Copy-Item target\wix\dwmend.msi artifacts\
           Copy-Item target\wix\dwmend.msi.sha256 artifacts\
           Copy-Item assets\config.toml artifacts\dwmend.config.example.toml
@@ -183,6 +187,8 @@ jobs:
           files: |
             artifacts/dwmend.exe
             artifacts/dwmend.exe.sha256
+            artifacts/dwmendc.exe
+            artifacts/dwmendc.exe.sha256
             artifacts/dwmend.msi
             artifacts/dwmend.msi.sha256
             artifacts/dwmend.config.example.toml

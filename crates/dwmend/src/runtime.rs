@@ -9,19 +9,29 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
 use windows::Win32::System::Threading::CreateMutexW;
-use windows::core::w;
+use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+use windows::core::{PCWSTR, w};
 
 /// Configure tracing: a daily-rolling file appender under
-/// `%LOCALAPPDATA%\dwmend\dwmend.log.<date>` plus a colorised stderr
-/// layer. The returned guard must be kept alive for the duration of the
-/// process so the non-blocking writer can drain on shutdown.
-pub fn setup_tracing() -> Result<tracing_appender::non_blocking::WorkerGuard> {
+/// `%LOCALAPPDATA%\dwmend\dwmend.log.<date>`, plus a colorised stderr layer
+/// for the console build (`console_logs`). The returned guard must be kept
+/// alive for the duration of the process so the non-blocking writer can
+/// drain on shutdown.
+pub fn setup_tracing(console_logs: bool) -> Result<tracing_appender::non_blocking::WorkerGuard> {
     let dir = config::data_dir()?;
     std::fs::create_dir_all(&dir)?;
     let appender = tracing_appender::rolling::daily(&dir, "dwmend.log");
     let (nb, guard) = tracing_appender::non_blocking(appender);
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
+    // Console layer — direct, unbuffered writes to stderr so the operator
+    // sees every event in real time even if stdout is being piped.
+    let console = console_logs.then(|| {
+        tracing_subscriber::fmt::layer()
+            .with_ansi(true)
+            .with_writer(std::io::stderr)
+    });
     tracing_subscriber::registry()
         .with(filter)
         // File layer — non-blocking, may delay-flush briefly.
@@ -30,16 +40,33 @@ pub fn setup_tracing() -> Result<tracing_appender::non_blocking::WorkerGuard> {
                 .with_ansi(false)
                 .with_writer(nb),
         )
-        // Console layer — direct, unbuffered writes to stderr so the operator
-        // sees every event in real time even if stdout is being piped.
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_ansi(true)
-                .with_writer(std::io::stderr),
-        )
+        .with(console)
         .try_init()
         .map_err(|e| eyre!("tracing init: {e}"))?;
     Ok(guard)
+}
+
+/// Attach to the console of the process that started us — the terminal a
+/// subcommand was typed in — so the windowless `dwmend.exe` can print. Does
+/// nothing when there is none (launched from Explorer or a hotkey tool).
+pub fn attach_parent_console() {
+    // SAFETY: AttachConsole has no memory-safety preconditions.
+    let _ = unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+}
+
+/// Show a modal error message. Used when the windowless daemon can't start,
+/// since it has no console to print to.
+pub fn show_error_dialog(message: &str) {
+    let text: Vec<u16> = message.encode_utf16().chain(std::iter::once(0)).collect();
+    // SAFETY: both strings are NUL-terminated UTF-16 that outlive the call.
+    unsafe {
+        MessageBoxW(
+            None,
+            PCWSTR(text.as_ptr()),
+            w!("DWMend"),
+            MB_OK | MB_ICONERROR,
+        );
+    }
 }
 
 pub fn install_panic_hook() {

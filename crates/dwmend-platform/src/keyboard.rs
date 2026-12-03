@@ -26,15 +26,24 @@
 //!   1. Creates a message-only window
 //!   2. Iterates the table and calls `RegisterHotKey` for each entry
 //!   3. Pumps `GetMessage` and forwards `WM_HOTKEY` events to a channel
+//!
+//! [`restart`] swaps in a different table (config reload, pause / resume) by
+//! stopping that thread, which releases its hotkeys, and starting a new one.
 
 use crate::Result;
 use color_eyre::eyre::eyre;
-use crossbeam_channel::{Receiver, Sender, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use std::collections::HashMap;
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
-use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use std::os::windows::io::AsRawHandle;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{
+    ERROR_CLASS_ALREADY_EXISTS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM,
+};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::Threading::GetThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     HOT_KEY_MODIFIERS, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, RegisterHotKey,
     UnregisterHotKey,
@@ -98,12 +107,24 @@ pub struct HotkeyMatch {
 // ---- shared state ----------------------------------------------------------
 
 static EVENT_TX: OnceLock<Sender<HotkeyMatch>> = OnceLock::new();
-static LISTENER_TID: AtomicIsize = AtomicIsize::new(0);
+
+/// The current listener thread, if one has been started.
+static LISTENER: Mutex<Option<Listener>> = Mutex::new(None);
+
+struct Listener {
+    handle: JoinHandle<()>,
+    /// Win32 thread id, the target of `WM_QUIT`.
+    tid: u32,
+}
 
 /// `true` while a listener thread is running. Cleared by an RAII guard in
 /// the thread on any exit path including panic. Polled by the daemon's
 /// supervisor tick to detect silent thread death.
 static LISTENER_ALIVE: AtomicBool = AtomicBool::new(false);
+
+/// How long to wait for a listener thread to register its hotkeys, or to
+/// exit and release them.
+const THREAD_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// When true, the host-side dispatcher should ignore non-toggle commands.
 /// (We don't suppress the WM_HOTKEY itself; the host crate decides what to
@@ -116,14 +137,17 @@ pub static PAUSED: AtomicBool = AtomicBool::new(false);
 ///
 /// Returns a `Receiver<HotkeyMatch>` for incoming events. The thread owns
 /// the registrations for its lifetime; calling [`stop`] cleanly unregisters
-/// them. May be called only once per process.
+/// them. May be called only once per process. If the thread fails to come
+/// up, the error is logged and the daemon's supervisor retries via
+/// [`restart`].
 pub fn start(table: HotkeyTable) -> Result<Receiver<HotkeyMatch>> {
     let (tx, rx) = unbounded();
     if EVENT_TX.set(tx).is_err() {
         return Err(eyre!("keyboard::start called more than once"));
     }
-
-    spawn_thread(table)?;
+    if let Err(e) = spawn_listener(table) {
+        tracing::error!(error = %e, "hotkey listener failed to start");
+    }
     Ok(rx)
 }
 
@@ -133,106 +157,107 @@ pub fn is_alive() -> bool {
     LISTENER_ALIVE.load(Ordering::SeqCst)
 }
 
-fn spawn_thread(table: HotkeyTable) -> Result<()> {
-    // Set ALIVE before spawn to close the race where a supervisor tick
-    // sees `false` between our spawn call and the new thread reaching its
-    // RAII guard. The thread will set it again on entry; the guard clears
-    // it on exit. If `spawn` itself fails we restore `false` here.
-    LISTENER_ALIVE.store(true, Ordering::SeqCst);
-    std::thread::Builder::new()
-        .name("dwmend-hotkeys".into())
-        .spawn(move || run_listener_thread(table))
-        .map_err(|e| {
-            LISTENER_ALIVE.store(false, Ordering::SeqCst);
-            eyre!("failed to spawn dwmend-hotkeys thread: {e}")
-        })?;
-    Ok(())
+/// Cooperative shutdown: ask the hotkey thread to exit, which unregisters
+/// its hotkeys, without waiting for it.
+pub fn stop() {
+    if let Some(listener) = lock_listener().as_ref() {
+        post_quit(listener.tid);
+    }
 }
 
-/// Cooperative shutdown — post WM_QUIT to the hotkey thread.
-pub fn stop() {
-    let tid = LISTENER_TID.load(Ordering::SeqCst) as u32;
-    if tid == 0 {
-        return;
+/// Replace the registered hotkeys with `table`: stop the listener thread,
+/// wait for it to release its hotkeys, then start a new one and wait for it
+/// to register `table`. The channel returned by [`start`] carries on
+/// unchanged. `RegisterHotKey` has no "swap registrations" API, so this is
+/// how a config reload or a pause toggle changes the bindings.
+///
+/// Must be called only after [`start`]. Fails without starting a new thread
+/// if the old one doesn't exit within 500 ms, in which case its bindings
+/// stay active.
+pub fn restart(table: HotkeyTable) -> Result<()> {
+    if EVENT_TX.get().is_none() {
+        return Err(eyre!("keyboard::restart called before start"));
     }
-    // SAFETY: posting to a thread ID is always safe.
+    stop_listener()?;
+    spawn_listener(table)
+}
+
+fn lock_listener() -> MutexGuard<'static, Option<Listener>> {
+    LISTENER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn post_quit(tid: u32) {
+    // SAFETY: posting to a thread id is always safe; it fails harmlessly if
+    // the thread has already exited.
     unsafe {
         let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
     }
 }
 
-/// Tear down the current listener and respawn it with `table`. The
-/// channel published by [`start`] is preserved \u2014 the new thread reads
-/// the same `EVENT_TX` slot \u2014 so the daemon's existing
-/// `Receiver<HotkeyMatch>` keeps working without reconnection.
-///
-/// Must be called only after [`start`]. Returns an error if the previous
-/// listener thread fails to exit within 500\u00a0ms (suggests a hung message
-/// pump) so the caller can surface a "still on old bindings" warning
-/// rather than spawning a duplicate thread.
-///
-/// Used by `dwmend.exe`'s config-reload path to apply `[keybindings]`
-/// edits without making the user restart the daemon. `RegisterHotKey`
-/// itself doesn't expose a "swap registrations" API \u2014 the only honest
-/// way to pick up a new combo is to destroy the owning HWND and rebuild.
-pub fn restart(table: HotkeyTable) -> Result<()> {
-    if EVENT_TX.get().is_none() {
-        return Err(eyre!("keyboard::restart called before start"));
-    }
-
-    // Tell the old thread to exit. It clears LISTENER_TID to 0 right
-    // before returning from its message pump, which is our "done"
-    // signal. We deliberately spin-wait rather than block-on-join
-    // because we don't store a `JoinHandle` (the original `start`
-    // didn't either, and threading a handle through every `OnceLock`
-    // path would be a wider refactor).
-    let old_tid = LISTENER_TID.load(Ordering::SeqCst) as u32;
-    if old_tid != 0 {
-        // SAFETY: posting to a thread ID is always safe.
-        unsafe {
-            let _ = PostThreadMessageW(old_tid, WM_QUIT, WPARAM(0), LPARAM(0));
-        }
-    }
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(500);
-    while LISTENER_TID.load(Ordering::SeqCst) != 0 {
-        if std::time::Instant::now() >= deadline {
+/// Stop the listener thread and wait until it has exited, releasing its
+/// hotkeys.
+fn stop_listener() -> Result<()> {
+    let mut slot = lock_listener();
+    let Some(listener) = slot.take() else {
+        return Ok(());
+    };
+    post_quit(listener.tid);
+    let deadline = Instant::now() + THREAD_TIMEOUT;
+    while !listener.handle.is_finished() {
+        if Instant::now() >= deadline {
+            // Keep tracking it so a later attempt can still stop it.
+            *slot = Some(listener);
             return Err(eyre!(
-                "previous hotkey listener did not exit within 500 ms; \
-                 hot-reload aborted, old bindings remain active"
+                "hotkey listener did not exit within 500 ms; its bindings remain active"
             ));
         }
-        std::thread::sleep(std::time::Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(5));
     }
-
-    // Old thread is gone (HWND destroyed, hotkeys unregistered, TID
-    // cleared). Spawn the replacement, reusing the same channel.
-    std::thread::Builder::new()
-        .name("dwmend-hotkeys".into())
-        .spawn(move || run_listener_thread(table))
-        .map_err(|e| eyre!("failed to respawn dwmend-hotkeys thread: {e}"))?;
+    let _ = listener.handle.join();
     Ok(())
+}
+
+/// Start a listener thread for `table` and wait until it has registered it.
+fn spawn_listener(table: HotkeyTable) -> Result<()> {
+    let (ready_tx, ready_rx) = bounded::<()>(1);
+    // Set before spawning so a supervisor tick can't mistake a listener
+    // that is still starting for a dead one.
+    LISTENER_ALIVE.store(true, Ordering::SeqCst);
+    let handle = std::thread::Builder::new()
+        .name("dwmend-hotkeys".into())
+        .spawn(move || run_listener_thread(table, ready_tx))
+        .map_err(|e| {
+            LISTENER_ALIVE.store(false, Ordering::SeqCst);
+            eyre!("failed to spawn dwmend-hotkeys thread: {e}")
+        })?;
+    // SAFETY: the join handle owns a valid thread handle.
+    let tid = unsafe { GetThreadId(HANDLE(handle.as_raw_handle())) };
+    let ready = ready_rx.recv_timeout(THREAD_TIMEOUT);
+    // Tracked even if it failed to start, so the next restart joins it.
+    *lock_listener() = Some(Listener { handle, tid });
+    match ready {
+        Ok(()) => Ok(()),
+        Err(RecvTimeoutError::Disconnected) => {
+            Err(eyre!("hotkey listener could not create its window"))
+        }
+        Err(RecvTimeoutError::Timeout) => Err(eyre!("hotkey listener did not start within 500 ms")),
+    }
 }
 
 // ---- listener thread --------------------------------------------------------
 
-fn run_listener_thread(table: HotkeyTable) {
-    // RAII guard: clears LISTENER_ALIVE / LISTENER_TID on any exit path,
-    // including panics. The supervisor in daemon.rs polls `is_alive()`
-    // and calls `restart()` when this flips to false, so a clean teardown
-    // signal here is the supervisor's only fault-detection input.
+fn run_listener_thread(table: HotkeyTable, ready: Sender<()>) {
+    // RAII guard: clears LISTENER_ALIVE on any exit path, including panics.
+    // The supervisor in daemon.rs polls `is_alive()` and calls `restart()`
+    // when this flips to false, so a clean teardown signal here is the
+    // supervisor's only fault-detection input.
     struct AliveGuard;
     impl Drop for AliveGuard {
         fn drop(&mut self) {
-            LISTENER_TID.store(0, Ordering::SeqCst);
             LISTENER_ALIVE.store(false, Ordering::SeqCst);
         }
     }
     let _alive = AliveGuard;
-    LISTENER_ALIVE.store(true, Ordering::SeqCst);
-
-    // SAFETY: GetCurrentThreadId is always safe.
-    let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() } as isize;
-    LISTENER_TID.store(tid, Ordering::SeqCst);
 
     let Some(hwnd) = create_message_window() else {
         tracing::error!("hotkey listener: could not create message window");
@@ -269,16 +294,17 @@ fn run_listener_thread(table: HotkeyTable) {
     tracing::info!(
         registered = index.len(),
         failed = conflicts.len(),
-        tid = tid,
         "hotkey listener started"
     );
+    let _ = ready.send(());
 
-    // Message pump. WM_HOTKEY arrives here for each registered combo.
+    // Message pump. WM_HOTKEY arrives here for each registered combo. No
+    // window filter: `WM_QUIT` is a thread message, which GetMessage only
+    // returns when it isn't restricted to one window.
     let mut msg = MSG::default();
     loop {
-        // SAFETY: msg is a valid out-param; restricting to our hwnd avoids
-        // chewing through unrelated thread messages.
-        let r = unsafe { GetMessageW(&mut msg, Some(hwnd), 0, 0) };
+        // SAFETY: msg is a valid out-param.
+        let r = unsafe { GetMessageW(&mut msg, None, 0, 0) };
         if r.0 <= 0 {
             // WM_QUIT (0) or error (-1).
             break;
@@ -310,7 +336,6 @@ fn run_listener_thread(table: HotkeyTable) {
     }
     // SAFETY: hwnd valid.
     let _ = unsafe { DestroyWindow(hwnd) };
-    LISTENER_TID.store(0, Ordering::SeqCst);
     tracing::info!("hotkey listener exited");
 }
 
@@ -335,7 +360,10 @@ fn create_message_window() -> Option<HWND> {
     };
     // SAFETY: wnd_class is fully initialised; class_name is a null-terminated wstr.
     let atom = unsafe { RegisterClassExW(&wnd_class) };
-    if atom == 0 {
+    // The class outlives the thread that registered it, so every listener
+    // after the first finds it already registered.
+    // SAFETY: GetLastError has no preconditions.
+    if atom == 0 && unsafe { GetLastError() } != ERROR_CLASS_ALREADY_EXISTS {
         tracing::error!("RegisterClassExW failed for hotkey listener");
         return None;
     }
@@ -382,4 +410,25 @@ unsafe extern "system" fn wnd_proc(
 /// Convert a byte literal ending in `\0` to a Vec<u16> null-terminated wstr.
 fn utf16(bytes: &[u8]) -> Vec<u16> {
     bytes.iter().map(|&b| b as u16).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // The only test that may call `start` (it works once per process). An
+    // empty table registers no hotkeys, so it doesn't clash with a running
+    // DWMend.
+    #[test]
+    fn restart_replaces_the_running_listener() {
+        let _rx = start(HotkeyTable::new()).expect("start");
+        assert!(is_alive());
+        // Twice: each restart must stop a listener and re-create its window.
+        for _ in 0..2 {
+            restart(HotkeyTable::new()).expect("restart");
+            assert!(is_alive());
+        }
+        stop_listener().expect("stop");
+        assert!(!is_alive());
+    }
 }

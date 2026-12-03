@@ -42,6 +42,7 @@ pub fn is_manageable_inputs(
     visible: bool,
     minimized: bool,
     cloaked_by_shell: bool,
+    higher_integrity: bool,
     has_owner: bool,
     style: u32,
     ex_style: u32,
@@ -66,6 +67,26 @@ pub fn is_manageable_inputs(
     if cloaked_by_shell {
         return false;
     }
+    // Shell blocklist.
+    if SHELL_CLASS_BLOCKLIST
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(class))
+    {
+        return false;
+    }
+    // Elevated windows can't be moved or hidden by a non-elevated DWMend
+    // (User Interface Privilege Isolation), so tiling them would leave a
+    // slot they never move into and a window that shows on every workspace.
+    if higher_integrity {
+        return false;
+    }
+    // User rules \u2014 first match wins. `ignore` vetoes management and
+    // `manage` skips the style heuristics below.
+    match matching_action(rules, exe, class, title) {
+        Some(RuleAction::Ignore) => return false,
+        Some(RuleAction::Manage) => return true,
+        _ => {}
+    }
     // Owned windows (popups, dialogs owned by an app) are app-controlled.
     if has_owner {
         return false;
@@ -82,41 +103,24 @@ pub fn is_manageable_inputs(
     // windows) or look like a top-level popup (some apps draw their own).
     let has_caption = (style & WS_CAPTION.0) != 0;
     let is_popup_topish = (style & WS_POPUP.0) != 0;
-    if !has_caption && !is_popup_topish {
-        return false;
-    }
-    // Shell blocklist.
-    if SHELL_CLASS_BLOCKLIST
-        .iter()
-        .any(|c| c.eq_ignore_ascii_case(class))
-    {
-        return false;
-    }
-    // User rules \u2014 first match wins; only `ignore` vetoes management.
-    for rule in rules {
-        if rule.matches(exe, class, title) {
-            if matches!(rule.action, RuleAction::Ignore) {
-                return false;
-            }
-            break;
-        }
-    }
-    true
+    has_caption || is_popup_topish
 }
 
 /// What `is_manageable` should consider — keeps the function pure & testable.
 pub fn is_manageable(win: Window, rules: &[Rule]) -> bool {
-    if !win.is_alive() {
+    // Cheap checks first; the process queries below aren't free.
+    if !win.is_alive() || !win.is_visible() || win.is_minimized() || win.is_cloaked_by_shell() {
         return false;
     }
     let class = win.class().unwrap_or_default();
     let title = win.title().unwrap_or_default();
     let exe = win.exe_name();
     is_manageable_inputs(
-        true, // alive
-        win.is_visible(),
-        win.is_minimized(),
-        win.is_cloaked_by_shell(),
+        true,  // alive
+        true,  // visible
+        false, // minimized
+        false, // cloaked_by_shell
+        win.has_higher_integrity_than_self(),
         win.owner().is_some(),
         win.style().0,
         win.ex_style().0,
@@ -127,17 +131,12 @@ pub fn is_manageable(win: Window, rules: &[Rule]) -> bool {
     )
 }
 
-/// Look up the first matching user rule for this window (used by both
-/// `is_manageable` and by `events.rs` for float-on-create rules).
-pub fn first_matching_action(win: Window, class: &str, rules: &[Rule]) -> Option<RuleAction> {
-    let title = win.title().unwrap_or_default();
-    let exe = win.exe_name();
-    for rule in rules {
-        if rule.matches(&exe, class, &title) {
-            return Some(rule.action);
-        }
-    }
-    None
+/// The action of the first `[[rules]]` entry matching these window properties.
+pub fn matching_action(rules: &[Rule], exe: &str, class: &str, title: &str) -> Option<RuleAction> {
+    rules
+        .iter()
+        .find(|rule| rule.matches(exe, class, title))
+        .map(|rule| rule.action)
 }
 
 #[cfg(test)]
@@ -157,6 +156,7 @@ mod tests {
             visible: true,
             minimized: false,
             cloaked_by_shell: false,
+            higher_integrity: false,
             has_owner: false,
             style: WS_CAPTION.0,
             ex_style: 0,
@@ -172,6 +172,7 @@ mod tests {
         visible: bool,
         minimized: bool,
         cloaked_by_shell: bool,
+        higher_integrity: bool,
         has_owner: bool,
         style: u32,
         ex_style: u32,
@@ -188,6 +189,7 @@ mod tests {
                 self.visible,
                 self.minimized,
                 self.cloaked_by_shell,
+                self.higher_integrity,
                 self.has_owner,
                 self.style,
                 self.ex_style,
@@ -199,9 +201,68 @@ mod tests {
         }
     }
 
+    fn rule(exe: Option<&str>, class: Option<&str>, action: RuleAction) -> Rule {
+        Rule {
+            exe: exe.map(str::to_string),
+            class_re: class.map(|c| Regex::new(c).unwrap()),
+            title_re: None,
+            action,
+        }
+    }
+
     #[test]
     fn normal_app_window_is_manageable() {
         assert!(normal().run());
+    }
+
+    #[test]
+    fn elevated_window_rejected() {
+        // A non-elevated DWMend can't move or hide it (UIPI).
+        let mut a = normal();
+        a.higher_integrity = true;
+        assert!(!a.run());
+    }
+
+    #[test]
+    fn manage_rule_overrides_style_heuristics() {
+        // e.g. a Java app whose main window is owned by a hidden app window.
+        let mut a = normal();
+        a.class = "SunAwtFrame".into();
+        a.has_owner = true;
+        a.ex_style |= WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0;
+        a.style = 0;
+        a.rules = vec![rule(None, Some("^SunAwtFrame$"), RuleAction::Manage)];
+        assert!(a.run());
+    }
+
+    #[test]
+    fn tile_rule_keeps_style_heuristics() {
+        let mut a = normal();
+        a.ex_style |= WS_EX_TOOLWINDOW.0;
+        a.rules = vec![rule(Some("firefox.exe"), None, RuleAction::Tile)];
+        assert!(!a.run());
+    }
+
+    #[test]
+    fn manage_rule_cannot_override_shell_visibility_or_elevation_checks() {
+        let manage_explorer = vec![rule(Some("explorer.exe"), None, RuleAction::Manage)];
+        let mut taskbar = normal();
+        taskbar.exe = "explorer.exe".into();
+        taskbar.class = "Shell_TrayWnd".into();
+        taskbar.rules = manage_explorer.clone();
+        assert!(!taskbar.run());
+
+        let mut hidden = normal();
+        hidden.exe = "explorer.exe".into();
+        hidden.visible = false;
+        hidden.rules = manage_explorer.clone();
+        assert!(!hidden.run());
+
+        let mut elevated = normal();
+        elevated.exe = "explorer.exe".into();
+        elevated.higher_integrity = true;
+        elevated.rules = manage_explorer;
+        assert!(!elevated.run());
     }
 
     #[test]

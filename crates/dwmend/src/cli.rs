@@ -80,7 +80,8 @@ pub fn print_help() {
     println!(
         "dwmend — Windows 11 tiling window manager\n\n\
         USAGE:\n  \
-            dwmend                       Run the daemon (default).\n  \
+            dwmend                       Run the daemon (default). dwmend.exe has no console window;\n  \
+                                         dwmendc.exe runs it in the foreground with live logs.\n  \
             dwmend dryrun                Print what DWMend would manage without moving any.\n  \
             dwmend restore               Restore visibility of windows DWMend hid before a crash.\n  \
             dwmend cmd \"<action>\"       Send a command to the running daemon (e.g. \"focus left\").\n  \
@@ -88,6 +89,8 @@ pub fn print_help() {
             dwmend autostart enable      Register DWMend to launch on sign-in (HKCU Run key).\n  \
             dwmend autostart disable     Remove the autostart entry.\n  \
             dwmend autostart status      Show whether autostart is enabled.\n  \
-            dwmend help                  Show this message.\n"
+            dwmend help                  Show this message.\n\n\
+        In terminals and scripts, use dwmendc.exe: it is the console build, so the\n\
+        shell waits for it, sees its exit code and can pipe its output.\n"
     );
 }

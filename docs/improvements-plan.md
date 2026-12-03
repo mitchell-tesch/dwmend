@@ -1,0 +1,269 @@
+# DWMend improvements plan
+
+Handoff from the review and bug-fix session of 2026-12-03, for continuing in a fresh session. It stands on its own: read sections 1 to 3, settle the decisions in section 3, then work through the batches in section 6.
+
+## 1. Where things stand
+
+**Code state:** `main` at `505ae4e`, plus uncommitted bug-fix work (39 files). Commit it before starting new work, so each improvement lands as its own reviewable change.
+
+That uncommitted work fixes the ten bugs from the review and the problems found while fixing them:
+
+| Area | What changed |
+|---|---|
+| Executables | `dwmend.exe` no longer opens a console window. A new console twin, `dwmendc.exe`, is for terminals and scripts. Installer and sign-out close requests shut DWMend down cleanly. |
+| Crash recovery | Starting DWMend shows the windows a crashed session left hidden. Snapshot entries record each window's process id and start time, so a reused window handle is never acted on. |
+| Hidden windows | When an app brings forward a window on a hidden workspace, DWMend switches to that workspace. `on_hidden_window_activated = "move_here"` moves the window instead. |
+| Floating windows | Floats stay where you drag them, and monocle no longer stretches them. The focus border hides during a mouse drag or resize and is redrawn where the window is dropped. |
+| Pause | Pausing releases every hotkey except pause, reload and quit, and blocks other commands. Resuming catches up on window changes. Restarting the hotkey listener never worked before, so neither did keybinding hot reload. |
+| Startup windows | Windows that were minimised when DWMend started are tiled once they're restored or focused. |
+| Config | A broken config at startup falls back to the built-in defaults and shows a one-line error. The file watcher reloads once a save has finished. `bar_enabled` hot-reloads. |
+| Rules | `float` applies as the window appears. A new `manage` action tiles windows DWMend normally skips. Title rules are re-checked for 3 s after a window appears. A late `ignore` match shows the window again if DWMend had hidden it. |
+| Elevated apps | Exe names now resolve. Windows of higher-integrity (administrator) processes are left alone. |
+| Show/hide tracking | Bursts of shows and hides from rapid workspace switching are matched to DWMend's own operations in order, instead of being mistaken for the app's. |
+
+**Verified:**
+- **Build checks:**
+  - `cargo fmt`.
+  - `cargo clippy --workspace --all-targets -- -D warnings`, clean apart from 5 pre-existing manifest warnings (see Q3).
+  - `cargo test --workspace --all-targets`: 100 + 39 + 1 tests.
+- **Live on the dev machine:**
+  - Startup.
+  - Pause swapping the hotkeys from 43 to 2 and back.
+  - A half-written config save causing exactly one reload.
+  - Keybinding hot reload.
+  - Bar on/off.
+  - Rapid workspace switching.
+  - Hidden-window activation.
+  - Floating-window drag.
+  - Crash recovery after a hard kill.
+  - A broken config at startup.
+  - Autostart enable/disable.
+  - A clean quit.
+
+**Not yet verified:**
+- The MSI build (WiX isn't installed on the dev machine), and whether WiX's `CloseApplication` reaches DWMend's hidden helper window.
+- Sign-out: the `WM_ENDSESSION` handler waits up to 2 s for DWMend to finish cleaning up.
+- Windows of apps running as administrator (needs a UAC prompt).
+- Anything multi-monitor. The dev machine has one 2560×1440 display.
+
+## 2. Working notes
+
+**Commands**
+
+```pwsh
+cargo fmt --all
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace --all-targets
+cargo build --workspace --release   # quit the daemon first: Windows locks the running exe
+```
+
+**Running it live**
+- **Starting it:** `target\release\dwmend.exe` starts the daemon in the background. `dwmendc.exe` with no arguments runs it in the foreground with live logs. Set `RUST_LOG=debug` for more detail.
+- **Files:**
+  - Config: `%APPDATA%\dwmend\config.toml`, written on first run from [assets/config.toml](../assets/config.toml).
+  - Logs: `%LOCALAPPDATA%\dwmend\dwmend.log.<UTC date>`.
+  - Crash-recovery snapshot: `%LOCALAPPDATA%\dwmend\hwnds.json`.
+- **Driving it from scripts:** for example `dwmendc cmd "workspace 2"`, `dwmendc cmd toggle_pause`, `dwmendc cmd quit` or `dwmendc query state`. The pipe protocol is one JSON line per connection to `\\.\pipe\DwmendDaemon-v1`, such as `{"kind":"cmd","action":"workspace 2"}` or `{"kind":"query","topic":"state"}`.
+- **Log lines that confirm behaviour:**
+  - `hotkey listener started registered=N`: after a pause, resume or keybinding reload.
+  - `config reloaded`: exactly one per save.
+  - `app brought a hidden window forward`.
+  - `previous session ended uncleanly; showed the windows it had hidden shown=N`.
+  - `config is invalid; running on the built-in defaults`.
+
+**Dev machine quirks**
+- Another app holds Alt+Shift+R, so the reload hotkey never registers there; startup logs `failed=1`.
+- PowerToys (FancyZones, Keyboard Manager) is running. FancyZones snaps windows that are dragged with Shift held.
+- One monitor only.
+
+**Agent tooling notes** (for an AI-assisted session)
+- `Stop-Process` needs a literal `-Id <PID>`. Look the PID up in one call and kill the process in the next.
+- Start the daemon from a detached shell so it keeps running between turns.
+- PowerShell passes `$null` to a P/Invoke `string` parameter as `""`. To find DWMend's windows, use `EnumWindows` filtered by process rather than `FindWindowW(class, $null)`.
+- Don't run cargo in the same parallel batch as file edits.
+
+## 3. Decisions to make first
+
+| # | Decision | Options | Recommendation |
+|---|---|---|---|
+| D1 | Minimum Rust version | Stay at 1.85, which blocks notify 8.2.2 and later. Or move to 1.88, 1.91 (needed for notify 9) or 1.95 (needed for parking_lot 0.13). | 1.91, and actually enforce it (Q3). Releases already build on current stable. |
+| D2 | Keybinding layering (#16) | Keep the user's table replacing the defaults, or layer it over them. | Layer it, with `"none"` to unbind and a `$mod` variable. This also removes the "empty table drops every hotkey" hazard. |
+| D3 | IPC contract (#18) | Fire-and-forget (today), replying with the real result, or that plus an event stream. | Real results on the same `v1` pipe (an additive change), plus a `subscribe` request for an event stream. |
+| D4 | Focus border tracking (N1) | Hide it during a drag (today), or follow the focused window's location events. | Follow location events for the focused window only. That also covers maximise, Win+Arrow and FancyZones. |
+| D5 | Fullscreen policy (#13) | What counts as fullscreen, and what to hide. | A window that covers its monitor and has no caption leaves the layout, and the bar and border hide on that monitor. Add a `toggle_fullscreen` action. |
+| D6 | Installer | WiX v3 (unsupported since February 2025), WiX v7 (requires accepting its Open Source Maintenance Fee terms), or something else. | WiX v7 via `wix convert` and `wix build`. Consider winget and Scoop packages too. |
+
+## 4. Quick wins
+
+Small, low-risk and mostly independent: a good first batch.
+
+| # | Item | Where |
+|---|---|---|
+| Q1 | `cargo update` to the latest compatible versions. This brings a memory-safety fix in crossbeam-channel 0.5.17, soundness fixes in regex 1.13, a stack-overflow fix for malformed input in toml 1.2.3, and a Windows shutdown-deadlock fix in notify 8.2.2. notify 8.2.2 needs Rust 1.88 (see D1). | `Cargo.lock` |
+| Q2 | `workspace_count` defaults to 5 in code but 10 in the shipped config and the README. Make the code default 10. | `General::default` in [config.rs](../crates/dwmend/src/config.rs) |
+| Q3 | Enforce the minimum Rust version: add `rust-version.workspace = true` (and the other `workspace.package` fields) to each crate, and switch to `resolver = "3"`. This clears the 5 "unused field" build warnings. | [Cargo.toml](../Cargo.toml) and each crate's manifest |
+| Q4 | CI updates: <ul><li>Upgrade `actions/checkout` from v4 to v7.</li><li>Upgrade `softprops/action-gh-release` from v2 to v3.</li><li>Fix the workflow comments claiming `dtolnay/rust-toolchain` reads `rust-toolchain.toml`.</li><li>Add `.github/dependabot.yml` covering cargo and GitHub Actions.</li><li>Add a `cargo deny` or `cargo audit` step.</li></ul> | [.github/workflows](../.github/workflows) |
+| Q5 | Logs: cap how many files are kept (`max_log_files`) and use a `.log` suffix, e.g. `dwmend.2026-12-03.log`, so they open on double-click. Update the README to match. | `setup_tracing` in [runtime.rs](../crates/dwmend/src/runtime.rs) |
+| Q6 | Create the named pipe with `PIPE_REJECT_REMOTE_CLIENTS`, so the README's "local-only" claim is true. | `CreateNamedPipeW` in [ipc.rs (platform)](../crates/dwmend-platform/src/ipc.rs) |
+| Q7 | Add `dwmendc --version` and `dwmendc config check`. The check parses the config, compiles the rules and parses the bindings, and exits non-zero on any error. | [cli.rs](../crates/dwmend/src/cli.rs), [lib.rs](../crates/dwmend/src/lib.rs) |
+| Q8 | Add a `send_to_workspace N` action that moves a window without following it. The state method already exists. | `send_window_to_workspace` in [state/workspaces.rs](../crates/dwmend/src/state/workspaces.rs); `parse_action` in [hotkey.rs](../crates/dwmend/src/hotkey.rs) |
+| Q9 | The tray's "Open config file" does nothing when no app is associated with `.toml` files. Fall back to Notepad. | [tray.rs](../crates/dwmend/src/ui/tray.rs) |
+| Q10 | Re-add the tray icon when Explorer restarts, by handling the `TaskbarCreated` registered message. | [tray.rs](../crates/dwmend/src/ui/tray.rs) |
+| Q11 | Show a toast naming any hotkeys that failed to register. Today only the log says so. | `run_listener_thread` in [keyboard.rs](../crates/dwmend-platform/src/keyboard.rs): return the conflicts to the daemon |
+| Q12 | Replace the literal `\u2014` and `\u00a0` escapes left in Rust comments, e.g. in recovery.rs, daemon.rs and watcher.rs. | Cosmetic |
+
+## 5. Backlog
+
+Items #11 to #26 keep their numbers from the original review. N1 was found during the bug-fix session. Sizes: S is about an hour, M about half a day, L a day or more.
+
+### A. Look and feel
+
+**#11 High-DPI scaling (M).** The bar, toasts (fixed at 320×40), peek, gaps and border width are all raw pixels, so the bar is tiny on a 150 to 200 % display. DWMend already reads each monitor's DPI (it appears in `query state`) but doesn't use it.
+- Scale per monitor: the bar's height and font, toast size, peek thumbnails, border width and gaps.
+- Re-scale on `WM_DPICHANGED` and on display topology changes.
+- Files: [ui/bar.rs](../crates/dwmend/src/ui/bar.rs), [ui/toast.rs](../crates/dwmend/src/ui/toast.rs), [ui/peek.rs](../crates/dwmend/src/ui/peek.rs), [focus_border.rs](../crates/dwmend-platform/src/focus_border.rs), [monitor.rs](../crates/dwmend/src/monitor.rs).
+
+**#12 Even gaps (M).** Two problems:
+- **Invisible border:** windows are positioned with a rectangle that includes Windows 11's invisible resize border of about 7 px, so visible gaps vary by up to about 14 px and the focus border isn't centred.
+- **Double gaps:** `Rect::inset` applies the gap on every side of every tile, so `gap = 8` leaves 16 px between tiles.
+
+Fix:
+- Offset each target rect by the window's invisible border (the difference between `extended_frame_bounds` and the window rect) before applying positions.
+- Apply half the inner gap per side.
+- Add layout unit tests for the gap maths.
+- Files: [rect.rs](../crates/dwmend-layout/src/rect.rs), `BspTree::compute` in [bsp.rs](../crates/dwmend-layout/src/bsp.rs), [defer_pos.rs](../crates/dwmend-platform/src/defer_pos.rs), [dwm.rs](../crates/dwmend-platform/src/dwm.rs).
+
+**#13 Fullscreen awareness (M–L).** Today:
+- The always-on-top bar and border draw over full-screen video, F11 browsers and slideshows.
+- A window that goes full screen is pulled back into its tile on the next retile.
+- Borderless games get tiled when they launch.
+
+Fix:
+- Detect full-screen windows: they cover their monitor and have no caption (optionally also check `SHQueryUserNotificationState`).
+- Take them out of the layout without forgetting their slot, and hide the bar and border on that monitor.
+- Restore both when the window leaves full screen.
+- Add a `toggle_fullscreen` action.
+- Depends on D5. It needs the location events from N1.
+
+**#14 Auto-float windows that can't be resized (S).** Installers and wizards, which lack `WS_THICKFRAME`, get forced into tiles they can't fill. Default such windows to floating when they're admitted. Watch for apps with custom title bars that drop `WS_THICKFRAME` but still resize. Files: [filter.rs](../crates/dwmend/src/filter.rs), `admit` in [commands.rs](../crates/dwmend/src/commands.rs).
+
+**#15 Register the bar as a Windows app bar (M).** Maximised windows DWMend doesn't manage (such as Spotify, which the default rules ignore) slide under the bar.
+- Register each bar with `SHAppBarMessage` (`ABM_NEW`, `ABM_SETPOS`), and unregister it when the bar hides or DWMend exits.
+- The OS work area then already excludes the bar, so stop reserving the bar's height in `compose_gaps` ([daemon.rs](../crates/dwmend/src/daemon.rs)). Otherwise it's counted twice.
+
+**N1 Border follows the focused window (S–M).** Today the border hides during a mouse drag or resize and is redrawn on drop. It still goes stale when the focused window changes size any other way: maximise, Win+Arrow snapping, FancyZones moving it after a drop, or the app resizing itself.
+- **Cause:** `EVENT_OBJECT_LOCATIONCHANGE` is dropped at the source in [winevent.rs](../crates/dwmend-platform/src/winevent.rs), because it fires on every pixel of movement.
+- **Fix:** forward it for the focused window only. The daemon stores that window's handle in an atomic when focus changes, and the hook callback checks it. Then redraw the border on each event; during a drag the border can follow the window live instead of hiding.
+- Depends on D4. It is also the basis for #13.
+
+### B. Configuration and feedback
+
+**#16 Layer user keybindings over the defaults (M).** A `[keybindings]` table replaces the defaults wholesale. That causes three problems:
+- A partial table silently loses every other binding.
+- A config without the table, or an empty file, has no bindings at all, including reload and quit. Now that keybinding hot reload works, saving such a file takes effect immediately.
+- New default bindings never reach existing users.
+
+Fix:
+- Layer the user's table over the built-in defaults.
+- `"none"` unbinds a combo.
+- A `$mod` variable (e.g. `[general] mod = "ALT"`, with combos written as `"$mod+H"`) moves every binding off Alt in one line.
+- Files: `HotkeyRouter::build` in [hotkey.rs](../crates/dwmend/src/hotkey.rs), [config.rs](../crates/dwmend/src/config.rs), [assets/config.toml](../assets/config.toml), and the README. Depends on D2.
+
+**#17 Show config problems where users will see them (M).**
+- **Unknown keys and typos** are silently ignored, because every section uses `#[serde(default)]` and nothing checks for unknown fields. Warn about them in a toast and the log, e.g. with the `serde_ignored` crate, without rejecting the config.
+- **Hotkey conflicts** only reach the log (Q11).
+- **Error toasts** are cut to one line with an ellipsis (`DT_END_ELLIPSIS` in [toast.rs](../crates/dwmend/src/ui/toast.rs)). Allow two or three lines, or add "Open log" to the tray.
+- **`workspace_count` default** mismatch (Q2).
+
+**#18 Make IPC trustworthy for scripts (M–L).** `cmd` replies `ok` as soon as the command is queued (`Request::Cmd` in [ipc.rs](../crates/dwmend/src/ipc.rs)), so `dwmendc cmd "workspace 42"` reports success even though it fails.
+- Pass a reply channel along with the command and answer with the result of running it.
+- Add `{"kind":"subscribe"}` to stream JSON events (focus changed, workspace changed, window managed or unmanaged, pause), so third-party bars and scripts can follow DWMend, like komorebi's `subscribe`.
+- Keep existing `v1` requests working. Depends on D3.
+
+**#19 Wait for config saves to finish:** done. The watcher now reloads once the file has been quiet for 200 ms ([watcher.rs](../crates/dwmend/src/watcher.rs)).
+
+### C. Navigation and layout
+
+**#20 Move across monitors with the same keys (M).** `focus` and `move` stop at the screen edge, `focus_monitor` isn't bound by default, and there's no `move_to_monitor`.
+- At an edge, continue onto the neighbouring monitor: focus its nearest tile, or move the window onto its workspace.
+- Files: `focus_direction` and `move_focused_direction` in [state/commands.rs](../crates/dwmend/src/state/commands.rs), and `focus_monitor_direction` in [state/monitors.rs](../crates/dwmend/src/state/monitors.rs).
+- Needs a second monitor to test.
+
+**#21 Hyprland-style layout controls (M–L).**
+- Add `toggle_split` (flip the focused split's direction) and `balance` (even out sizes) in [bsp.rs](../crates/dwmend-layout/src/bsp.rs).
+- `toggle_layout` only affects windows inserted afterwards (`set_layout_mode`). Make it re-arrange the existing tiles.
+- Dragging a tiled window with the mouse snaps it back. Make a drop onto another tile swap the two, and an edge drag adjust the split ratio (`MoveSizeEnd` in [events.rs](../crates/dwmend/src/events.rs)).
+
+**#22 Workspace conveniences (M).**
+- New actions: `back_and_forth`, next/previous workspace, and `send_to_workspace` (Q8).
+- Bar: optional workspace names, mouse-wheel cycling over the bar, and a monocle/layout indicator.
+- Files: `parse_action` in [hotkey.rs](../crates/dwmend/src/hotkey.rs), `Command` in [commands.rs](../crates/dwmend/src/commands.rs), [state/workspaces.rs](../crates/dwmend/src/state/workspaces.rs), [ui/bar.rs](../crates/dwmend/src/ui/bar.rs).
+
+**#23 Peek improvements (M–L).**
+- **All-workspaces mode:** windows on hidden workspaces vanish from Alt+Tab and the taskbar, so peek is the natural way to find them. Check first whether DWM thumbnails render for hidden (`SW_HIDE`) windows. If they don't, show an icon and title for those windows.
+- **Keys:** Esc, Enter and the arrow keys currently go to the app underneath. Register them as hotkeys while peek is open.
+- **Layout:** wrap thumbnails onto more rows. Past about 9 windows on a 1080p screen they run off-screen (`handle_open` in [peek.rs](../crates/dwmend/src/ui/peek.rs)).
+
+### D. Running in the background
+
+**#24 Tray (S–M).**
+- Add a "Start with Windows" toggle. The `autostart` module already has enable, disable and status, but MSI users can't turn autostart on today without a terminal.
+- Re-add the icon when Explorer restarts (Q10).
+- Fall back to Notepad for "Open config file" (Q9).
+
+**#25 Log files (S).** See Q5.
+
+**#26 Small touches.**
+- **Commands:** add `--version` and `config check` (Q7).
+- **Second launch:** launching `dwmend.exe` while it's already running shows a "DWMend couldn't start: another dwmend.exe is already running" error dialog ([lib.rs](../crates/dwmend/src/lib.rs)). Ask the running copy to show a toast instead, and exit quietly.
+- **Held keys:** holding a resize or move key doesn't repeat, because every binding gets `MOD_NOREPEAT` (`Mods::to_win32` in [keyboard.rs](../crates/dwmend-platform/src/keyboard.rs)). Allow repeat for resize and move actions.
+- **Clock:** the bar clock is hard-coded to 12-hour. Follow the system setting via `GetTimeFormatEx`.
+- **Virtual desktops:** switching virtual desktops rebuilds layouts. Windows on another desktop are cloaked and taken out of the layout, then reinserted next to the focused tile when they come back. Keep their place in the layout while they're away.
+- **Remote pipe clients:** reject them (Q6).
+
+### E. Dependencies
+
+From the review; recheck versions on the day.
+
+| Update | Verdict | Notes |
+|---|---|---|
+| `cargo update` | Do now (Q1) | The fixes listed in Q1. notify 8.2.2 needs Rust 1.88. |
+| notify 9 | Adopt if D1 is 1.91 | Our usage is API-compatible. It drops idle polling, uses larger buffers and surfaces watch errors. Retest hot reload live, including a half-written save. |
+| windows 0.101 | Optional | Built from the same API definitions as 0.62; no user-facing gain. |
+| dirs 7 | Optional | Only changes a function DWMend doesn't use. |
+| parking_lot 0.13 | Skip | Needs Rust 1.95, and DWMend only uses `Mutex`. Moving to `std::sync::Mutex` is the longer-term option. |
+| color-eyre, tracing-* | Already latest | — |
+
+No security advisories affected the lockfile at review time. The `cargo deny` or `cargo audit` step from Q4 keeps watch from now on.
+
+### F. CI and release
+
+- Q4: action upgrades, dependabot, a `cargo deny` step and the comment fix.
+- **WiX v3** has had no fixes, including security fixes, since February 2025, and the released cargo-wix only supports v3. Move to WiX v7:
+  - Convert [main.wxs](../crates/dwmend/wix/main.wxs) with `wix convert`.
+  - Build with `wix build` directly in [release.yml](../.github/workflows/release.yml).
+  - Retest upgrading over a running DWMend, which exercises `CloseApplication`.
+  - WiX v7 requires accepting its Open Source Maintenance Fee terms (D6).
+- Consider winget and Scoop manifests for one-line installs and updates.
+
+### G. Verification debt and tooling
+
+- **Manual tests still owed:**
+  - The MSI: install, upgrade over a running daemon, uninstall.
+  - Signing out with DWMend running: the log should end with "DWMend exited cleanly".
+  - A window running as administrator, which should stay untiled.
+  - Multi-monitor behaviour.
+- **Smoke-test script:** add `scripts/smoke.ps1` to automate the live checks done on 2026-12-03 against `target\release`: pause hotkey counts, a half-written save, the bar toggle, crash recovery, a broken config at startup, and autostart.
+- **Platform crate tests:** it has one test. Add focused tests where behaviour doesn't need a desktop, e.g. the process start-time and integrity-level helpers run against DWMend's own process.
+
+## 6. Suggested order
+
+1. Commit the bug-fix work and settle D1–D6.
+2. **Batch 1, quick wins:** Q1–Q12, plus notify 9 if D1 allows it.
+3. **Batch 2, configuration and feedback:** #16, #17, #18.
+4. **Batch 3, look and feel:** N1 first, since #13 builds on it; then #12, #14, #15, #11.
+5. **Batch 4, navigation:** #22, #21, #20, #23.
+6. **Batch 5, background and polish:** #24 and the rest of #26.
+7. **Batch 6, packaging:** WiX v7, winget and Scoop; then the verification debt in G.
+
+After each batch, run fmt, clippy and the tests, do a live check with the commands in section 2, and update the README and [assets/config.toml](../assets/config.toml) for any new option or action.

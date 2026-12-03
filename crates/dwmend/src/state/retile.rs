@@ -22,8 +22,12 @@ impl WindowManager {
     }
 
     /// Recompute every position for `ws_id` and apply them in a single
-    /// `BeginDeferWindowPos` batch.
+    /// `BeginDeferWindowPos` batch. A no-op while paused: DWMend leaves
+    /// window geometry alone, and resuming retiles everything.
     pub fn retile_workspace(&mut self, ws_id: WorkspaceId) -> Result<()> {
+        if self.paused {
+            return Ok(());
+        }
         // Only visible workspaces have geometry to apply.
         let Some(work_area) = self.workspace_work_area(ws_id) else {
             tracing::debug!(workspace = ws_id.0, "retile skipped: workspace not visible");
@@ -43,58 +47,48 @@ impl WindowManager {
             let Some(ws) = self.workspaces.get(&ws_id) else {
                 return Ok(());
             };
-            if ws.monocle {
+            let (mut moves, mut visible_ids, hidden_in_stacks) = if ws.monocle {
                 // Monocle mode: every tiled window gets the full area. The
                 // focused window's Z-order keeps it visually on top; we do
                 // not currently hide non-focused monocle members.
-                let all = ws.all_windows();
-                let moves: Vec<(HWND, Rect)> = all
+                let tiled = ws.tree.windows();
+                let moves: Vec<(HWND, Rect)> = tiled
                     .iter()
                     .map(|id| (dwmend_platform::window::Window(id.0).hwnd(), work_area))
                     .collect();
-                let visible_ids = all;
-                RetilePlan {
-                    moves,
-                    visible_ids,
-                    hidden_in_stacks: Vec::new(),
-                }
+                (moves, tiled, Vec::new())
             } else {
                 let positions = ws.tree.compute(work_area, self.gaps.inner);
-                let mut moves: Vec<(HWND, Rect)> = positions
+                let moves: Vec<(HWND, Rect)> = positions
                     .iter()
                     .map(|(id, r)| (dwmend_platform::window::Window(id.0).hwnd(), *r))
                     .collect();
                 let visible_ids: Vec<WindowId> = positions.iter().map(|(id, _)| *id).collect();
-                let hidden_in_stacks = ws.tree.hidden_in_stacks();
-                // Floating rects are stored as absolute pixel coordinates and
-                // can therefore point at the *previous* monitor after a
-                // topology change (e.g. unplug + promote-orphan). Clamp each
-                // one into the current work area so a re-homed window stays
-                // visible instead of stretching off-screen.
-                for (id, rect) in &ws.floating {
-                    moves.push((
-                        dwmend_platform::window::Window(id.0).hwnd(),
-                        rect.clamp_inside(work_area),
-                    ));
-                }
-                RetilePlan {
-                    moves,
-                    visible_ids,
-                    hidden_in_stacks,
-                }
+                (moves, visible_ids, ws.tree.hidden_in_stacks())
+            };
+            // Floating windows keep their own rect, in monocle too. Rects are
+            // stored as absolute pixel coordinates and can therefore point at
+            // the *previous* monitor after a topology change (e.g. unplug +
+            // promote-orphan). Clamp each one into the current work area so a
+            // re-homed window stays visible instead of stretching off-screen.
+            for (id, rect) in &ws.floating {
+                moves.push((
+                    dwmend_platform::window::Window(id.0).hwnd(),
+                    rect.clamp_inside(work_area),
+                ));
+                visible_ids.push(*id);
+            }
+            RetilePlan {
+                moves,
+                visible_ids,
+                hidden_in_stacks,
             }
         };
 
         // Step 1: un-hide any window that should be visible (e.g. a stack
-        // member that just got cycled into focus). Skipping the lookup when
-        // the flag is already false keeps this O(visible) most of the time.
+        // member that just got cycled into focus).
         for id in &plan.visible_ids {
-            if let Some(mw) = self.windows.get_mut(id)
-                && mw.hidden_by_us
-            {
-                let _ = dwmend_platform::window::Window(id.0).show();
-                mw.hidden_by_us = false;
-            }
+            self.show_managed(*id);
         }
 
         tracing::debug!(
@@ -111,16 +105,11 @@ impl WindowManager {
         // Step 2: batch-apply geometry.
         defer_pos::apply_positions(&plan.moves)?;
 
-        // Step 3: hide non-focused stack members. Mark with `hidden_by_us`
-        // so the WinEvent::Hidden listener doesn't interpret our own
-        // hide as a tray-minimise from the app.
+        // Step 3: hide non-focused stack members. `hide_managed` records the
+        // hide so the WinEvent listener doesn't mistake it for the app
+        // minimising to the tray.
         for id in &plan.hidden_in_stacks {
-            if let Some(mw) = self.windows.get_mut(id)
-                && !mw.hidden_by_us
-            {
-                mw.hidden_by_us = true;
-                let _ = dwmend_platform::window::Window(id.0).hide();
-            }
+            self.hide_managed(*id);
         }
 
         // Refresh the focus overlay so the thick border follows the new
@@ -162,11 +151,28 @@ impl WindowManager {
     pub fn restore_all_managed_windows(&mut self) {
         // Hide the focus overlay so it doesn't survive the daemon.
         dwmend_platform::focus_border::hide();
-        for (id, mw) in self.windows.iter_mut() {
-            if mw.hidden_by_us {
-                let _ = dwmend_platform::window::Window(id.0).show();
-                mw.hidden_by_us = false;
-            }
+        let hidden: Vec<WindowId> = self
+            .windows
+            .values()
+            .filter(|mw| mw.hidden_by_us)
+            .map(|mw| mw.id)
+            .collect();
+        for id in hidden {
+            self.show_managed(id);
         }
+    }
+
+    /// Ids of every window DWMend is currently keeping hidden, sorted. This
+    /// is what the crash-recovery snapshot records: the windows someone has
+    /// to un-hide if DWMend dies.
+    pub fn hidden_window_ids(&self) -> Vec<isize> {
+        let mut ids: Vec<isize> = self
+            .windows
+            .values()
+            .filter(|mw| mw.hidden_by_us)
+            .map(|mw| mw.id.0)
+            .collect();
+        ids.sort_unstable();
+        ids
     }
 }

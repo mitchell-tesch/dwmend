@@ -40,7 +40,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DispatchMessageW, GCLP_HBRBACKGROUND, GetMessageW,
     HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG, PostThreadMessageW, RegisterClassExW,
     SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetClassLongPtrW,
-    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_QUIT, WNDCLASSEXW,
+    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_QUIT, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 use windows::core::PCWSTR;
@@ -295,9 +295,14 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     // The class brush + the SetWindowRgn clip do all the rendering; we have
-    // no custom painting. DefWindowProcW for every message is correct.
-    // SAFETY: DefWindowProcW is the documented fallback handler.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    // no custom painting.
+    match msg {
+        // A close request aimed at the overlay must not destroy it; the
+        // display listener turns it into a daemon shutdown (see `shutdown`).
+        WM_CLOSE => LRESULT(0),
+        // SAFETY: DefWindowProcW is the documented fallback handler.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
 }
 
 /// Reposition the overlay so its outer bounds hug `target` with `w` pixels

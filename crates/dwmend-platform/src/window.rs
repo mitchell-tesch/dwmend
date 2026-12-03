@@ -12,18 +12,24 @@ use crate::dwm;
 use crate::rect::ToRect;
 use crate::{Rect, Result};
 use color_eyre::eyre::eyre;
-use windows::Win32::Foundation::{HWND, LPARAM, RECT, WPARAM};
-use windows::Win32::System::ProcessStatus::GetModuleFileNameExW;
+use std::sync::OnceLock;
+use windows::Win32::Foundation::{CloseHandle, FILETIME, HANDLE, HWND, LPARAM, RECT, WPARAM};
+use windows::Win32::Security::{
+    GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
+    TOKEN_QUERY, TokenIntegrityLevel,
+};
 use windows::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    GetCurrentProcess, GetProcessTimes, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW, GetForegroundWindow,
-    GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SW_HIDE, SW_RESTORE,
-    SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindowAsync, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_CLOSE,
+    GA_ROOT, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
+    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
+    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SW_HIDE,
+    SW_RESTORE, SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindowAsync, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLOSE,
 };
+use windows::core::PWSTR;
 
 /// Identifier-only HWND wrapper. Cheap to copy, `Send + Sync`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -95,6 +101,18 @@ impl Window {
         }
     }
 
+    /// The window at the top of the owner chain, e.g. the app window a
+    /// dialog belongs to; the window itself if nothing owns it.
+    pub fn root_owner(self) -> Window {
+        // SAFETY: GetAncestor with GA_ROOTOWNER is safe for any HWND.
+        let h = unsafe { GetAncestor(self.hwnd(), GA_ROOTOWNER) };
+        if h.is_invalid() {
+            self
+        } else {
+            Self::from_hwnd(h)
+        }
+    }
+
     // ---- identification --------------------------------------------------
 
     pub fn title(self) -> Result<String> {
@@ -130,35 +148,63 @@ impl Window {
     /// We never bubble this as an error because many windows belong to system
     /// processes we can't open — that's expected.
     pub fn exe_path(self) -> String {
-        let pid = self.process_id();
-        if pid == 0 {
+        let Some(process) = open_process(self.process_id()) else {
             return String::new();
-        }
-        // SAFETY: OpenProcess returns a HANDLE or error; we Result-check it.
-        let handle = unsafe {
-            OpenProcess(
-                PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_VM_READ,
-                false,
-                pid,
+        };
+        // QueryFullProcessImageNameW only needs PROCESS_QUERY_LIMITED_INFORMATION,
+        // which Windows grants for elevated processes too. (GetModuleFileNameExW
+        // also needed PROCESS_VM_READ, which is denied across integrity levels,
+        // so elevated apps used to come back with an empty exe name.)
+        let mut buf = [0u16; 1024];
+        let mut len = buf.len() as u32;
+        // SAFETY: `buf` is writable for `len` UTF-16 units; on success the call
+        // stores the number of units written (excluding the NUL) in `len`.
+        let queried = unsafe {
+            QueryFullProcessImageNameW(
+                process.0,
+                PROCESS_NAME_WIN32,
+                PWSTR(buf.as_mut_ptr()),
+                &mut len,
             )
         };
-        let Ok(handle) = handle else {
-            return String::new();
-        };
-        let mut buf = [0u16; 1024];
-        // SAFETY: handle is valid; passing None for hModule means executable path.
-        let len = unsafe { GetModuleFileNameExW(Some(handle), None, &mut buf) };
-        // The HANDLE is dropped here; OpenProcess returns a CloseHandle-able
-        // handle but windows-rs `OwnedHandle` semantics are inconsistent across
-        // versions. We rely on the windows-rs `Owned`/`HANDLE` Drop in 0.58+.
-        // If the version doesn't auto-close, this leaks one HANDLE per call;
-        // since we call this rarely (only on first manage), that's acceptable
-        // for v1. Long-term we should wrap with `windows::core::Owned`.
-        let _ = unsafe { windows::Win32::Foundation::CloseHandle(handle) };
-        if len == 0 {
+        if queried.is_err() || len == 0 {
             return String::new();
         }
         String::from_utf16_lossy(&buf[..len as usize])
+    }
+
+    /// When the owning process started, in `FILETIME` ticks. Windows reuses
+    /// process ids and window handles, but a process id plus its start time
+    /// identifies one process for good.
+    pub fn process_start_time(self) -> Option<u64> {
+        let process = open_process(self.process_id())?;
+        let mut created = FILETIME::default();
+        let mut exited = FILETIME::default();
+        let mut kernel = FILETIME::default();
+        let mut user = FILETIME::default();
+        // SAFETY: `process` is a valid handle with PROCESS_QUERY_LIMITED_INFORMATION;
+        // all four out-params are valid FILETIMEs.
+        unsafe { GetProcessTimes(process.0, &mut created, &mut exited, &mut kernel, &mut user) }
+            .ok()?;
+        Some((u64::from(created.dwHighDateTime) << 32) | u64::from(created.dwLowDateTime))
+    }
+
+    /// Whether the window belongs to a process running at a higher integrity
+    /// level than DWMend — typically an app started "as administrator" while
+    /// DWMend itself is not elevated. Windows' User Interface Privilege
+    /// Isolation stops lower-integrity processes from moving, hiding or
+    /// messaging such windows, so DWMend can't manage them.
+    ///
+    /// Returns `false` when either level can't be read, so a failed query
+    /// never stops an ordinary window from being managed.
+    pub fn has_higher_integrity_than_self(self) -> bool {
+        let Some(own) = own_integrity_level() else {
+            return false;
+        };
+        let Some(process) = open_process(self.process_id()) else {
+            return false;
+        };
+        integrity_level(process.0).is_some_and(|level| level > own)
     }
 
     /// Just the file name (basename) of the executable, e.g. `"Spotify.exe"`.
@@ -247,6 +293,11 @@ impl Window {
         dwm::is_cloaked_by_shell(self.hwnd())
     }
 
+    /// Cloaked for any reason; see [`dwm::is_cloaked`].
+    pub fn is_cloaked(self) -> bool {
+        dwm::is_cloaked(self.hwnd())
+    }
+
     // ---- focus / restore / close ----------------------------------------
 
     pub fn restore(self) -> Result<()> {
@@ -286,5 +337,80 @@ pub fn foreground() -> Option<Window> {
         None
     } else {
         Some(Window::from_hwnd(h))
+    }
+}
+
+/// Kernel handle closed on drop.
+struct OwnedHandle(HANDLE);
+
+impl Drop for OwnedHandle {
+    fn drop(&mut self) {
+        // SAFETY: the handle was opened by this module and is closed exactly once.
+        let _ = unsafe { CloseHandle(self.0) };
+    }
+}
+
+/// Open `pid` with `PROCESS_QUERY_LIMITED_INFORMATION`, the one right Windows
+/// grants across integrity levels.
+fn open_process(pid: u32) -> Option<OwnedHandle> {
+    if pid == 0 {
+        return None;
+    }
+    // SAFETY: OpenProcess has no memory-safety preconditions; failure is an Err.
+    unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) }
+        .ok()
+        .map(OwnedHandle)
+}
+
+/// DWMend's own integrity level, read once.
+fn own_integrity_level() -> Option<u32> {
+    static OWN: OnceLock<Option<u32>> = OnceLock::new();
+    // SAFETY: GetCurrentProcess returns a pseudo-handle that needs no closing.
+    *OWN.get_or_init(|| integrity_level(unsafe { GetCurrentProcess() }))
+}
+
+/// Mandatory integrity level of a process (`0x2000` medium, `0x3000` high,
+/// ...): the last sub-authority of its token's integrity label SID.
+fn integrity_level(process: HANDLE) -> Option<u32> {
+    let mut raw_token = HANDLE::default();
+    // SAFETY: `process` is a valid process handle; `raw_token` is a valid out-param.
+    unsafe { OpenProcessToken(process, TOKEN_QUERY, &mut raw_token) }.ok()?;
+    let token = OwnedHandle(raw_token);
+
+    let mut needed = 0u32;
+    // SAFETY: size query with no buffer; it fails with ERROR_INSUFFICIENT_BUFFER
+    // and reports the required size in `needed`.
+    let _ = unsafe { GetTokenInformation(token.0, TokenIntegrityLevel, None, 0, &mut needed) };
+    if needed == 0 {
+        return None;
+    }
+    // u64 storage keeps the TOKEN_MANDATORY_LABEL (which starts with a pointer) aligned.
+    let mut buf = vec![0u64; (needed as usize).div_ceil(8)];
+    // SAFETY: `buf` provides at least `needed` writable bytes.
+    unsafe {
+        GetTokenInformation(
+            token.0,
+            TokenIntegrityLevel,
+            Some(buf.as_mut_ptr().cast()),
+            needed,
+            &mut needed,
+        )
+    }
+    .ok()?;
+    // SAFETY: on success the buffer starts with a TOKEN_MANDATORY_LABEL whose
+    // SID points into the same buffer, which outlives every read below.
+    let sid = unsafe { &*buf.as_ptr().cast::<TOKEN_MANDATORY_LABEL>() }
+        .Label
+        .Sid;
+    if sid.0.is_null() {
+        return None;
+    }
+    // SAFETY: `sid` is a valid SID; the sub-authority index is below its count.
+    unsafe {
+        let count = *GetSidSubAuthorityCount(sid);
+        if count == 0 {
+            return None;
+        }
+        Some(*GetSidSubAuthority(sid, u32::from(count) - 1))
     }
 }

@@ -147,6 +147,27 @@ impl Rect {
         let y = self.y.clamp(container.y, container.y + container.h - h);
         Rect { x, y, w, h }
     }
+
+    /// Where a floating window lands in `container`: kept in place (clamped
+    /// so it stays fully visible) if its centre is already inside, otherwise
+    /// centred. Used when a floating window joins a workspace, so a window
+    /// sitting on another monitor doesn't end up pinned to an edge.
+    pub fn place_within(self, container: Rect) -> Rect {
+        if container.w <= 0 || container.h <= 0 {
+            return self;
+        }
+        if container.contains(self.center_x(), self.center_y()) {
+            return self.clamp_inside(container);
+        }
+        let w = self.w.min(container.w).max(0);
+        let h = self.h.min(container.h).max(0);
+        Rect {
+            x: container.x + (container.w - w) / 2,
+            y: container.y + (container.h - h) / 2,
+            w,
+            h,
+        }
+    }
 }
 
 /// Cardinal direction used by focus / move / resize operations.
@@ -269,5 +290,23 @@ mod tests {
         let small = Rect::new(0, 0, 1280, 720);
         let clamped = huge.clamp_inside(small);
         assert_eq!(clamped, small);
+    }
+
+    #[test]
+    fn place_within_keeps_a_window_already_on_that_screen() {
+        // Centre is inside; only the overhang past the right edge is pulled in.
+        let float = Rect::new(1500, 100, 600, 400);
+        let screen = Rect::new(0, 0, 1920, 1080);
+        assert_eq!(float.place_within(screen), Rect::new(1320, 100, 600, 400));
+    }
+
+    #[test]
+    fn place_within_centres_a_window_from_another_screen() {
+        let on_left_monitor = Rect::new(100, 100, 800, 600);
+        let right_monitor = Rect::new(1920, 0, 1920, 1080);
+        assert_eq!(
+            on_left_monitor.place_within(right_monitor),
+            Rect::new(2480, 240, 800, 600)
+        );
     }
 }

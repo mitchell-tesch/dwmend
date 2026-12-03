@@ -68,7 +68,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_TOPMOST,
     IDC_ARROW, LoadCursorW, MSG, PostThreadMessageW, RegisterClassExW, SET_WINDOW_POS_FLAGS,
     SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetWindowPos, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_USER, WNDCLASSEXW,
+    WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_PAINT, WM_QUIT, WM_USER, WNDCLASSEXW,
     WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
@@ -635,6 +635,9 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        // A close request aimed at the overlay must not destroy it; the
+        // display listener turns it into a daemon shutdown.
+        WM_CLOSE => LRESULT(0),
         WM_PAINT => {
             // SAFETY: hwnd valid; ps is a valid out-param.
             unsafe { handle_paint(hwnd) };

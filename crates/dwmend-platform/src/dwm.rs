@@ -65,6 +65,12 @@ pub fn is_cloaked_by_shell(hwnd: HWND) -> bool {
         .unwrap_or(false)
 }
 
+/// True if the window is cloaked for any reason: on another Virtual Desktop,
+/// or cloaked by its own app, which some apps do instead of hiding.
+pub fn is_cloaked(hwnd: HWND) -> bool {
+    cloaked_reason(hwnd).is_ok_and(|v| v != 0)
+}
+
 /// Pack an `0xRRGGBB` triple into a Win32 `COLORREF` (`0x00BBGGRR`).
 pub const fn rgb(r: u8, g: u8, b: u8) -> u32 {
     (r as u32) | ((g as u32) << 8) | ((b as u32) << 16)

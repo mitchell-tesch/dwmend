@@ -1,12 +1,13 @@
 //! Intra-workspace commands: focus / move / resize within the BSP tree,
 //! monocle and stack toggles, float toggle, and close.
 
-use super::WindowManager;
+use super::{FALLBACK_FLOAT_RECT, WindowManager};
+use crate::ids::WindowId;
 use crate::window::WindowMode;
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use dwmend_layout::bsp::LayoutMode;
-use dwmend_platform::{Direction, Rect};
+use dwmend_platform::Direction;
 
 impl WindowManager {
     pub fn focus_direction(&mut self, dir: Direction) -> Result<()> {
@@ -364,31 +365,97 @@ impl WindowManager {
         let Some(id) = self.focused_window else {
             return Ok(());
         };
+        let Some(mode) = self.windows.get(&id).map(|mw| mw.mode) else {
+            return Ok(());
+        };
+        self.set_floating(id, mode == WindowMode::Tiled)
+    }
+
+    /// Make `id` floating at its current on-screen rect, or tile it again.
+    pub fn set_floating(&mut self, id: WindowId, floating: bool) -> Result<()> {
+        let want = if floating {
+            WindowMode::Floating
+        } else {
+            WindowMode::Tiled
+        };
         let Some(mw) = self.windows.get_mut(&id) else {
             return Ok(());
         };
+        if mw.mode == want {
+            return Ok(());
+        }
+        mw.mode = want;
         let ws_id = mw.workspace;
-        match mw.mode {
-            WindowMode::Tiled => {
-                mw.mode = WindowMode::Floating;
-                let rect = dwmend_platform::window::Window(id.0)
-                    .rect()
-                    .unwrap_or(Rect::new(100, 100, 800, 600));
-                if let Some(ws) = self.workspaces.get_mut(&ws_id) {
-                    ws.tree.remove(id);
-                    ws.floating.push((id, rect));
-                }
+        // Only windows currently in the layout move between the tree and the
+        // floating list; a soft-removed one rejoins in its new mode later.
+        if floating {
+            let rect = dwmend_platform::window::Window(id.0)
+                .rect()
+                .unwrap_or(FALLBACK_FLOAT_RECT);
+            if let Some(ws) = self.workspaces.get_mut(&ws_id)
+                && ws.tree.remove(id)
+            {
+                ws.floating.push((id, rect));
             }
-            WindowMode::Floating => {
-                mw.mode = WindowMode::Tiled;
-                let work_area = self.workspace_work_area(ws_id).unwrap_or_default();
-                if let Some(ws) = self.workspaces.get_mut(&ws_id) {
-                    ws.floating.retain(|(w, _)| *w != id);
-                    ws.tree.insert(id, work_area);
-                }
+        } else {
+            let area = self.layout_area_for(ws_id);
+            if let Some(ws) = self.workspaces.get_mut(&ws_id)
+                && let Some(pos) = ws.floating.iter().position(|(w, _)| *w == id)
+            {
+                ws.floating.remove(pos);
+                ws.tree.insert(id, area);
             }
         }
         self.retile_workspace(ws_id)
+    }
+
+    /// The user finished dragging or resizing a floating window with the
+    /// mouse: remember where they put it, so the next retile doesn't snap it
+    /// back. Dropping it on another monitor moves it to the workspace shown
+    /// there. Returns whether the window changed workspace.
+    pub fn floating_window_moved(&mut self, id: WindowId) -> Result<bool> {
+        let Some(src) = self.workspace_of_window(id) else {
+            return Ok(false);
+        };
+        let Ok(rect) = dwmend_platform::window::Window(id.0).rect() else {
+            return Ok(false);
+        };
+        let Some(entry) = self
+            .workspaces
+            .get_mut(&src)
+            .and_then(|ws| ws.floating.iter_mut().find(|(w, _)| *w == id))
+        else {
+            return Ok(false);
+        };
+        entry.1 = rect;
+
+        let dest = self
+            .monitor_at_point(rect.center_x(), rect.center_y())
+            .and_then(|mid| self.monitors.get(&mid))
+            .map(|m| (m.id.clone(), m.current_workspace));
+        match dest {
+            Some((mid, ws_id)) if ws_id != src => {
+                self.transfer_window(id, ws_id)?;
+                self.focused_monitor = Some(mid);
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Re-read the on-screen rect of every visible floating window. Called
+    /// on resume, so windows the user moved by hand while paused stay put.
+    pub fn refresh_floating_rects(&mut self) {
+        for ws in self.workspaces.values_mut() {
+            if !ws.is_visible() {
+                continue;
+            }
+            for (id, rect) in ws.floating.iter_mut() {
+                if let Ok(r) = dwmend_platform::window::Window(id.0).rect() {
+                    *rect = r;
+                }
+            }
+        }
     }
 
     pub fn close_focused(&self) -> Result<()> {

@@ -4,12 +4,14 @@
 //! `main.rs` calls inside the mutex.
 
 use crate::config::{Rule, RuleAction};
-use crate::filter::{first_matching_action, is_manageable};
+use crate::filter::{is_manageable, matching_action};
 use crate::ids::{MonitorId, WindowId, WorkspaceId};
-use crate::state::WindowManager;
+use crate::state::{NewWindow, WindowManager};
 use crate::window::WindowMode;
 use color_eyre::Result;
 use dwmend_platform::Direction;
+use std::time::Duration;
+
 #[derive(Debug, Clone)]
 pub enum Command {
     // ---- intra-workspace -------
@@ -72,6 +74,21 @@ pub enum Command {
     ConfigChanged,
 }
 
+impl Command {
+    /// Commands that still run while DWMend is paused: the ones about DWMend
+    /// itself rather than your windows.
+    pub fn allowed_while_paused(&self) -> bool {
+        matches!(
+            self,
+            Command::TogglePause
+                | Command::Quit
+                | Command::ReloadConfig
+                | Command::ConfigChanged
+                | Command::Notify(..)
+        )
+    }
+}
+
 /// Dispatch a command. The caller must hold the WM mutex.
 pub fn dispatch(wm: &mut WindowManager, cmd: Command) -> Result<()> {
     use Command::*;
@@ -119,6 +136,10 @@ pub fn dispatch(wm: &mut WindowManager, cmd: Command) -> Result<()> {
             // Update the tray menu label so the next right-click reads
             // "Resume" instead of "Pause" (and vice versa).
             crate::ui::tray::set_paused(wm.paused);
+            if wm.paused {
+                // Resuming retiles everything, which shows it again.
+                dwmend_platform::focus_border::hide();
+            }
             tracing::info!(paused = wm.paused, "DWMend pause state changed");
             crate::ui::toast::show(
                 crate::ui::toast::ToastLevel::Info,
@@ -156,7 +177,7 @@ pub fn admit(wm: &mut WindowManager, rules: &[Rule], win: dwmend_platform::windo
     let exe = win.exe_name();
 
     let id = WindowId(win.0);
-    let action = first_matching_action(win, &class, rules);
+    let action = matching_action(rules, &exe, &class, &title);
 
     // Workspace routing happens INSIDE `manage_routed` so the new window
     // is placed on the target workspace from the very first retile,
@@ -182,45 +203,136 @@ pub fn admit(wm: &mut WindowManager, rules: &[Rule], win: dwmend_platform::windo
         _ => None,
     };
 
-    let manage_result = match routed {
-        Some(target) => wm.manage_routed(id, title, class.clone(), exe.clone(), target),
-        None => wm.manage(id, title, class.clone(), exe.clone()),
+    // `float` rules take effect as the window is inserted, so it keeps its
+    // own size and the tiles around it never reflow.
+    let new = NewWindow {
+        id,
+        title,
+        class,
+        exe_name: exe,
+        mode: if action == Some(RuleAction::Float) {
+            WindowMode::Floating
+        } else {
+            WindowMode::Tiled
+        },
+        rule_matched: action.is_some(),
     };
-    if manage_result.is_err() {
+    let manage_result = match routed {
+        Some(target) => wm.manage_routed(new, target),
+        None => wm.manage(new),
+    };
+    manage_result.is_ok()
+}
+
+/// How long after a window appears a title change still re-runs the rules.
+/// Some apps set their real title a moment after showing the window, which
+/// would otherwise make title rules miss them; limiting it to this window
+/// keeps an established window from jumping when, say, a browser tab's
+/// title happens to match a rule.
+const RULE_RECHECK_WINDOW: Duration = Duration::from_secs(3);
+
+/// Re-run the rules for a recently admitted window whose title just changed.
+/// Returns true if a rule matched and changed how the window is managed.
+pub fn recheck_rules_after_title_change(
+    wm: &mut WindowManager,
+    rules: &[Rule],
+    id: WindowId,
+) -> bool {
+    let Some(mw) = wm.windows.get_mut(&id) else {
+        return false;
+    };
+    if mw.rule_matched || mw.admitted_at.elapsed() > RULE_RECHECK_WINDOW {
         return false;
     }
-
-    // Apply rule-driven mode follow-ups. `Workspace` is a placement-only
-    // action; the window stays in its default Tiled mode. `Ignore` is
-    // already filtered out by `is_manageable`.
-    if let Some(action) = action {
-        match action {
-            RuleAction::Float => {
-                // toggle_float operates on the focused window. For routed
-                // windows that didn't take focus, we'd need a target-id
-                // version; for v1 we only honour `float` when the window
-                // is on the focused workspace (the common case). Skip
-                // silently otherwise so the rule doesn't float something
-                // on a different workspace than the user is looking at.
-                if wm.focused_window == Some(id) {
-                    let _ = wm.toggle_float();
-                }
+    let Some(action) = matching_action(rules, &mw.exe_name, &mw.class, &mw.title) else {
+        return false;
+    };
+    mw.rule_matched = true;
+    let current_ws = mw.workspace;
+    tracing::info!(hwnd = format!("{:#x}", id.0), ?action, title = %mw.title,
+        "rule matched after title change");
+    let result = match action {
+        RuleAction::Ignore => wm.unmanage(id),
+        RuleAction::Float => wm.set_floating(id, true),
+        RuleAction::Workspace(n) if WorkspaceId(n) != current_ws => {
+            if wm.workspaces.contains_key(&WorkspaceId(n)) {
+                wm.send_window_to_workspace(id, WorkspaceId(n))
+            } else {
+                Ok(())
             }
-            RuleAction::Tile => {
-                let is_floating = wm
-                    .windows
-                    .get(&id)
-                    .map(|mw| matches!(mw.mode, WindowMode::Floating))
-                    .unwrap_or(false);
-                if is_floating && wm.focused_window == Some(id) {
-                    let _ = wm.toggle_float();
-                }
-            }
-            RuleAction::Workspace(_) => {
-                // Already handled above — placement only.
-            }
-            RuleAction::Ignore => unreachable!(), // filtered above
         }
+        RuleAction::Workspace(_) | RuleAction::Tile | RuleAction::Manage => return false,
+    };
+    if let Err(e) = result {
+        tracing::warn!(error = %e, "applying late rule match failed");
     }
     true
+}
+
+/// Bring DWMend's state back in line with the desktop after a pause, during
+/// which window events were ignored: drop windows that closed, take
+/// minimised, cloaked or app-hidden windows out of the layout (and put
+/// returning ones back), keep floating windows where the user moved them,
+/// deal with windows apps showed while DWMend was keeping them hidden, pick
+/// up windows opened while paused, then retile. `wm.paused` must already be
+/// false.
+pub fn resync_after_pause(wm: &mut WindowManager, rules: &[Rule]) {
+    // Echoes of shows/hides issued before the pause arrived while events
+    // were being ignored.
+    for mw in wm.windows.values_mut() {
+        mw.pending_echoes.clear();
+    }
+    // The app window the user is in (a dialog's owner counts).
+    let foreground_app = dwmend_platform::window::foreground().map(|w| WindowId(w.root_owner().0));
+    let mut brought_forward = None;
+
+    let ids: Vec<WindowId> = wm.windows.keys().copied().collect();
+    for id in ids {
+        let win = dwmend_platform::window::Window(id.0);
+        if !win.is_alive() {
+            let _ = wm.unmanage(id);
+            continue;
+        }
+        let Some(hidden_by_us) = wm.windows.get(&id).map(|mw| mw.hidden_by_us) else {
+            continue;
+        };
+        if hidden_by_us {
+            // An app showed a window DWMend keeps hidden, e.g. a browser on
+            // another workspace opening a link. Follow it if the user is in
+            // it, as when not paused; otherwise put it away again.
+            if win.is_visible() {
+                if foreground_app == Some(id) {
+                    brought_forward = Some(id);
+                } else {
+                    wm.force_hide(id);
+                }
+            }
+            continue;
+        }
+        let in_layout = wm.is_in_layout(id);
+        if win.is_minimized() || !win.is_visible() || win.is_cloaked() {
+            if in_layout {
+                let _ = wm.soft_remove(id);
+            }
+        } else if !in_layout {
+            let _ = wm.soft_restore(id);
+        }
+    }
+    wm.refresh_floating_rects();
+    match dwmend_platform::enumerate::enumerate_top_level() {
+        Ok(all) => {
+            for win in all {
+                if !wm.windows.contains_key(&WindowId(win.0)) {
+                    admit(wm, rules, win);
+                }
+            }
+        }
+        Err(e) => tracing::warn!(error = %e, "window scan after resume failed"),
+    }
+    if let Some(id) = brought_forward
+        && let Err(e) = wm.activate_hidden_window(id)
+    {
+        tracing::warn!(error = %e, "bringing a hidden window forward after resume failed");
+    }
+    let _ = wm.retile_all();
 }

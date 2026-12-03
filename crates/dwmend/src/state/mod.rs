@@ -20,6 +20,7 @@
 mod commands;
 mod monitors;
 mod retile;
+mod visibility;
 mod workspaces;
 
 use crate::ids::{MonitorId, WindowId, WorkspaceId};
@@ -28,8 +29,13 @@ use crate::window::{ManagedWindow, WindowMode};
 use crate::workspace::Workspace;
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
+use dwmend_platform::Rect;
 use dwmend_platform::monitor::MonitorInfo;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::time::Instant;
+
+/// Where a window lands when it starts floating but its own rect can't be read.
+const FALLBACK_FLOAT_RECT: Rect = Rect::new(100, 100, 800, 600);
 
 /// What to do when the user asks to switch to a workspace that is already
 /// visible on another monitor.
@@ -39,6 +45,30 @@ pub enum AlreadyVisibleBehaviour {
     FocusOtherMonitor,
     /// Swap the two workspaces between the monitors.
     Swap,
+}
+
+/// What to do when an app brings forward a window that lives on a hidden
+/// workspace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum HiddenActivationBehaviour {
+    /// Bring the window's workspace to the focused monitor.
+    #[default]
+    Switch,
+    /// Move the window onto the focused workspace.
+    MoveHere,
+}
+
+/// A window about to be managed, as `admit` found it.
+#[derive(Debug, Clone)]
+pub struct NewWindow {
+    pub id: WindowId,
+    pub title: String,
+    pub class: String,
+    pub exe_name: String,
+    /// `Floating` when a `float` rule matched.
+    pub mode: WindowMode,
+    /// A `[[rules]]` entry matched while admitting the window.
+    pub rule_matched: bool,
 }
 
 /// Outer gaps + inner gap.
@@ -59,6 +89,7 @@ pub struct WindowManager {
     pub focused_window: Option<WindowId>,
     pub gaps: Gaps,
     pub on_already_visible: AlreadyVisibleBehaviour,
+    pub on_hidden_activation: HiddenActivationBehaviour,
     pub paused: bool,
 }
 
@@ -115,6 +146,7 @@ impl WindowManager {
             focused_window: None,
             gaps,
             on_already_visible,
+            on_hidden_activation: HiddenActivationBehaviour::default(),
             paused: false,
         })
     }
@@ -145,6 +177,19 @@ impl WindowManager {
         }
     }
 
+    /// Move the focus border to where the focused window is now, e.g. after
+    /// the user dragged or resized it by hand.
+    pub fn refresh_focus_border(&self) {
+        if self.paused {
+            return;
+        }
+        if let Some(focused) = self.focused_window
+            && let Ok(r) = dwmend_platform::window::Window(focused.0).visual_rect()
+        {
+            dwmend_platform::focus_border::show_around(r);
+        }
+    }
+
     /// Update the focused-window highlight. Either side may be `None`
     /// (e.g. at startup, when nothing was focused yet).
     ///
@@ -154,6 +199,12 @@ impl WindowManager {
     /// `focused_border_color`; the OS draws its default thin frame inside,
     /// matching every other Windows app.
     pub(super) fn apply_focus_borders(&self, new_focus: Option<WindowId>) {
+        // While paused the user arranges windows by hand and DWMend gets no
+        // geometry events, so a border would quickly go stale.
+        if self.paused {
+            dwmend_platform::focus_border::hide();
+            return;
+        }
         let prev = self.focused_window;
         if prev == new_focus {
             return;
@@ -253,18 +304,12 @@ impl WindowManager {
     ///   workspace currently visible on that monitor. This avoids the
     ///   "every window jumps to one display at startup" bug.
     /// * Otherwise it falls back to the focused workspace.
-    pub fn manage(
-        &mut self,
-        id: WindowId,
-        title: String,
-        class: String,
-        exe_name: String,
-    ) -> Result<()> {
-        if self.windows.contains_key(&id) {
+    pub fn manage(&mut self, new: NewWindow) -> Result<()> {
+        if self.windows.contains_key(&new.id) {
             return Ok(()); // already managed
         }
-        let ws_id = self.default_admit_workspace(id)?;
-        self.manage_on(id, title, class, exe_name, ws_id, true)
+        let ws_id = self.default_admit_workspace(new.id)?;
+        self.manage_on(new, ws_id, true)
     }
 
     /// Admit a window onto a *specific* workspace without taking the
@@ -280,15 +325,8 @@ impl WindowManager {
     /// to the standard focus-stealing path so behaviour matches an
     /// unrouted admit on the same workspace (no surprise "didn't focus
     /// even though I'm right here").
-    pub fn manage_routed(
-        &mut self,
-        id: WindowId,
-        title: String,
-        class: String,
-        exe_name: String,
-        target: WorkspaceId,
-    ) -> Result<()> {
-        if self.windows.contains_key(&id) {
+    pub fn manage_routed(&mut self, new: NewWindow, target: WorkspaceId) -> Result<()> {
+        if self.windows.contains_key(&new.id) {
             return Ok(());
         }
         if !self.workspaces.contains_key(&target) {
@@ -298,7 +336,7 @@ impl WindowManager {
             ));
         }
         let take_focus = self.focused_workspace_id() == Some(target);
-        self.manage_on(id, title, class, exe_name, target, take_focus)
+        self.manage_on(new, target, take_focus)
     }
 
     /// Decide the workspace a freshly-admitted window should land on when
@@ -334,58 +372,69 @@ impl WindowManager {
     /// target workspace is currently in the pool, and leave the focus
     /// pointers alone so the user doesn't yo-yo between workspaces every
     /// time a routed app launches.
-    fn manage_on(
-        &mut self,
-        id: WindowId,
-        title: String,
-        class: String,
-        exe_name: String,
-        ws_id: WorkspaceId,
-        take_focus: bool,
-    ) -> Result<()> {
+    ///
+    /// Floating windows (a `float` rule matched) go straight into the
+    /// floating list at the size and position the app chose, so the tiles
+    /// around them never reflow.
+    fn manage_on(&mut self, new: NewWindow, ws_id: WorkspaceId, take_focus: bool) -> Result<()> {
+        let id = new.id;
         let win = dwmend_platform::window::Window(id.0);
 
         tracing::debug!(
             hwnd = %format!("{:#x}", id.0),
-            exe = %exe_name,
-            class = %class,
-            title = %title,
+            exe = %new.exe_name,
+            class = %new.class,
+            title = %new.title,
             workspace = ws_id.0,
+            mode = ?new.mode,
             take_focus,
             "managing window"
         );
 
         // Always disable transitions on first encounter — the smoothness lever.
         let _ = win.disable_transitions();
-
-        let target_visible = self.workspaces.get(&ws_id).is_some_and(|w| w.is_visible());
-
-        // If we're routing to a hidden workspace, hide the HWND so it
-        // doesn't keep showing on whatever monitor the OS placed it on.
-        // We mark `hidden_by_us` so the WinEvent listener doesn't treat
-        // our own hide as a tray-minimise from the app.
-        let hidden_by_us = !target_visible;
-        if hidden_by_us && let Err(e) = win.hide() {
-            tracing::warn!(hwnd = %format!("{:#x}", id.0), error = %e,
-                "hide failed during routed admit; window may stay visible");
-        }
+        // Read the app's own geometry before anything moves the window.
+        let app_rect = win.rect().ok();
 
         self.windows.insert(
             id,
             ManagedWindow {
                 id,
                 workspace: ws_id,
-                mode: WindowMode::Tiled,
-                title,
-                class,
-                exe_name,
-                hidden_by_us,
+                mode: new.mode,
+                title: new.title,
+                class: new.class,
+                exe_name: new.exe_name,
+                hidden_by_us: false,
+                pending_echoes: VecDeque::new(),
+                admitted_at: Instant::now(),
+                rule_matched: new.rule_matched,
             },
         );
 
-        let work_area = self.workspace_work_area(ws_id).unwrap_or_default();
-        if let Some(ws) = self.workspaces.get_mut(&ws_id) {
-            ws.tree.insert(id, work_area);
+        // If we're routing to a hidden workspace, hide the HWND so it
+        // doesn't keep showing on whatever monitor the OS placed it on.
+        if !self.workspaces.get(&ws_id).is_some_and(|w| w.is_visible()) {
+            self.hide_managed(id);
+        }
+
+        match new.mode {
+            WindowMode::Tiled => {
+                let area = self.layout_area_for(ws_id);
+                if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+                    ws.tree.insert(id, area);
+                }
+            }
+            WindowMode::Floating => {
+                let rect = app_rect.unwrap_or(FALLBACK_FLOAT_RECT);
+                let rect = match self.workspace_work_area(ws_id) {
+                    Some(area) => rect.place_within(area),
+                    None => rect,
+                };
+                if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+                    ws.floating.push((id, rect));
+                }
+            }
         }
 
         if take_focus {
@@ -408,6 +457,13 @@ impl WindowManager {
         let Some(mw) = self.windows.remove(&id) else {
             return Ok(());
         };
+        // Give back a live window DWMend hid (say an `ignore` rule matched it
+        // late). Untracked, it would otherwise stay hidden for good, with no
+        // taskbar button and nothing left to restore it.
+        let win = dwmend_platform::window::Window(id.0);
+        if mw.hidden_by_us && win.is_alive() {
+            let _ = win.show();
+        }
         let ws_id = mw.workspace;
         if let Some(ws) = self.workspaces.get_mut(&ws_id) {
             ws.tree.remove(id);
@@ -476,25 +532,60 @@ impl WindowManager {
     }
 
     /// Inverse of [`soft_remove`](Self::soft_remove): re-insert `id` into
-    /// its workspace's BSP tree if it's been removed, then retile. Called
-    /// on Restored / Uncloaked / re-Shown events for an already-managed
-    /// window.
+    /// its workspace's layout if it's been removed, then retile. Called on
+    /// Restored / Uncloaked / re-Shown events for an already-managed window.
+    /// Floating windows go back to the floating list where they reappeared.
     pub fn soft_restore(&mut self, id: WindowId) -> Result<()> {
-        let Some(ws_id) = self.workspace_of_window(id) else {
+        let Some((ws_id, mode)) = self.windows.get(&id).map(|mw| (mw.workspace, mw.mode)) else {
             return Ok(());
         };
-
-        let already_present = match self.workspaces.get(&ws_id) {
-            Some(ws) => ws.tree.contains(&id) || ws.floating.iter().any(|(w, _)| *w == id),
-            None => return Ok(()),
-        };
-        if !already_present {
-            let work_area = self.workspace_work_area(ws_id).unwrap_or_default();
-            if let Some(ws) = self.workspaces.get_mut(&ws_id) {
-                ws.tree.insert(id, work_area);
+        if !self.workspaces.contains_key(&ws_id) {
+            return Ok(());
+        }
+        if !self.is_in_layout(id) {
+            match mode {
+                WindowMode::Tiled => {
+                    let area = self.layout_area_for(ws_id);
+                    if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+                        ws.tree.insert(id, area);
+                    }
+                }
+                WindowMode::Floating => {
+                    let rect = dwmend_platform::window::Window(id.0)
+                        .rect()
+                        .unwrap_or(FALLBACK_FLOAT_RECT);
+                    if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+                        ws.floating.push((id, rect));
+                    }
+                }
             }
         }
         self.retile_workspace(ws_id)
+    }
+
+    /// Whether `id` currently occupies a tile or floating slot on its
+    /// workspace (soft-removed windows don't).
+    pub fn is_in_layout(&self, id: WindowId) -> bool {
+        self.workspace_of_window(id)
+            .and_then(|ws_id| self.workspaces.get(&ws_id))
+            .is_some_and(|ws| ws.tree.contains(&id) || ws.floating.iter().any(|(w, _)| *w == id))
+    }
+
+    /// The area a workspace's layout is computed in: its monitor's work
+    /// area, or for a hidden workspace the focused monitor's, which is where
+    /// it most likely appears next.
+    pub(super) fn layout_area_for(&self, ws_id: WorkspaceId) -> Rect {
+        self.workspace_work_area(ws_id)
+            .or_else(|| {
+                let m = self.monitors.get(self.focused_monitor.as_ref()?)?;
+                Some(m.work_area_with_gap(
+                    self.gaps.top,
+                    self.gaps.right,
+                    self.gaps.bottom,
+                    self.gaps.left,
+                ))
+            })
+            .unwrap_or(Rect::new(0, 0, 1920, 1080))
     }
 
     // ---- focus -----------------------------------------------------------
@@ -505,6 +596,13 @@ impl WindowManager {
         // never inserted into `self.windows`. So an OS-delivered
         // WinEvent::Foreground for the sink simply no-ops here.
         if let Some(mw) = self.windows.get(&id) {
+            // A window we're keeping hidden can't legitimately be foreground:
+            // this is a late event from before a workspace switch. (An app
+            // bringing such a window forward shows it first, which is handled
+            // as an activation.)
+            if mw.hidden_by_us {
+                return;
+            }
             let ws_id = mw.workspace;
             self.apply_focus_borders(Some(id));
             self.focused_window = Some(id);
@@ -516,6 +614,25 @@ impl WindowManager {
             if let Some(ws) = self.workspaces.get_mut(&ws_id) {
                 ws.tree.focus(id);
             }
+        }
+    }
+
+    /// Point DWMend's focus at `id` (border, tree focus, focused monitor) and
+    /// give it OS focus.
+    pub(super) fn focus_window(&mut self, id: WindowId) {
+        let Some(ws_id) = self.workspace_of_window(id) else {
+            return;
+        };
+        if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+            ws.tree.focus(id);
+        }
+        if let Some(mid) = self.monitor_of_workspace(ws_id) {
+            self.focused_monitor = Some(mid);
+        }
+        self.apply_focus_borders(Some(id));
+        self.focused_window = Some(id);
+        if let Err(e) = dwmend_platform::window::Window(id.0).focus() {
+            tracing::debug!(error = %e, hwnd = format!("{:#x}", id.0), "SetForegroundWindow failed");
         }
     }
 }

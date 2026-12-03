@@ -38,7 +38,7 @@ use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -62,10 +62,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawIconEx,
     GetMessageW, GetWindowRect, HICON, HWND_TOPMOST, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR,
     LR_SHARED, LoadCursorW, LoadImageW, MSG, PostMessageW, PostThreadMessageW, RegisterClassExW,
-    SET_WINDOW_POS_FLAGS, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_DESTROY, WM_ERASEBKGND,
-    WM_LBUTTONUP, WM_PAINT, WM_QUIT, WM_TIMER, WM_USER, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY,
+    WM_ERASEBKGND, WM_LBUTTONUP, WM_PAINT, WM_QUIT, WM_TIMER, WM_USER, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -99,6 +99,10 @@ const WM_WTM_BAR_SYNC: u32 = WM_USER + 2;
 /// rebuilds with the new geometry. Used by the daemon's config-reload
 /// path so a `[bar].height` edit takes effect without a daemon restart.
 const WM_WTM_BAR_HEIGHT: u32 = WM_USER + 3;
+
+/// Thread message posted when `bar_enabled` is toggled by a config reload.
+/// The bar thread shows or hides every bar HWND to match `VISIBLE`.
+const WM_WTM_BAR_VISIBILITY: u32 = WM_USER + 4;
 
 /// Timer id used by every bar window to refresh the live clock once per
 /// second. The timer is delivered as a `WM_TIMER` message; we re-format the
@@ -234,6 +238,9 @@ static SEGMENTS: Mutex<BarSegments> = Mutex::new(BarSegments {
 });
 static HEIGHT: AtomicIsize = AtomicIsize::new(DEFAULT_HEIGHT as isize);
 static LISTENER_TID: AtomicIsize = AtomicIsize::new(0);
+/// Whether bars should be on screen. False after `bar_enabled = false` is
+/// hot-reloaded; bar HWNDs stay alive (hidden) so re-enabling is instant.
+static VISIBLE: AtomicBool = AtomicBool::new(true);
 /// Pending spec list for the next WM_WTM_BAR_SYNC. The host writes,
 /// the bar thread consumes.
 static PENDING_SYNC: Mutex<Option<Vec<BarSpec>>> = Mutex::new(None);
@@ -504,6 +511,28 @@ pub fn stop() {
     }
 }
 
+/// Whether the bar thread is running (it only starts when the bar is
+/// enabled, at launch or on a later config reload).
+pub fn is_running() -> bool {
+    LISTENER_TID.load(Ordering::SeqCst) != 0
+}
+
+/// Show or hide every bar, e.g. when `bar_enabled` is hot-reloaded. Bars
+/// created later (a monitor plugged in) follow the same setting.
+pub fn set_visible(visible: bool) {
+    if VISIBLE.swap(visible, Ordering::SeqCst) == visible {
+        return;
+    }
+    let tid = LISTENER_TID.load(Ordering::SeqCst) as u32;
+    if tid == 0 {
+        return;
+    }
+    // SAFETY: posting to a thread ID is always safe.
+    unsafe {
+        let _ = PostThreadMessageW(tid, WM_WTM_BAR_VISIBILITY, WPARAM(0), LPARAM(0));
+    }
+}
+
 /// Replace the active theme colours. Drops the cached GDI brushes / pen
 /// so the next paint reallocates with the new palette, then forces a
 /// repaint of every bar so the change is immediately visible.
@@ -699,6 +728,10 @@ fn run_bar_thread(specs: Vec<BarSpec>, init_tx: Sender<std::result::Result<(), S
                     resize_bars_on_thread(cur_height);
                     continue;
                 }
+                WM_WTM_BAR_VISIBILITY => {
+                    apply_visibility_on_thread();
+                    continue;
+                }
                 _ => {}
             }
         }
@@ -778,7 +811,9 @@ fn create_bar_hwnd(
         },
     );
     // SAFETY: HWND from our own CreateWindow.
-    let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    if VISIBLE.load(Ordering::SeqCst) {
+        let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
+    }
     // 1 Hz clock tick; auto-killed by DestroyWindow.
     // SAFETY: hwnd valid; TIMERPROC=None routes to WM_TIMER.
     let _ = unsafe { SetTimer(Some(hwnd), TIMER_ID_CLOCK, 1000, None) };
@@ -824,9 +859,15 @@ fn sync_bars_on_thread(
             let hwnd = HWND(handle.hwnd as *mut _);
             // SWP_SHOWWINDOW is defensive: if the OS hid the bar during
             // the topology change (it sometimes does for off-screen
-            // top-most windows), show it again. SWP_NOACTIVATE preserves
-            // focus. HWND_TOPMOST keeps the bar above app windows even
-            // if the OS dropped its topmost flag during the transition.
+            // top-most windows), show it again — unless bars are switched
+            // off. SWP_NOACTIVATE preserves focus. HWND_TOPMOST keeps the
+            // bar above app windows even if the OS dropped its topmost flag
+            // during the transition.
+            let show = if VISIBLE.load(Ordering::SeqCst) {
+                SWP_SHOWWINDOW.0
+            } else {
+                0
+            };
             // SAFETY: hwnd is from our own CreateWindow; the SET_WINDOW_POS_FLAGS
             // bitset is constructed from documented constants.
             let r = unsafe {
@@ -837,7 +878,7 @@ fn sync_bars_on_thread(
                     spec.bounds.y,
                     spec.bounds.w,
                     height,
-                    SET_WINDOW_POS_FLAGS(SWP_NOACTIVATE.0 | SWP_SHOWWINDOW.0),
+                    SET_WINDOW_POS_FLAGS(SWP_NOACTIVATE.0 | show),
                 )
             };
             if let Err(e) = r {
@@ -912,6 +953,21 @@ fn resize_bars_on_thread(height: i32) {
     }
 }
 
+/// Show or hide every bar HWND to match `VISIBLE`. Runs on the bar thread
+/// in response to `WM_WTM_BAR_VISIBILITY` posted by [`set_visible`].
+fn apply_visibility_on_thread() {
+    let Some(bars) = BARS.get() else { return };
+    let cmd = if VISIBLE.load(Ordering::SeqCst) {
+        SW_SHOWNOACTIVATE
+    } else {
+        SW_HIDE
+    };
+    for handle in bars.lock().values() {
+        // SAFETY: hwnd is from our own CreateWindow.
+        let _ = unsafe { ShowWindow(HWND(handle.hwnd as *mut _), cmd) };
+    }
+}
+
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -919,6 +975,9 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        // A close request aimed at a bar must not destroy it; the display
+        // listener turns it into a daemon shutdown (`dwmend_platform::shutdown`).
+        WM_CLOSE => LRESULT(0),
         WM_WTM_BAR_REFRESH => {
             // bErase=FALSE — our WM_PAINT handler fills every pixel via the
             // double-buffer, so we don't want the OS to wipe the bar first

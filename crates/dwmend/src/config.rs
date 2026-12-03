@@ -66,6 +66,30 @@ pub struct General {
     /// and survive until the next config reload, which re-applies this
     /// value to every workspace.
     pub layout: LayoutKind,
+    /// What to do when an app brings forward a window that lives on a
+    /// hidden workspace (e.g. clicking a link opens your browser on
+    /// another workspace).
+    pub on_hidden_window_activated: HiddenWindowActivation,
+}
+
+/// TOML-facing choice for [`General::on_hidden_window_activated`].
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HiddenWindowActivation {
+    /// Bring the window's workspace to the focused monitor and focus it.
+    #[default]
+    Switch,
+    /// Move the window onto the focused workspace.
+    MoveHere,
+}
+
+impl From<HiddenWindowActivation> for crate::state::HiddenActivationBehaviour {
+    fn from(v: HiddenWindowActivation) -> Self {
+        match v {
+            HiddenWindowActivation::Switch => Self::Switch,
+            HiddenWindowActivation::MoveHere => Self::MoveHere,
+        }
+    }
 }
 
 /// TOML-facing layout selector. Mapped onto
@@ -96,22 +120,20 @@ impl Default for General {
             corner_radius: dwmend_platform::focus_border::DEFAULT_RADIUS,
             bar_enabled: true,
             layout: LayoutKind::Dwindle,
+            on_hidden_window_activated: HiddenWindowActivation::Switch,
         }
     }
 }
 
 /// Status bar settings: dimensions, per-segment toggles, theme colours.
 ///
-/// `height` is captured at startup; runtime changes require a daemon
-/// restart because the bar reserves screen real-estate via the gaps
-/// composer at process bring-up. Every other field is hot-reloadable
-/// (colours via `bar::set_colors`, segment toggles via
-/// `bar::set_segments`).
+/// Every field is hot-reloadable: `height` (and `general.bar_enabled`)
+/// via `bar::set_height` / `bar::set_visible` plus a regap, colours via
+/// `bar::set_colors`, segment toggles via `bar::set_segments`.
 #[derive(Debug, Deserialize, Clone)]
 #[serde(default)]
 pub struct Bar {
-    /// Bar height in pixels. Values <16 are clamped at startup so text
-    /// stays readable.
+    /// Bar height in pixels. Values <16 are clamped so text stays readable.
     pub height: i32,
     /// Show the app icon at the very left of the bar.
     pub show_icon: bool,
@@ -362,6 +384,8 @@ pub enum RawRuleAction {
     Ignore,
     Float,
     Tile,
+    /// Manage the window even if DWMend's style checks would skip it.
+    Manage,
     /// Pin the window to a specific workspace at admit time. The
     /// workspace number is supplied via the rule's sibling `workspace`
     /// key \u2014 see [`RawRule`].
@@ -376,7 +400,12 @@ pub enum RawRuleAction {
 pub enum RuleAction {
     Ignore,
     Float,
+    /// Keep the window tiled. Windows tile by default, so this mainly stops
+    /// later rules (e.g. a broader `ignore`) from matching it.
     Tile,
+    /// Like `Tile`, but also manages windows DWMend normally skips: owned
+    /// windows, tool windows, and windows that refuse activation.
+    Manage,
     Workspace(u32),
 }
 
@@ -419,9 +448,24 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .map_err(|e| eyre!("read config {}: {e}", path.display()))?;
-        let cfg: Config =
-            toml::from_str(&text).map_err(|e| eyre!("parse config {}: {e}", path.display()))?;
-        Ok(cfg)
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| path.display().to_string());
+        Self::parse(&text).map_err(|e| eyre!("{name} {e}"))
+    }
+
+    /// Parse config text. Errors read like `line 12, column 3: duplicate
+    /// key` so they fit in a log line or toast.
+    pub fn parse(text: &str) -> std::result::Result<Self, String> {
+        toml::from_str(text).map_err(|e| describe_toml_error(text, &e))
+    }
+
+    /// The default config shipped with DWMend. Used when the user's config
+    /// can't be loaded at startup, so DWMend still starts with working
+    /// keybindings instead of exiting.
+    pub fn builtin_default() -> Self {
+        Self::parse(DEFAULT_CONFIG_TOML).expect("the embedded default config is valid")
     }
 
     pub fn compile_rules(&self) -> Result<Vec<Rule>> {
@@ -447,6 +491,7 @@ impl Config {
                 RawRuleAction::Ignore => RuleAction::Ignore,
                 RawRuleAction::Float => RuleAction::Float,
                 RawRuleAction::Tile => RuleAction::Tile,
+                RawRuleAction::Manage => RuleAction::Manage,
                 RawRuleAction::Workspace => {
                     let n = raw.workspace.ok_or_else(|| {
                         eyre!(
@@ -493,6 +538,11 @@ pub fn data_dir() -> Result<std::path::PathBuf> {
     Ok(local.join("dwmend"))
 }
 
+/// The default config, as shipped in `assets/config.toml`. Written to the
+/// user's config path on first run and used as a fallback when their config
+/// can't be loaded.
+pub const DEFAULT_CONFIG_TOML: &str = include_str!("../../../assets/config.toml");
+
 /// Write the embedded default config to `path` if it doesn't already exist.
 /// Returns true if a file was placed at `path` by this call.
 pub fn ensure_default(path: &Path) -> Result<bool> {
@@ -503,8 +553,20 @@ pub fn ensure_default(path: &Path) -> Result<bool> {
         std::fs::create_dir_all(parent)?;
     }
 
-    std::fs::write(path, include_str!("../../../assets/config.toml"))?;
+    std::fs::write(path, DEFAULT_CONFIG_TOML)?;
     Ok(true)
+}
+
+/// One-line description of a TOML error: `line L, column C: message`.
+fn describe_toml_error(text: &str, e: &toml::de::Error) -> String {
+    let message = e.message().trim();
+    let Some(span) = e.span() else {
+        return message.to_string();
+    };
+    let before = text.get(..span.start).unwrap_or(text);
+    let line = before.matches('\n').count() + 1;
+    let column = before.rsplit('\n').next().map_or(0, |l| l.chars().count()) + 1;
+    format!("line {line}, column {column}: {message}")
 }
 
 #[cfg(test)]
@@ -634,5 +696,22 @@ mod tests {
         // refactors of `RuleAction` propagation through the matcher.
         let r = rule(Some("a.exe"), None, None, RuleAction::Workspace(7));
         assert!(matches!(r.action, RuleAction::Workspace(7)));
+    }
+
+    #[test]
+    fn builtin_default_config_is_valid() {
+        // Startup falls back to this config when the user's is broken, so it
+        // must always parse and its rules must compile.
+        let cfg = Config::builtin_default();
+        assert!(cfg.compile_rules().is_ok());
+        assert!(!cfg.keybindings.is_empty());
+    }
+
+    #[test]
+    fn parse_errors_report_line_and_column() {
+        let text = "[keybindings]\n\"ALT+H\" = \"focus left\"\n\"ALT+H\" = \"focus right\"\n";
+        let err = Config::parse(text).unwrap_err();
+        assert!(err.starts_with("line 3, column 1:"), "{err}");
+        assert!(err.contains("duplicate key"), "{err}");
     }
 }

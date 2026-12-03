@@ -51,7 +51,7 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
     PostThreadMessageW, RegisterClassExW, SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindow,
-    TranslateMessage, WINDOW_EX_STYLE, WM_QUIT, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
+    TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_QUIT, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -233,8 +233,14 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    // SAFETY: DefWindowProcW is the documented fallback handler.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    match msg {
+        // Alt+F4 on an empty workspace lands here (the sink is foreground).
+        // Destroying the sink would break `take_focus`, and the display
+        // listener already turns external close requests into a shutdown.
+        WM_CLOSE => LRESULT(0),
+        // SAFETY: DefWindowProcW is the documented fallback handler.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
 }
 
 fn utf16(bytes: &[u8]) -> Vec<u16> {

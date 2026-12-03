@@ -2,11 +2,11 @@
 //! two visible workspaces between monitors, and move-and-follow a window
 //! to another workspace.
 
-use super::{AlreadyVisibleBehaviour, WindowManager};
+use super::{AlreadyVisibleBehaviour, FALLBACK_FLOAT_RECT, WindowManager};
 use crate::ids::{MonitorId, WindowId, WorkspaceId};
+use crate::window::WindowMode;
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
-use dwmend_platform::Rect;
 
 impl WindowManager {
     /// Hyprland-style workspace command: bring `target` to the focused
@@ -121,16 +121,7 @@ impl WindowManager {
         // also removes them from the taskbar while hidden — standard
         // workspace semantics.
         for id in &outgoing_ids {
-            if let Err(e) = dwmend_platform::window::Window(id.0).hide() {
-                tracing::warn!(
-                    hwnd = format!("{:#x}", id.0),
-                    error = %e,
-                    "hide failed on outgoing window"
-                );
-            }
-            if let Some(mw) = self.windows.get_mut(id) {
-                mw.hidden_by_us = true;
-            }
+            self.hide_managed(*id);
         }
         if let Some(ws) = self.workspaces.get_mut(&outgoing) {
             ws.active_monitor = None;
@@ -144,16 +135,7 @@ impl WindowManager {
             .unwrap_or_default();
         self.bind_workspace_to_monitor(incoming, mid);
         for id in &incoming_ids {
-            if let Err(e) = dwmend_platform::window::Window(id.0).show() {
-                tracing::warn!(
-                    hwnd = format!("{:#x}", id.0),
-                    error = %e,
-                    "show failed on incoming window"
-                );
-            }
-            if let Some(mw) = self.windows.get_mut(id) {
-                mw.hidden_by_us = false;
-            }
+            self.show_managed(*id);
         }
 
         if let Some(m) = self.monitors.get_mut(mid) {
@@ -215,12 +197,13 @@ impl WindowManager {
     /// the move the user is on the target workspace with the moved window
     /// focused. If `target` is hidden it is surfaced on the focused monitor
     /// (hiding whatever was there); if `target` is already visible on
-    /// another monitor, the focused monitor shifts to that monitor.
+    /// another monitor, the focused monitor shifts to that monitor. Floating
+    /// windows stay floating.
     pub fn move_focused_to_workspace(&mut self, target: WorkspaceId) -> Result<()> {
         let Some(id) = self.focused_window else {
             return Ok(());
         };
-        let Some(src_ws) = self.windows.get(&id).map(|mw| mw.workspace) else {
+        let Some(src_ws) = self.workspace_of_window(id) else {
             return Ok(());
         };
         if src_ws == target {
@@ -230,67 +213,99 @@ impl WindowManager {
             return Err(eyre!("workspace {} does not exist", target.0));
         }
 
-        // 1. Detach from source.
-        if let Some(ws) = self.workspaces.get_mut(&src_ws) {
-            ws.tree.remove(id);
-            ws.floating.retain(|(w, _)| *w != id);
+        self.transfer_window(id, target)?;
+        if self.monitor_of_workspace(target).is_none() {
+            // Target hidden → surface it on the focused monitor. This hides
+            // whatever was there, shows target's windows (the moved one is
+            // already visible) and retiles target.
+            let focused_mid = self
+                .focused_monitor
+                .clone()
+                .ok_or_else(|| eyre!("no focused monitor"))?;
+            self.swap_workspace_onto_monitor(&focused_mid, target)?;
+        }
+        self.focus_window(id);
+        Ok(())
+    }
+
+    /// Move `id` to `target`, keeping it tiled or floating, and retile both
+    /// workspaces. Doesn't change focus or visibility: callers decide
+    /// whether focus follows and whether the window should be shown.
+    pub(super) fn transfer_window(&mut self, id: WindowId, target: WorkspaceId) -> Result<()> {
+        let Some((src, mode)) = self.windows.get(&id).map(|mw| (mw.workspace, mw.mode)) else {
+            return Ok(());
+        };
+        if src == target {
+            return Ok(());
+        }
+        if !self.workspaces.contains_key(&target) {
+            return Err(eyre!("workspace {} does not exist", target.0));
         }
 
-        // 2. Attach to target. `BspTree::insert` ends with `self.focus =
-        //    new_leaf`, so target's BSP cursor now points at our window —
-        //    every downstream "focus target.tree.focused()" call picks it up
-        //    automatically.
-        let target_work_area = self
-            .workspace_work_area(target)
-            .unwrap_or_else(|| Rect::new(0, 0, 1920, 1080));
-        if let Some(ws) = self.workspaces.get_mut(&target) {
-            ws.tree.insert(id, target_work_area);
+        let mut placed = false;
+        let mut float_rect = None;
+        if let Some(ws) = self.workspaces.get_mut(&src) {
+            placed = ws.tree.remove(id);
+            if let Some(pos) = ws.floating.iter().position(|(w, _)| *w == id) {
+                float_rect = Some(ws.floating.remove(pos).1);
+                placed = true;
+            }
         }
         if let Some(mw) = self.windows.get_mut(&id) {
             mw.workspace = target;
         }
 
-        // 3. Retile source so its remaining tiles reflow into the freed slot.
-        self.retile_workspace(src_ws)?;
-
-        // 4. Follow focus to the target workspace.
-        let target_visible_on = self.monitor_of_workspace(target);
-        match target_visible_on {
-            None => {
-                // Target hidden → surface it on the focused monitor. This
-                // hides whatever was there, shows target's windows (including
-                // the one we just moved), retiles target, and focuses its
-                // BSP-focused leaf — which is our moved window.
-                let focused_mid = self
-                    .focused_monitor
-                    .clone()
-                    .ok_or_else(|| eyre!("no focused monitor"))?;
-                self.swap_workspace_onto_monitor(&focused_mid, target)?;
-            }
-            Some(target_mid) => {
-                // Target already visible on another monitor — the moved
-                // window may currently still be on the source monitor's
-                // screen; make sure it's shown, then retile target so it
-                // lands in its new slot on `target_mid`, and shift OS focus.
-                let win = dwmend_platform::window::Window(id.0);
-                if let Err(e) = win.show() {
-                    tracing::warn!(
-                        hwnd = format!("{:#x}", id.0),
-                        error = %e,
-                        "show failed on moved window"
-                    );
+        // A window that's out of the layout (minimised, or hidden by its app)
+        // rejoins it on `soft_restore`.
+        if placed {
+            match mode {
+                WindowMode::Tiled => {
+                    let area = self.layout_area_for(target);
+                    if let Some(ws) = self.workspaces.get_mut(&target) {
+                        ws.tree.insert(id, area);
+                    }
                 }
-                if let Some(mw) = self.windows.get_mut(&id) {
-                    mw.hidden_by_us = false;
+                WindowMode::Floating => {
+                    let rect = float_rect.unwrap_or(FALLBACK_FLOAT_RECT);
+                    let rect = match self.workspace_work_area(target) {
+                        Some(area) => rect.place_within(area),
+                        None => rect,
+                    };
+                    if let Some(ws) = self.workspaces.get_mut(&target) {
+                        ws.floating.push((id, rect));
+                    }
                 }
-                self.focused_monitor = Some(target_mid);
-                self.retile_workspace(target)?;
-                self.apply_focus_borders(Some(id));
-                self.focused_window = Some(id);
-                let _ = win.focus();
             }
         }
 
+        self.retile_workspace(src)?;
+        self.retile_workspace(target)
+    }
+
+    /// Send `id` to `target` without following it. If the window held focus
+    /// and its new workspace is hidden, focus returns to the workspace it left.
+    pub fn send_window_to_workspace(&mut self, id: WindowId, target: WorkspaceId) -> Result<()> {
+        let Some(src) = self.workspace_of_window(id) else {
+            return Ok(());
+        };
+        self.transfer_window(id, target)?;
+        if self
+            .workspaces
+            .get(&target)
+            .is_some_and(|ws| ws.is_visible())
+        {
+            self.show_managed(id);
+            return Ok(());
+        }
+        self.hide_managed(id);
+        if self.focused_window == Some(id) {
+            let next = self.workspaces.get(&src).and_then(|ws| ws.tree.focused());
+            self.apply_focus_borders(next);
+            self.focused_window = next;
+            if let Some(w) = next {
+                let _ = dwmend_platform::window::Window(w.0).focus();
+            }
+        }
         Ok(())
     }
 }
