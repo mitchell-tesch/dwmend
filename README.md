@@ -147,7 +147,7 @@ If any binding fails to register (because another app already claimed it),
 ## Privacy
 
 Personal-use software. No code signing, no telemetry.
-The IPC pipe is local-only (no network access).
+The IPC pipe only accepts connections from your own user account on this machine; remote (network) clients are rejected.
 See `assets/config.toml` for the full set of options.
 
 ## Workspace layout
