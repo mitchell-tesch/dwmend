@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/dwmend",
     "crates/dwmend-platform",
@@ -9,13 +9,12 @@ members = [
 [workspace.package]
 version = "0.2.1"
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.91"
 license = "MIT"
 publish = false
 authors = ["Mitchell Tesch"]
 description = "DWMend tiling window manager."
 repository = "https://github.com/mitchell-tesch/dwmend"
-homepage = "https://github.com/mitchell-tesch/dwmend"
 readme = "README.md"
 keywords = ["windows", "tiling", "window-manager", "wm", "dwm"]
 categories = ["os::windows-apis", "gui", "command-line-utilities"]
