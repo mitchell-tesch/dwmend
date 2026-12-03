@@ -3,8 +3,10 @@
 //! ## Threading
 //!
 //! One dedicated thread owns:
-//! * a hidden message-only window (so the icon's callback messages have
-//!   somewhere to land);
+//! * a hidden top-level window, so the icon's callback messages have
+//!   somewhere to land. It can't be message-only (`HWND_MESSAGE`): those
+//!   don't receive the `TaskbarCreated` broadcast that says Explorer
+//!   restarted and the icon must be added again;
 //! * the `NIM_ADD` registration of the notify icon;
 //! * a `GetMessage` pump that handles `WM_TRAY_CALLBACK` (right-click /
 //!   double-click) by showing a `TrackPopupMenu`.
@@ -30,7 +32,7 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
@@ -38,12 +40,13 @@ use windows::Win32::UI::Shell::{
     ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorPos, GetMessageW, HWND_MESSAGE, IDI_APPLICATION, LoadIconW,
-    MF_SEPARATOR, MF_STRING, MSG, PostMessageW, PostThreadMessageW, RegisterClassExW,
-    SW_SHOWNORMAL, SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD,
-    TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_DESTROY,
-    WM_LBUTTONDBLCLK, WM_QUIT, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
+    AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION,
+    LoadIconW, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW, PostThreadMessageW,
+    RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
+    WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_QUIT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW,
+    WS_OVERLAPPED,
 };
 use windows::core::{PCWSTR, w};
 
@@ -93,6 +96,10 @@ static LISTENER_TID: AtomicIsize = AtomicIsize::new(0);
 static PAUSED: AtomicBool = AtomicBool::new(false);
 static CONFIG_PATH: Mutex<Option<PathBuf>> = Mutex::new(None);
 static LOG_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
+/// The registered `TaskbarCreated` message, broadcast to top-level windows
+/// when the taskbar is created: Explorer restarting, or a DPI change.
+/// 0 until the tray thread registers it.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 
 // ---- public API -------------------------------------------------------------
 
@@ -142,15 +149,25 @@ fn run_tray_thread() {
     let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() } as isize;
     LISTENER_TID.store(tid, Ordering::SeqCst);
 
-    let Some((hwnd, hinst)) = create_message_window() else {
-        tracing::error!("tray: failed to create message window");
+    let Some((hwnd, hinst)) = create_tray_window() else {
+        tracing::error!("tray: failed to create its window");
         LISTENER_TID.store(0, Ordering::SeqCst);
         return;
     };
 
+    // SAFETY: the name is a static NUL-terminated UTF-16 literal.
+    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    TASKBAR_CREATED.store(taskbar_created, Ordering::SeqCst);
+    if taskbar_created != 0 {
+        // Explorer runs unelevated, so if DWMend is elevated, UIPI would
+        // otherwise drop the broadcast.
+        // SAFETY: hwnd is our own window; no CHANGEFILTERSTRUCT requested.
+        let _ = unsafe { ChangeWindowMessageFilterEx(hwnd, taskbar_created, MSGFLT_ALLOW, None) };
+    }
+
     if let Err(e) = register_icon(hwnd, hinst) {
         tracing::error!(error = %e, "tray: failed to register notify icon");
-        // SAFETY: hwnd is our own message-only window.
+        // SAFETY: hwnd is our own window.
         let _ = unsafe { DestroyWindow(hwnd) };
         LISTENER_TID.store(0, Ordering::SeqCst);
         return;
@@ -233,7 +250,7 @@ fn unregister_icon(hwnd: HWND) -> std::result::Result<(), String> {
     Ok(())
 }
 
-fn create_message_window() -> Option<(HWND, HINSTANCE)> {
+fn create_tray_window() -> Option<(HWND, HINSTANCE)> {
     let class_name = utf16(b"DwmendTrayIcon\0");
     // SAFETY: GetModuleHandleW(None) returns the current EXE.
     let hinst = match unsafe { GetModuleHandleW(None) } {
@@ -257,9 +274,10 @@ fn create_message_window() -> Option<(HWND, HINSTANCE)> {
         return None;
     }
     // SAFETY: parameters are valid; PCWSTR pointers outlive the call.
+    // Top-level but never shown; WS_EX_TOOLWINDOW keeps it out of Alt+Tab.
     let hwnd = unsafe {
         CreateWindowExW(
-            WINDOW_EX_STYLE(0),
+            WS_EX_TOOLWINDOW,
             PCWSTR(class_name.as_ptr()),
             PCWSTR(class_name.as_ptr()),
             WS_OVERLAPPED,
@@ -267,7 +285,7 @@ fn create_message_window() -> Option<(HWND, HINSTANCE)> {
             0,
             0,
             0,
-            Some(HWND_MESSAGE),
+            None,
             None,
             Some(hinst),
             None,
@@ -300,8 +318,34 @@ unsafe extern "system" fn wnd_proc(
             LRESULT(0)
         }
         WM_DESTROY => LRESULT(0),
+        // Close requests (taskkill, installers) reach every top-level window.
+        // The display-change window turns them into a shutdown, which
+        // removes the icon; destroying this window first would orphan it.
+        WM_CLOSE => LRESULT(0),
+        m if m != 0 && m == TASKBAR_CREATED.load(Ordering::SeqCst) => {
+            readd_icon(hwnd);
+            LRESULT(0)
+        }
         // SAFETY: DefWindowProcW is the documented fallback.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+/// The taskbar was recreated, which drops our icon if Explorer restarted.
+/// After a DPI change the icon may still be there, so remove it first.
+fn readd_icon(hwnd: HWND) {
+    let _ = unregister_icon(hwnd);
+    // SAFETY: GetModuleHandleW(None) returns the current EXE.
+    let hinst = match unsafe { GetModuleHandleW(None) } {
+        Ok(h) => HINSTANCE(h.0),
+        Err(e) => {
+            tracing::warn!(error = %e, "tray: GetModuleHandleW failed");
+            return;
+        }
+    };
+    match register_icon(hwnd, hinst) {
+        Ok(()) => tracing::info!("tray icon re-added after the taskbar was recreated"),
+        Err(e) => tracing::warn!(error = %e, "tray: failed to re-add icon"),
     }
 }
 
