@@ -32,11 +32,12 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        # rust-toolchain.toml pins the channel + components; this action
-        # honours that file so we don't repeat the version here.
+        # dtolnay/rust-toolchain doesn't read rust-toolchain.toml; it
+        # installs the toolchain named in its ref. rust-toolchain.toml
+        # also pins stable, and rustup applies it whenever cargo runs.
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -182,7 +183,7 @@ jobs:
           Copy-Item assets\config.toml artifacts\dwmend.config.example.toml
 
       - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: |
             artifacts/dwmend.exe

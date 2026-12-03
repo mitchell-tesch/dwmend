@@ -1,0 +1,24 @@
+name: Dependencies
+
+# Security advisories are published independently of our commits, so this
+# also runs weekly against the current lockfile.
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  schedule:
+    - cron: '0 6 * * 1'
+
+jobs:
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      # Checks advisories, licenses, banned crates and sources against
+      # deny.toml. Only the Windows target's dependencies are considered.
+      - name: cargo deny
+        uses: EmbarkStudios/cargo-deny-action@v2

@@ -16,11 +16,12 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust toolchain
-        # rust-toolchain.toml pins the channel + components; this action
-        # honours that file, so we don't repeat the version here.
+        # dtolnay/rust-toolchain doesn't read rust-toolchain.toml; it
+        # installs the toolchain named in its ref. rust-toolchain.toml
+        # also pins stable, and rustup applies it whenever cargo runs.
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -40,3 +41,26 @@ jobs:
 
       - name: cargo build --release
         run: cargo build --workspace --release
+
+  msrv:
+    name: check on the minimum Rust version
+    runs-on: windows-latest
+    env:
+      # Keep in sync with `rust-version` in Cargo.toml.
+      MSRV: "1.91"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.MSRV }}
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: cargo check
+        # `+toolchain` overrides rust-toolchain.toml, which pins stable.
+        run: cargo +${{ env.MSRV }} check --workspace --all-targets --locked

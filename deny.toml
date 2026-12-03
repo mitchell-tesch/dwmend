@@ -1,0 +1,33 @@
+# cargo-deny configuration, checked in CI by .github/workflows/deny.yml.
+# Docs: https://embarkstudios.github.io/cargo-deny/
+
+[graph]
+# DWMend only builds for Windows; ignore other platforms' dependencies.
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+# Unmaintained and unsound crates are reported, as are yanked versions.
+yanked = "deny"
+ignore = []
+
+[licenses]
+# Every license must be compatible with shipping DWMend under MIT.
+allow = [
+    "Apache-2.0",
+    "BSL-1.0",
+    "CC0-1.0",
+    "MIT",
+    "MPL-2.0",
+    "Unicode-3.0",
+]
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+# The workspace crates depend on each other by path only.
+allow-wildcard-paths = true
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

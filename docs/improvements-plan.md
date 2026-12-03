@@ -54,6 +54,8 @@ That commit fixes the ten bugs from the review and the problems found while fixi
 cargo fmt --all
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --all-targets
+cargo deny check                    # needs `cargo install cargo-deny --locked`
+cargo +1.91 check --workspace --all-targets --locked   # MSRV; needs `rustup toolchain install 1.91`
 cargo build --workspace --release   # quit the daemon first: Windows locks the running exe
 ```
 
@@ -104,7 +106,7 @@ Small, low-risk and mostly independent: a good first batch.
 | Q1 | **Done** (on 2026-12-04, resolving for Rust 1.91). `cargo update` to the latest compatible versions. This brings a memory-safety fix in crossbeam-channel 0.5.17, soundness fixes in regex 1.13, a stack-overflow fix for malformed input in toml 1.2.3, and a Windows shutdown-deadlock fix in notify 8.2.2. notify 8.2.2 needs Rust 1.88 (see D1). | `Cargo.lock` |
 | Q2 | **Done.** `workspace_count` defaults to 5 in code but 10 in the shipped config and the README. Make the code default 10. A test now checks that the code defaults for `[general]`, `[bar]`, `[notifications]` and `[peek]` match the shipped config; no other field had drifted. | `General::default` in [config.rs](../crates/dwmend/src/config.rs) |
 | Q3 | **Done.** Enforce the minimum Rust version: add `rust-version.workspace = true` (and the other `workspace.package` fields) to each crate, and switch to `resolver = "3"`. This clears the 5 "unused field" build warnings. `homepage` was dropped instead of inherited, since it equals `repository` and Cargo warns about that (`cargo::redundant_homepage`). | [Cargo.toml](../Cargo.toml) and each crate's manifest |
-| Q4 | CI updates: <ul><li>Upgrade `actions/checkout` from v4 to v7.</li><li>Upgrade `softprops/action-gh-release` from v2 to v3.</li><li>Fix the workflow comments claiming `dtolnay/rust-toolchain` reads `rust-toolchain.toml`.</li><li>Add `.github/dependabot.yml` covering cargo and GitHub Actions.</li><li>Add a `cargo deny` or `cargo audit` step.</li></ul> | [.github/workflows](../.github/workflows) |
+| Q4 | **Done.** CI updates: <ul><li>Upgrade `actions/checkout` from v4 to v7.</li><li>Upgrade `softprops/action-gh-release` from v2 to v3.</li><li>Fix the workflow comments claiming `dtolnay/rust-toolchain` reads `rust-toolchain.toml`.</li><li>Add `.github/dependabot.yml` covering cargo and GitHub Actions.</li><li>Add a `cargo deny` or `cargo audit` step.</li></ul> Also added: a CI job that runs `cargo +1.91 check --locked`, so the MSRV from Q3 is actually tested (Q3 alone only stops older compilers). cargo-deny runs in its own [deny.yml](../.github/workflows/deny.yml), weekly as well as on push, against [deny.toml](../deny.toml), which covers advisories, licenses, bans and sources for the Windows target. All three workflows pass `actionlint`. | [.github/workflows](../.github/workflows) |
 | Q5 | Logs: cap how many files are kept (`max_log_files`) and use a `.log` suffix, e.g. `dwmend.2026-12-03.log`, so they open on double-click. Update the README to match. | `setup_tracing` in [runtime.rs](../crates/dwmend/src/runtime.rs) |
 | Q6 | Create the named pipe with `PIPE_REJECT_REMOTE_CLIENTS`, so the README's "local-only" claim is true. | `CreateNamedPipeW` in [ipc.rs (platform)](../crates/dwmend-platform/src/ipc.rs) |
 | Q7 | Add `dwmendc --version` and `dwmendc config check`. The check parses the config, compiles the rules and parses the bindings, and exits non-zero on any error. | [cli.rs](../crates/dwmend/src/cli.rs), [lib.rs](../crates/dwmend/src/lib.rs) |
