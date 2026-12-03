@@ -113,7 +113,7 @@ impl Default for General {
             outer_gap_right: 0,
             outer_gap_bottom: 0,
             outer_gap_left: 0,
-            workspace_count: 5,
+            workspace_count: 10,
             on_workspace_already_visible: AlreadyVisible::Swap,
             focused_border_color: "#4FC3F7".to_string(),
             border_width: 3,
@@ -705,6 +705,24 @@ mod tests {
         let cfg = Config::builtin_default();
         assert!(cfg.compile_rules().is_ok());
         assert!(!cfg.keybindings.is_empty());
+    }
+
+    #[test]
+    fn omitted_settings_match_the_shipped_config() {
+        // A config that leaves out keys must behave like the shipped one,
+        // which the README documents.
+        let omitted = Config::parse("").unwrap();
+        let shipped = Config::builtin_default();
+        assert_eq!(
+            format!("{:?}", omitted.general),
+            format!("{:?}", shipped.general)
+        );
+        assert_eq!(format!("{:?}", omitted.bar), format!("{:?}", shipped.bar));
+        assert_eq!(
+            format!("{:?}", omitted.notifications),
+            format!("{:?}", shipped.notifications)
+        );
+        assert_eq!(format!("{:?}", omitted.peek), format!("{:?}", shipped.peek));
     }
 
     #[test]

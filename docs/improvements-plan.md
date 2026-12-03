@@ -102,7 +102,7 @@ Small, low-risk and mostly independent: a good first batch.
 | # | Item | Where |
 |---|---|---|
 | Q1 | **Done** (on 2026-12-04, resolving for Rust 1.91). `cargo update` to the latest compatible versions. This brings a memory-safety fix in crossbeam-channel 0.5.17, soundness fixes in regex 1.13, a stack-overflow fix for malformed input in toml 1.2.3, and a Windows shutdown-deadlock fix in notify 8.2.2. notify 8.2.2 needs Rust 1.88 (see D1). | `Cargo.lock` |
-| Q2 | `workspace_count` defaults to 5 in code but 10 in the shipped config and the README. Make the code default 10. | `General::default` in [config.rs](../crates/dwmend/src/config.rs) |
+| Q2 | **Done.** `workspace_count` defaults to 5 in code but 10 in the shipped config and the README. Make the code default 10. A test now checks that the code defaults for `[general]`, `[bar]`, `[notifications]` and `[peek]` match the shipped config; no other field had drifted. | `General::default` in [config.rs](../crates/dwmend/src/config.rs) |
 | Q3 | **Done.** Enforce the minimum Rust version: add `rust-version.workspace = true` (and the other `workspace.package` fields) to each crate, and switch to `resolver = "3"`. This clears the 5 "unused field" build warnings. `homepage` was dropped instead of inherited, since it equals `repository` and Cargo warns about that (`cargo::redundant_homepage`). | [Cargo.toml](../Cargo.toml) and each crate's manifest |
 | Q4 | CI updates: <ul><li>Upgrade `actions/checkout` from v4 to v7.</li><li>Upgrade `softprops/action-gh-release` from v2 to v3.</li><li>Fix the workflow comments claiming `dtolnay/rust-toolchain` reads `rust-toolchain.toml`.</li><li>Add `.github/dependabot.yml` covering cargo and GitHub Actions.</li><li>Add a `cargo deny` or `cargo audit` step.</li></ul> | [.github/workflows](../.github/workflows) |
 | Q5 | Logs: cap how many files are kept (`max_log_files`) and use a `.log` suffix, e.g. `dwmend.2026-12-03.log`, so they open on double-click. Update the README to match. | `setup_tracing` in [runtime.rs](../crates/dwmend/src/runtime.rs) |
@@ -175,7 +175,7 @@ Fix:
 - **Unknown keys and typos** are silently ignored, because every section uses `#[serde(default)]` and nothing checks for unknown fields. Warn about them in a toast and the log, e.g. with the `serde_ignored` crate, without rejecting the config.
 - **Hotkey conflicts** only reach the log (Q11).
 - **Error toasts** are cut to one line with an ellipsis (`DT_END_ELLIPSIS` in [toast.rs](../crates/dwmend/src/ui/toast.rs)). Allow two or three lines, or add "Open log" to the tray.
-- **`workspace_count` default** mismatch (Q2).
+- **`workspace_count` default** mismatch (Q2): done.
 
 **#18 Make IPC trustworthy for scripts (M–L).** `cmd` replies `ok` as soon as the command is queued (`Request::Cmd` in [ipc.rs](../crates/dwmend/src/ipc.rs)), so `dwmendc cmd "workspace 42"` reports success even though it fails.
 - Pass a reply channel along with the command and answer with the result of running it.
