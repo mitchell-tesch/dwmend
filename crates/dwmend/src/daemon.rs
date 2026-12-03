@@ -153,7 +153,8 @@ pub fn run_daemon() -> Result<()> {
     for err in &parse_errors {
         tracing::warn!(%err, "ignored malformed binding");
     }
-    let key_rx = dwmend_platform::keyboard::start(router.table.clone())?;
+    let (key_rx, failed_hotkeys) = dwmend_platform::keyboard::start(router.table.clone())?;
+    let hotkey_warning = router.registration_failure_message(&failed_hotkeys);
 
     // ---- command channel & watcher --------------------------------------
     let (cmd_tx, cmd_rx): (Sender<Command>, Receiver<Command>) = unbounded();
@@ -209,6 +210,9 @@ pub fn run_daemon() -> Result<()> {
             "Config error, using defaults".to_string(),
         );
         ui::toast::show(ui::toast::ToastLevel::Error, error);
+    }
+    if let Some(warning) = hotkey_warning {
+        ui::toast::show(ui::toast::ToastLevel::Warn, warning);
     }
 
     // ---- window peek (sticky-mode picker) -------------------------------
@@ -498,9 +502,11 @@ pub fn run_daemon() -> Result<()> {
                                         match dwmend_platform::keyboard::restart(
                                             new_router.active_table(paused),
                                         ) {
-                                            Ok(()) => {
+                                            Ok(failed) => {
                                                 pause_sync.hotkeys = paused;
                                                 let n = new_router.id_to_command.len();
+                                                let warning = new_router
+                                                    .registration_failure_message(&failed);
                                                 router = new_router;
                                                 original_keybindings = new_cfg.keybindings.clone();
                                                 tracing::info!(
@@ -511,6 +517,12 @@ pub fn run_daemon() -> Result<()> {
                                                     ui::toast::ToastLevel::Info,
                                                     format!("Bindings reloaded ({n})"),
                                                 );
+                                                if let Some(warning) = warning {
+                                                    ui::toast::show(
+                                                        ui::toast::ToastLevel::Warn,
+                                                        warning,
+                                                    );
+                                                }
                                             }
                                             Err(e) => {
                                                 tracing::error!(error = %e,
@@ -774,8 +786,9 @@ fn apply_pause_change(
 ) {
     let paused = wm.lock().paused;
     if paused != sync.hotkeys {
+        // Failures were already reported when these bindings were loaded.
         match dwmend_platform::keyboard::restart(router.active_table(paused)) {
-            Ok(()) => sync.hotkeys = paused,
+            Ok(_) => sync.hotkeys = paused,
             Err(e) => tracing::error!(error = %e, paused,
                 "re-registering hotkeys for the pause state failed; will retry"),
         }

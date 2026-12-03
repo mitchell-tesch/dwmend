@@ -9,7 +9,7 @@ use crate::ids::WorkspaceId;
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use dwmend_platform::Direction;
-use dwmend_platform::keyboard::{HotkeyId, HotkeyTable, Mods};
+use dwmend_platform::keyboard::{Combo, HotkeyId, HotkeyTable, Mods};
 use std::collections::HashMap;
 
 /// Owning side of the hotkey table: maps the integer `HotkeyId` produced by
@@ -20,6 +20,8 @@ use std::collections::HashMap;
 pub struct HotkeyRouter {
     pub id_to_command: HashMap<HotkeyId, Command>,
     pub table: HotkeyTable,
+    /// Each combo as the user wrote it, for messages.
+    combo_names: HashMap<Combo, String>,
 }
 
 impl HotkeyRouter {
@@ -29,6 +31,7 @@ impl HotkeyRouter {
     pub fn build(bindings: &HashMap<String, String>) -> (Self, Vec<String>) {
         let mut table = HotkeyTable::new();
         let mut id_to_command: HashMap<HotkeyId, Command> = HashMap::new();
+        let mut combo_names = HashMap::new();
         let mut errors = Vec::new();
         let mut next_id: u32 = 1;
 
@@ -44,6 +47,7 @@ impl HotkeyRouter {
                     next_id += 1;
                     table.insert((mods, vk), id);
                     id_to_command.insert(id, cmd);
+                    combo_names.insert((mods, vk), combo.clone());
                 }
                 Err(e) => errors.push(format!("{combo} = {action} → {e}")),
             }
@@ -53,9 +57,34 @@ impl HotkeyRouter {
             Self {
                 id_to_command,
                 table,
+                combo_names,
             },
             errors,
         )
+    }
+
+    /// One-line warning naming the hotkeys that failed to register, as the
+    /// user wrote them, or `None` if they all registered.
+    pub fn registration_failure_message(&self, failed: &[Combo]) -> Option<String> {
+        let mut names: Vec<String> = failed
+            .iter()
+            .map(|combo| {
+                self.combo_names
+                    .get(combo)
+                    .cloned()
+                    .unwrap_or_else(|| format!("{:?}+{:#x}", combo.0, combo.1))
+            })
+            .collect();
+        names.sort();
+        match names.as_slice() {
+            [] => None,
+            [one] => Some(format!("Hotkey in use elsewhere: {one}")),
+            many => Some(format!(
+                "{} hotkeys in use elsewhere: {}",
+                many.len(),
+                many.join(", ")
+            )),
+        }
     }
 
     pub fn command_for(&self, id: HotkeyId) -> Option<Command> {
@@ -84,7 +113,7 @@ impl HotkeyRouter {
 // ---- combo parser ----------------------------------------------------------
 
 /// Parse "MOD1+MOD2+...+KEY" → (Mods, VK). Case-insensitive.
-pub fn parse_combo(s: &str) -> Result<(Mods, u16)> {
+pub fn parse_combo(s: &str) -> Result<Combo> {
     let mut mods = Mods::empty();
     let mut vk: Option<u16> = None;
     for part in s.split('+').map(str::trim) {
@@ -536,6 +565,34 @@ mod tests {
             parse_action("peek_confirm").unwrap(),
             Command::PeekConfirm
         ));
+    }
+
+    #[test]
+    fn registration_failures_are_named_as_written() {
+        let bindings: HashMap<String, String> = [
+            ("Alt+Shift+R", "reload_config"),
+            ("ALT+P", "toggle_pause"),
+            ("ALT+F", "toggle_monocle"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let (router, _) = HotkeyRouter::build(&bindings);
+        let combo = |s: &str| parse_combo(s).unwrap();
+
+        assert_eq!(router.registration_failure_message(&[]), None);
+        assert_eq!(
+            router
+                .registration_failure_message(&[combo("ALT+SHIFT+R")])
+                .as_deref(),
+            Some("Hotkey in use elsewhere: Alt+Shift+R")
+        );
+        assert_eq!(
+            router
+                .registration_failure_message(&[combo("ALT+P"), combo("ALT+SHIFT+R")])
+                .as_deref(),
+            Some("2 hotkeys in use elsewhere: ALT+P, Alt+Shift+R")
+        );
     }
 
     #[test]

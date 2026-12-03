@@ -74,7 +74,7 @@ cargo build --workspace --release   # quit the daemon first: Windows locks the r
   - `config is invalid; running on the built-in defaults`.
 
 **Dev machine quirks**
-- Another app holds Alt+Shift+R, so the reload hotkey never registers there; startup logs `failed=1`.
+- Another app holds Alt+Shift+R, so the reload hotkey never registers there; startup logs `failed=1` and, since Q11, shows "Hotkey in use elsewhere: ALT+SHIFT+R".
 - PowerToys (FancyZones, Keyboard Manager) is running. FancyZones snaps windows that are dragged with Shift held.
 - One monitor only.
 
@@ -113,7 +113,7 @@ Small, low-risk and mostly independent: a good first batch.
 | Q8 | **Done** (unit-tested parser; live check owed). Add a `send_to_workspace N` action that moves a window without following it. The state method already exists. Ships unbound; the README suggests `ALT+CTRL+N`. If nothing is left on the source workspace and the target is visible on another monitor, focus stays with the window. | `send_window_to_workspace` in [state/workspaces.rs](../crates/dwmend/src/state/workspaces.rs); `parse_action` in [hotkey.rs](../crates/dwmend/src/hotkey.rs) |
 | Q9 | **Done** (live check owed). The tray's "Open config file" does nothing when no app is associated with `.toml` files. Fall back to Notepad. `.toml` has no association on the dev machine, so the live check exercises the fallback. | [tray.rs](../crates/dwmend/src/ui/tray.rs) |
 | Q10 | **Done** (live check owed: needs an Explorer restart). Re-add the tray icon when Explorer restarts, by handling the `TaskbarCreated` registered message. The tray window had to become a hidden top-level window, because message-only windows don't receive that broadcast. It ignores `WM_CLOSE` (taskkill, installers), leaving shutdown to the display-change window, and allows `TaskbarCreated` through UIPI for when DWMend runs elevated. | [tray.rs](../crates/dwmend/src/ui/tray.rs) |
-| Q11 | Show a toast naming any hotkeys that failed to register. Today only the log says so. | `run_listener_thread` in [keyboard.rs](../crates/dwmend-platform/src/keyboard.rs): return the conflicts to the daemon |
+| Q11 | **Done** (live check owed). Show a toast naming any hotkeys that failed to register. Today only the log says so. The toast appears at startup and after a keybinding reload, not on pause/resume or supervisor restarts, where the same combos would fail again. Combos are named as written in the config. A platform test claims a combo and checks `restart` reports it. | `run_listener_thread` in [keyboard.rs](../crates/dwmend-platform/src/keyboard.rs): return the conflicts to the daemon |
 | Q12 | Replace the literal `\u2014` and `\u00a0` escapes left in Rust comments, e.g. in recovery.rs, daemon.rs and watcher.rs. | Cosmetic |
 
 ## 5. Backlog
@@ -175,7 +175,7 @@ Fix:
 
 **#17 Show config problems where users will see them (M).**
 - **Unknown keys and typos** are silently ignored, because every section uses `#[serde(default)]` and nothing checks for unknown fields. Warn about them in a toast and the log, e.g. with the `serde_ignored` crate, without rejecting the config.
-- **Hotkey conflicts** only reach the log (Q11).
+- **Hotkey conflicts** are now toasted (Q11). Bindings that don't parse are still only logged at runtime; `dwmendc config check` (Q7) reports them.
 - **Error toasts** are cut to one line with an ellipsis (`DT_END_ELLIPSIS` in [toast.rs](../crates/dwmend/src/ui/toast.rs)). Allow two or three lines, or add "Open log" to the tray.
 - **`workspace_count` default** mismatch (Q2): done.
 

@@ -120,8 +120,8 @@ highlight     = ""
 # the OS gives DWMend the keystroke first and suppresses the app's menu
 # mnemonic, so `ALT+F` opens a tile-related action rather than the File
 # menu. (If a binding still fails because something else has already
-# claimed it, you'll see a "Hot key is already registered" warning at
-# startup and that one binding will silently no-op.)
+# claimed it, DWMend shows a warning naming it at startup and after a
+# keybinding reload, and that one binding does nothing.)
 #
 # Keybinding edits are now hot-reloaded on save (Alt+Shift+R or any
 # external save event). The `RegisterHotKey` listener thread is torn

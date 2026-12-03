@@ -90,7 +90,10 @@ impl Mods {
 
 /// A single binding entry: `((Mods, vk), HotkeyId)`. The `HotkeyId` is an
 /// opaque integer the host crate maps back to a `Command`.
-pub type HotkeyTable = HashMap<(Mods, u16), HotkeyId>;
+pub type HotkeyTable = HashMap<Combo, HotkeyId>;
+
+/// A key combination: modifiers plus a virtual-key code.
+pub type Combo = (Mods, u16);
 
 /// Opaque integer identifying a binding. Owned and assigned by the consumer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -135,20 +138,22 @@ pub static PAUSED: AtomicBool = AtomicBool::new(false);
 
 /// Install all hotkeys in `table` on a dedicated thread.
 ///
-/// Returns a `Receiver<HotkeyMatch>` for incoming events. The thread owns
-/// the registrations for its lifetime; calling [`stop`] cleanly unregisters
-/// them. May be called only once per process. If the thread fails to come
-/// up, the error is logged and the daemon's supervisor retries via
-/// [`restart`].
-pub fn start(table: HotkeyTable) -> Result<Receiver<HotkeyMatch>> {
+/// Returns a `Receiver<HotkeyMatch>` for incoming events, plus the combos
+/// that failed to register (taken by Windows or another app). The thread
+/// owns the registrations for its lifetime; calling [`stop`] cleanly
+/// unregisters them. May be called only once per process. If the thread
+/// fails to come up, the error is logged and the daemon's supervisor
+/// retries via [`restart`].
+pub fn start(table: HotkeyTable) -> Result<(Receiver<HotkeyMatch>, Vec<Combo>)> {
     let (tx, rx) = unbounded();
     if EVENT_TX.set(tx).is_err() {
         return Err(eyre!("keyboard::start called more than once"));
     }
-    if let Err(e) = spawn_listener(table) {
+    let failed = spawn_listener(table).unwrap_or_else(|e| {
         tracing::error!(error = %e, "hotkey listener failed to start");
-    }
-    Ok(rx)
+        Vec::new()
+    });
+    Ok((rx, failed))
 }
 
 /// Whether the listener thread is currently running. Used by the daemon's
@@ -173,8 +178,8 @@ pub fn stop() {
 ///
 /// Must be called only after [`start`]. Fails without starting a new thread
 /// if the old one doesn't exit within 500 ms, in which case its bindings
-/// stay active.
-pub fn restart(table: HotkeyTable) -> Result<()> {
+/// stay active. On success, returns the combos that failed to register.
+pub fn restart(table: HotkeyTable) -> Result<Vec<Combo>> {
     if EVENT_TX.get().is_none() {
         return Err(eyre!("keyboard::restart called before start"));
     }
@@ -218,8 +223,9 @@ fn stop_listener() -> Result<()> {
 }
 
 /// Start a listener thread for `table` and wait until it has registered it.
-fn spawn_listener(table: HotkeyTable) -> Result<()> {
-    let (ready_tx, ready_rx) = bounded::<()>(1);
+/// Returns the combos that failed to register.
+fn spawn_listener(table: HotkeyTable) -> Result<Vec<Combo>> {
+    let (ready_tx, ready_rx) = bounded::<Vec<Combo>>(1);
     // Set before spawning so a supervisor tick can't mistake a listener
     // that is still starting for a dead one.
     LISTENER_ALIVE.store(true, Ordering::SeqCst);
@@ -236,7 +242,7 @@ fn spawn_listener(table: HotkeyTable) -> Result<()> {
     // Tracked even if it failed to start, so the next restart joins it.
     *lock_listener() = Some(Listener { handle, tid });
     match ready {
-        Ok(()) => Ok(()),
+        Ok(failed) => Ok(failed),
         Err(RecvTimeoutError::Disconnected) => {
             Err(eyre!("hotkey listener could not create its window"))
         }
@@ -246,7 +252,7 @@ fn spawn_listener(table: HotkeyTable) -> Result<()> {
 
 // ---- listener thread --------------------------------------------------------
 
-fn run_listener_thread(table: HotkeyTable, ready: Sender<()>) {
+fn run_listener_thread(table: HotkeyTable, ready: Sender<Vec<Combo>>) {
     // RAII guard: clears LISTENER_ALIVE on any exit path, including panics.
     // The supervisor in daemon.rs polls `is_alive()` and calls `restart()`
     // when this flips to false, so a clean teardown signal here is the
@@ -268,7 +274,7 @@ fn run_listener_thread(table: HotkeyTable, ready: Sender<()>) {
     // 0..=0xBFFF for application-level hotkeys; we just monotonically allocate.
     // Map win_id -> (our_id, mods, vk) so WM_HOTKEY can be reverse-mapped.
     let mut index: HashMap<i32, (HotkeyId, Mods, u16)> = HashMap::with_capacity(table.len());
-    let mut conflicts: Vec<String> = Vec::new();
+    let mut conflicts: Vec<Combo> = Vec::new();
     for (win_id, ((mods, vk), our_id)) in (1_i32..).zip(table.iter()) {
         let modifiers = mods.to_win32();
         // SAFETY: RegisterHotKey is safe with a valid hwnd; vk and modifiers
@@ -278,17 +284,12 @@ fn run_listener_thread(table: HotkeyTable, ready: Sender<()>) {
                 index.insert(win_id, (*our_id, *mods, *vk));
             }
             Err(e) => {
-                conflicts.push(format!("{mods:?}+{:#x}: {e}", *vk));
+                tracing::warn!(
+                    "hotkey {mods:?}+{vk:#x} failed to register (likely reserved by Windows \
+                     or another app): {e}"
+                );
+                conflicts.push((*mods, *vk));
             }
-        }
-    }
-    if !conflicts.is_empty() {
-        tracing::warn!(
-            count = conflicts.len(),
-            "some hotkeys failed to register (likely reserved by Windows or another app)"
-        );
-        for c in &conflicts {
-            tracing::warn!("  - {c}");
         }
     }
     tracing::info!(
@@ -296,7 +297,7 @@ fn run_listener_thread(table: HotkeyTable, ready: Sender<()>) {
         failed = conflicts.len(),
         "hotkey listener started"
     );
-    let _ = ready.send(());
+    let _ = ready.send(conflicts);
 
     // Message pump. WM_HOTKEY arrives here for each registered combo. No
     // window filter: `WM_QUIT` is a thread message, which GetMessage only
@@ -415,19 +416,34 @@ fn utf16(bytes: &[u8]) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::UI::Input::KeyboardAndMouse::VK_F24;
 
     // The only test that may call `start` (it works once per process). An
     // empty table registers no hotkeys, so it doesn't clash with a running
     // DWMend.
     #[test]
     fn restart_replaces_the_running_listener() {
-        let _rx = start(HotkeyTable::new()).expect("start");
+        let (_rx, failed) = start(HotkeyTable::new()).expect("start");
+        assert!(failed.is_empty());
         assert!(is_alive());
         // Twice: each restart must stop a listener and re-create its window.
         for _ in 0..2 {
-            restart(HotkeyTable::new()).expect("restart");
+            assert!(restart(HotkeyTable::new()).expect("restart").is_empty());
             assert!(is_alive());
         }
+
+        // A combo that's already taken is reported back. Claim an obscure
+        // one on this thread; if another app holds it, it fails all the same.
+        let combo = (Mods::all(), VK_F24.0);
+        // SAFETY: no window; the hotkey is tied to this thread.
+        let claimed = unsafe { RegisterHotKey(None, 1, combo.0.to_win32(), combo.1 as u32) };
+        let table = HotkeyTable::from([(combo, HotkeyId(1))]);
+        assert_eq!(restart(table).expect("restart"), vec![combo]);
+        if claimed.is_ok() {
+            // SAFETY: registered above on this thread.
+            let _ = unsafe { UnregisterHotKey(None, 1) };
+        }
+
         stop_listener().expect("stop");
         assert!(!is_alive());
     }

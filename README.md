@@ -148,7 +148,9 @@ The `toggle_layout` action (Dwindle ↔ Spiral on the focused workspace) ships u
 `send_to_workspace N` also ships unbound. It moves the focused window to workspace N without following it, so you stay where you are. For example, `"ALT+CTRL+1" = "send_to_workspace 1"`; it also works from scripts as `dwmendc cmd "send_to_workspace 3"`.
 
 If any binding fails to register (because another app already claimed it),
-**DWMend** logs a warning at startup and that binding is silently no-op.
+**DWMend** shows a warning naming it, at startup and after a keybinding
+reload, and logs it. That binding does nothing until the other app lets go
+of it or you pick a different combo.
 
 > **Existing configs**: DWMend only writes the default config on first run. New options (the `[bar]` section, `[notifications]`, `[peek]`, `general.layout`, `general.on_hidden_window_activated`, the stack / `toggle_layout` actions, the `workspace = N` and `manage` rule actions, the `notify` / `peek_toggle` / `peek_confirm` actions) won't be present in your existing `%APPDATA%\dwmend\config.toml` — add them manually. The defaults match the previous hard-coded values, so omitting them keeps the old behaviour. Keybinding edits ARE picked up by `Alt+Shift+R` (the listener thread is torn down and respawned with the new table).
 
