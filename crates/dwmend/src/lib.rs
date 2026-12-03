@@ -79,6 +79,14 @@ fn dispatch_subcommand(frontend: Frontend, subcommand: &str, args: &[String]) ->
         "autostart" => cli::run_autostart(args.get(1).map(|s| s.as_str()).unwrap_or("")),
         "cmd" => cli::run_cmd(&args[1..].join(" ")),
         "query" => cli::run_query(args.get(1).map(|s| s.as_str()).unwrap_or("")),
+        "config" => cli::run_config(
+            args.get(1).map(|s| s.as_str()).unwrap_or(""),
+            args.get(2).map(|s| s.as_str()),
+        ),
+        "version" | "-V" | "--version" => {
+            cli::print_version();
+            Ok(())
+        }
         "help" | "-h" | "--help" => {
             cli::print_help();
             Ok(())

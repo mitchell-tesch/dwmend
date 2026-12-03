@@ -109,7 +109,13 @@ cargo wix -p dwmend --no-build --output target\wix\dwmend.msi
 .\target\release\dwmendc.exe query state
 .\target\release\dwmendc.exe query focused
 
-# Help
+# Check a config for mistakes before (or after) saving it; exits 1 on problems.
+# Without a path it checks %APPDATA%\dwmend\config.toml.
+.\target\release\dwmendc.exe config check
+.\target\release\dwmendc.exe config check .\my-config.toml
+
+# Version and help
+.\target\release\dwmendc.exe --version
 .\target\release\dwmendc.exe help
 ```
 
