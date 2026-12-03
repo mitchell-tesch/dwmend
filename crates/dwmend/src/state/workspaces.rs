@@ -76,7 +76,7 @@ impl WindowManager {
     /// target and delegating to [`switch_workspace`], which already
     /// handles the "already visible elsewhere" / "currently hidden" /
     /// "no-op" cases. The focus shift survives the call so the user's
-    /// keyboard focus follows their click \u2014 matching how clicking on a
+    /// keyboard focus follows their click — matching how clicking on a
     /// monitor in Windows itself focuses that display.
     pub fn switch_workspace_on_monitor(
         &mut self,

@@ -67,7 +67,7 @@ impl WindowManager {
         // Floating-window branch: translate the stored absolute rect.
         // The next `retile_workspace` clamps the rect into the workspace's
         // work area via `Rect::clamp_inside`, so we don't need to bound
-        // here \u2014 the user can hammer the key past the screen edge and
+        // here — the user can hammer the key past the screen edge and
         // the window simply stops at the edge.
         if matches!(
             self.windows.get(&focused).map(|mw| mw.mode),
@@ -201,7 +201,7 @@ impl WindowManager {
         self.retile_workspace(ws_id)
     }
 
-    /// Cycle the focused workspace's BSP layout mode (Dwindle \u2194 Spiral).
+    /// Cycle the focused workspace's BSP layout mode (Dwindle ↔ Spiral).
     ///
     /// Layout mode controls how `BspTree::insert` chooses a split axis;
     /// flipping it leaves existing splits untouched and only affects

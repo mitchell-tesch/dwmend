@@ -14,11 +14,11 @@
 //! automatic recovery skips them.
 //!
 //! Writes are atomic: write to `.tmp` then rename. The reaper does NOT
-//! manage this file \u2014 only `manage` / `unmanage` paths in main do.
+//! manage this file — only `manage` / `unmanage` paths in main do.
 //!
 //! ## Locking discipline
 //!
-//! Disk I/O \u2014 including the atomic rename \u2014 can stall arbitrarily on slow
+//! Disk I/O — including the atomic rename — can stall arbitrarily on slow
 //! storage (OneDrive sync, antivirus scan, network home). The main event
 //! loop must therefore NOT hold the `Mutex<WindowManager>` across these
 //! writes. `save_ids` takes a borrowed slice prepared by the caller from
@@ -31,7 +31,7 @@
 //! [`Writer`] dedicates a thread to the periodic snapshot path so a
 //! stalled disk never freezes the event loop. The daemon `try_send`s a
 //! sorted id-list each tick; the worker drains, coalesces, and writes.
-//! The bounded(1) channel intentionally drops on overflow \u2014 a newer
+//! The bounded(1) channel intentionally drops on overflow — a newer
 //! snapshot supersedes any pending older one.
 use crate::config::data_dir;
 use crate::state::WindowManager;
@@ -204,7 +204,7 @@ pub fn run_restore() -> Result<()> {
 /// Owns a worker thread that drains a bounded queue of id-lists and
 /// writes the most recent one via [`save_ids`]. The producer side
 /// (`submit`) is non-blocking: if the queue is full, the new snapshot is
-/// dropped on the floor \u2014 a newer one is already inbound, and dropping
+/// dropped on the floor — a newer one is already inbound, and dropping
 /// the oldest is the right policy because each snapshot is a complete
 /// replacement of the previous file.
 ///
@@ -253,7 +253,7 @@ impl Writer {
         match self.tx.try_send(ids) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
-                // Worker still flushing the previous snapshot \u2014 typical
+                // Worker still flushing the previous snapshot — typical
                 // when the disk is briefly slow. The caller's diff check
                 // will trip again next tick; nothing to log at warn here.
                 tracing::trace!("recovery writer busy; deferring snapshot");
@@ -267,7 +267,7 @@ impl Writer {
     }
 
     /// Close the channel and wait for the worker to finish any pending
-    /// write. Idempotent \u2014 a no-op if already shut down.
+    /// write. Idempotent — a no-op if already shut down.
     pub fn shutdown(&mut self) {
         // Replacing `tx` with a closed channel drops the original sender
         // and lets the worker observe the disconnect on its next recv.

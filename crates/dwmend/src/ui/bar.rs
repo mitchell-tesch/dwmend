@@ -623,7 +623,7 @@ pub fn sync_monitors(specs: Vec<BarSpec>) {
 /// (whose font/brush dimensions are keyed on the previous height), and
 /// asks the bar listener thread to `SetWindowPos` every existing bar
 /// HWND to the new height. The host crate is responsible for any
-/// downstream consequences \u2014 recomposing `wm.gaps`, retiling, and
+/// downstream consequences — recomposing `wm.gaps`, retiling, and
 /// re-publishing toast specs that account for the new bar reservation.
 ///
 /// No-op if the bar subsystem hasn't been started or the height is
@@ -641,7 +641,7 @@ pub fn set_height(new: i32) {
 
     let tid = LISTENER_TID.load(Ordering::SeqCst) as u32;
     if tid == 0 {
-        // Subsystem not running; HEIGHT update is sufficient \u2014 the next
+        // Subsystem not running; HEIGHT update is sufficient — the next
         // `start()` will pick it up.
         return;
     }
@@ -709,10 +709,10 @@ fn run_bar_thread(specs: Vec<BarSpec>, init_tx: Sender<std::result::Result<(), S
         if r.0 <= 0 {
             break;
         }
-        // Thread messages (msg.hwnd is null) we need to handle inline \u2014
+        // Thread messages (msg.hwnd is null) we need to handle inline —
         // DispatchMessageW skips them.
         if msg.hwnd.0.is_null() {
-            // Always read the latest configured height for these handlers \u2014
+            // Always read the latest configured height for these handlers —
             // the daemon may have called `set_height` between our startup
             // snapshot and this message, and using the captured local would
             // resize new bars to the OLD value.
@@ -1098,7 +1098,7 @@ unsafe fn handle_paint(hwnd: HWND) {
             // SAFETY: mem_dc valid; geometry derived from the paint clip.
             // Pill rects come back in mem_dc-local coords; since we always
             // invalidate the whole bar, ps.rcPaint = mem_rc = bar client
-            // rect, so these coords are already client-space \u2014 no
+            // rect, so these coords are already client-space — no
             // translation needed before storing.
             pill_hits = unsafe { draw_bar(mem_dc, mem_rc, &snapshot, &colors) };
             // Atomically copy the finished bar onto the screen.
@@ -1186,7 +1186,7 @@ fn empty_snapshot() -> BarSnapshot {
 /// * the daemon hasn't published its `cmd_tx` yet (bootstrap window).
 ///
 /// We extract the data we need under the BARS lock, then drop both
-/// locks before sending on the channel \u2014 a slow daemon can't stall the
+/// locks before sending on the channel — a slow daemon can't stall the
 /// bar's message pump even if the channel filled.
 fn handle_pill_click(hwnd: HWND, x: i32, y: i32) {
     let key = hwnd.0 as isize;
@@ -1634,7 +1634,7 @@ fn current_network() -> Option<NetworkKind> {
     // Pass 1: ask for the required buffer size.
     let mut size: u32 = 0;
     // SAFETY: passing None for both reserved and adapteraddresses is the
-    // documented \"size query\" pattern; size is a valid out-param.
+    // documented "size query" pattern; size is a valid out-param.
     let rc1 = unsafe { GetAdaptersAddresses(AF_UNSPEC, flags, None, None, &mut size) };
     if rc1 != ERROR_BUFFER_OVERFLOW || size == 0 {
         return None;
@@ -1689,7 +1689,7 @@ fn format_network(kind: NetworkKind) -> String {
 /// Render `s` centred within `rect` on a single vertically-centred line,
 /// using the currently-selected font. `color` is a Win32 COLORREF
 /// (`0x00BBGGRR`). `extra_flags` is OR-ed onto the baseline
-/// `DT_CENTER | DT_VCENTER | DT_SINGLELINE` \u2014 typically `0`, or
+/// `DT_CENTER | DT_VCENTER | DT_SINGLELINE` — typically `0`, or
 /// `DT_END_ELLIPSIS` for text that may need to be truncated.
 ///
 /// Centralises three things every bar element used to do by hand:
@@ -1750,7 +1750,7 @@ fn utf16(bytes: &[u8]) -> Vec<u16> {
 /// Convert a `&str` into a `Vec<u16>` for `DrawTextW`. **No trailing NUL**:
 /// `DrawTextW`'s third argument is the buffer length, so a NUL would be
 /// counted as an extra (invisible) character and `DT_CENTER` would shift
-/// the visible glyphs left to make room for it \u2014 producing the classic
+/// the visible glyphs left to make room for it — producing the classic
 /// "highlight not centred on the number" look.
 fn utf16_owned(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()

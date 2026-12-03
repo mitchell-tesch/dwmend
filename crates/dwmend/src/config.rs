@@ -98,7 +98,7 @@ impl From<HiddenWindowActivation> for crate::state::HiddenActivationBehaviour {
 #[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum LayoutKind {
-    /// Aspect-ratio driven splits (default \u2014 i3 / Hyprland behaviour).
+    /// Aspect-ratio driven splits (default — i3 / Hyprland behaviour).
     #[default]
     Dwindle,
     /// Alternating axis splits (canonical BSP spiral).
@@ -388,7 +388,7 @@ pub enum RawRuleAction {
     Manage,
     /// Pin the window to a specific workspace at admit time. The
     /// workspace number is supplied via the rule's sibling `workspace`
-    /// key \u2014 see [`RawRule`].
+    /// key — see [`RawRule`].
     Workspace,
 }
 
@@ -620,7 +620,7 @@ mod tests {
     //
     // Rule matching is the heart of the user `[[rules]]` block. The audit
     // flagged `filter::is_manageable` as the most-dangerous-untested-path
-    // \u2014 the rule layer is the lever that path uses to admit or veto
+    // — the rule layer is the lever that path uses to admit or veto
     // windows, so the contract here directly drives what gets tiled.
 
     fn rule(
@@ -677,7 +677,7 @@ mod tests {
     #[test]
     fn rule_with_multiple_matchers_requires_all_to_pass() {
         // Both exe AND title must match. A window with the right exe but
-        // wrong title is NOT covered \u2014 keeps `[[rules]]` precise rather
+        // wrong title is NOT covered — keeps `[[rules]]` precise rather
         // than firing on every window from the same app.
         let r = rule(
             Some("chrome.exe"),

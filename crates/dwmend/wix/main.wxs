@@ -16,14 +16,14 @@
     it to find and uninstall the previous version. ProductCode is `Id="*"`
     so it auto-regenerates per build, which is what `MajorUpgrade` needs.
 
-  * **Install path:** `%LOCALAPPDATA%\Programs\dwmend\dwmend.exe` —
+  * **Install path:** `%LOCALAPPDATA%\Programs\dwmend\dwmend.exe` -
     mirrors VS Code's per-user layout convention.
 
   * **HKCU registry KeyPath trick.** Every WiX `Component` needs exactly
     one `KeyPath="yes"` resource. For the binary itself the file is the
     KeyPath; for the Start Menu shortcut Component (which has no file,
     only a `<Shortcut>` virtual entry) we use a tiny HKCU registry value
-    as the KeyPath. This is the documented, idiomatic pattern \u2014 don't
+    as the KeyPath. This is the documented, idiomatic pattern - don't
     "simplify" it away.
 
   * **Running-instance handling.** `util:CloseApplication` sends WM_CLOSE
@@ -53,7 +53,7 @@
 
     <!-- Per-user mode: the MSI runs entirely in user context with no
          elevation prompt. ARPNOMODIFY is intentionally NOT declared
-         here \u2014 the WixUI_Minimal extension below already sets it
+         here - the WixUI_Minimal extension below already sets it
          (Minimal UI has no feature picker, so the Modify button would
          do nothing), and a duplicate Property declaration is a hard
          link error (LGHT0091). -->
@@ -121,7 +121,7 @@
              and excluded from ICE64).
            * `<CreateFolder />` is redundant once a `<File>` is present
              but documents intent, so we keep it.
-           * The component `Guid` is hardcoded \u2014 NOT `Guid="*"` \u2014 because
+           * The component `Guid` is hardcoded - NOT `Guid="*"` - because
              the auto-guid heuristic is invalid for components that
              carry both a file and a registry keypath (CNDL0230). The
              value below was generated once with `[guid]::NewGuid()` and

@@ -68,7 +68,7 @@ embed-resource = { workspace = true }
 
 # cargo-wix configuration. Drives `cargo wix -p dwmend` to build the
 # per-user MSI from `wix/main.wxs`. The UpgradeCode here mirrors the
-# one baked into `main.wxs` and must NEVER change \u2014 every future
+# one baked into `main.wxs` and must NEVER change — every future
 # release must keep using it so MajorUpgrade can find and replace
 # the previous install. `path-guid` identifies the install directory
 # component; it likewise must never change. License/EULA generation

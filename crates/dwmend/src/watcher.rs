@@ -35,9 +35,9 @@ pub fn start(path: &Path, tx: Sender<Command>) -> Result<RecommendedWatcher> {
 
     let mut watcher = RecommendedWatcher::new(
         move |res: notify::Result<notify::Event>| {
-            // Surface notify errors instead of silently dropping them \u2014 a
+            // Surface notify errors instead of silently dropping them — a
             // persistent failure here means hot-reload is dead and the user
-            // would otherwise have no signal beyond \"my edits don't take.\"
+            // would otherwise have no signal beyond "my edits don't take."
             let ev = match res {
                 Ok(ev) => ev,
                 Err(e) => {

@@ -58,10 +58,10 @@ static VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 // Cached geometry of the most recently installed `SetWindowRgn` ring.
 // Initialised to -1 so the first `place_overlay` call always rebuilds.
 //
-// Region rebuild is the dominant cost of a focus shift: 3 \u00d7 HRGN
+// Region rebuild is the dominant cost of a focus shift: 3 × HRGN
 // allocation + `CombineRgn(RGN_DIFF)` + `SetWindowRgn` (which itself
 // invalidates and forces a repaint). When the user simply moves focus
-// between two same-sized tiles \u2014 the most common case \u2014 the dimensions
+// between two same-sized tiles — the most common case — the dimensions
 // match and the previously-installed region is still correct, so all of
 // that work is redundant. `SetWindowPos` already moves the window AND
 // the region together (regions are window-relative), so a pure
@@ -69,7 +69,7 @@ static VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::n
 //
 // The four atomics together form a single-slot cache key. We accept a
 // rare double-rebuild on a TOCTOU race rather than serialising callers
-// behind a Mutex \u2014 `place_overlay` runs on the main thread today, but
+// behind a Mutex — `place_overlay` runs on the main thread today, but
 // even if a future feature called it concurrently the worst case is one
 // extra rebuild, never an incorrect region.
 static LAST_RGN_OUTER_W: AtomicI32 = AtomicI32::new(-1);
@@ -312,7 +312,7 @@ unsafe extern "system" fn wnd_proc(
 /// around the corner.
 ///
 /// The region rebuild step is skipped when `(outer_w, outer_h, w, inner_r)`
-/// match the most recently installed region \u2014 i.e. the user moved focus
+/// match the most recently installed region — i.e. the user moved focus
 /// between two tiles of identical dimensions. Regions are window-relative,
 /// so `SetWindowPos` carries the existing region with the window for free
 /// in that case.
@@ -357,7 +357,7 @@ fn place_overlay(hwnd: HWND, target: Rect, w: i32, inner_r: i32) {
     // 3. Build the ring region.
     //    SetWindowRgn coordinates are window-relative (top-left = 0,0).
     //    `CreateRoundRectRgn(x1,y1,x2,y2,wEllipse,hEllipse)`:
-    //      - The rect is [x1, y1, x2, y2) \u2014 x2/y2 are exclusive.
+    //      - The rect is [x1, y1, x2, y2) — x2/y2 are exclusive.
     //      - wEllipse / hEllipse are the *diameters* of the corner ellipse,
     //        i.e. 2 * radius.
     let outer_r = (inner_r + w).max(0);
@@ -375,7 +375,7 @@ fn place_overlay(hwnd: HWND, target: Rect, w: i32, inner_r: i32) {
     // SAFETY: HRGN is a HGDIOBJ subtype; DeleteObject accepts a null HRGN.
     let _ = unsafe { DeleteObject(HGDIOBJ(outer_rgn.0)) };
     let _ = unsafe { DeleteObject(HGDIOBJ(inner_rgn.0)) };
-    // 4. Hand `ring` to the OS \u2014 it owns the HRGN now and frees the old one.
+    // 4. Hand `ring` to the OS — it owns the HRGN now and frees the old one.
     // SAFETY: HWND from our own CreateWindow; ring is valid; bredraw=TRUE.
     let _ = unsafe { SetWindowRgn(hwnd, Some(ring), true) };
 }

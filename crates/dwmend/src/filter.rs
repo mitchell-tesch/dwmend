@@ -32,7 +32,7 @@ pub const SHELL_CLASS_BLOCKLIST: &[&str] = &[
 /// into this function; behaviour is identical for any well-behaved window.
 ///
 /// The audit specifically called this filter out as the
-/// "most-dangerous-untested-path" \u2014 a regression that admitted
+/// "most-dangerous-untested-path" — a regression that admitted
 /// `Shell_TrayWnd` or vetoed every browser would render the WM
 /// unusable, and previously there was no way to exercise the decision
 /// matrix without launching the daemon.
@@ -80,7 +80,7 @@ pub fn is_manageable_inputs(
     if higher_integrity {
         return false;
     }
-    // User rules \u2014 first match wins. `ignore` vetoes management and
+    // User rules — first match wins. `ignore` vetoes management and
     // `manage` skips the style heuristics below.
     match matching_action(rules, exe, class, title) {
         Some(RuleAction::Ignore) => return false,
@@ -289,7 +289,7 @@ mod tests {
     #[test]
     fn cloaked_by_shell_rejected() {
         // Virtual-desktop hidden windows must not be hijacked onto the
-        // current desktop \u2014 doing so dumps every off-desktop window onto
+        // current desktop — doing so dumps every off-desktop window onto
         // workspace 1 the moment DWMend starts.
         let mut a = normal();
         a.cloaked_by_shell = true;
@@ -321,7 +321,7 @@ mod tests {
 
     #[test]
     fn no_caption_no_popup_rejected() {
-        // Bare child-style window with no caption and no popup bit \u2014
+        // Bare child-style window with no caption and no popup bit —
         // typically a borderless overlay / background sink. Shouldn't
         // be tiled.
         let mut a = normal();
@@ -342,7 +342,7 @@ mod tests {
     #[test]
     fn shell_class_progman_rejected() {
         // The OS desktop window. Hijacking this would let the user
-        // tile their wallpaper \u2014 funny once, breaks Explorer forever.
+        // tile their wallpaper — funny once, breaks Explorer forever.
         let mut a = normal();
         a.class = "Progman".into();
         assert!(!a.run());
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn float_rule_keeps_window_manageable() {
-        // Float means "manage but don't tile" \u2014 the WM still owns the
+        // Float means "manage but don't tile" — the WM still owns the
         // window, just lets it float in the BSP tree.
         let rule = Rule {
             exe: Some("calculator.exe".into()),
@@ -396,7 +396,7 @@ mod tests {
     #[test]
     fn first_matching_rule_wins_subsequent_ignored() {
         // Tile-then-Ignore on the same exe: tile wins because it's first.
-        // Documents the "first match wins" contract \u2014 if this flips, the
+        // Documents the "first match wins" contract — if this flips, the
         // implications for user configs are large.
         let r1 = Rule {
             exe: Some("Code.exe".into()),

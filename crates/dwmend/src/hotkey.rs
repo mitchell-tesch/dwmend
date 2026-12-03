@@ -295,7 +295,7 @@ pub fn parse_action(s: &str) -> Result<Command> {
         "peek_confirm" => Ok(Command::PeekConfirm),
         "notify" => {
             // Grammar: `notify <level> <text...>`. The level is one
-            // word; the text is everything after \u2014 we can't lean on
+            // word; the text is everything after — we can't lean on
             // `split_whitespace` because user messages routinely
             // contain spaces ("Build complete in 3.2s").
             //
@@ -323,7 +323,7 @@ pub fn parse_action(s: &str) -> Result<Command> {
             if text.is_empty() {
                 return Err(eyre!("notify: missing message text"));
             }
-            // Strip surrounding single or double quotes \u2014 lets users
+            // Strip surrounding single or double quotes — lets users
             // write `cmd "notify info 'Hello world'"` from PowerShell
             // without the quotes leaking into the toast.
             let trimmed = text.trim_matches(|c: char| c == '"' || c == '\'');

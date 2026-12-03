@@ -107,8 +107,8 @@ pub fn run_daemon() -> Result<()> {
     // Bar height drives both the bar HWND geometry and the top outer
     // gap reservation. Made `mut` so the config-reload path can
     // hot-resize the bar (`ui::bar::set_height`) and recompose the
-    // workspace gaps without a daemon restart \u2014 closes the audit's
-    // Tier-3 \"static bar height\" callout. Persist the live value
+    // workspace gaps without a daemon restart — closes the audit's
+    // Tier-3 "static bar height" callout. Persist the live value
     // across reloads in this single binding so the reconcile arm and
     // toast-spec rebuild always read the current height.
     let mut bar_height = if cfg.general.bar_enabled {
@@ -553,7 +553,7 @@ pub fn run_daemon() -> Result<()> {
                                         // list before the new height is folded
                                         // into `bar_height` so any toast emitted
                                         // during this reload (including the
-                                        // \"Config reloaded\" success toast
+                                        // "Config reloaded" success toast
                                         // below) lands at the correct anchor.
                                         let infos = match
                                             dwmend_platform::monitor::enumerate()
@@ -593,7 +593,7 @@ pub fn run_daemon() -> Result<()> {
                                     // Re-apply the configured layout mode
                                     // to every workspace. Runtime
                                     // `toggle_layout` overrides are
-                                    // intentionally lost on reload \u2014 the
+                                    // intentionally lost on reload — the
                                     // config file is the source of truth
                                     // for the desired baseline.
                                     wm.apply_layout_mode_all(map_layout(new_cfg.general.layout));
@@ -697,7 +697,7 @@ pub fn run_daemon() -> Result<()> {
                 // Hand off to the dedicated writer thread so the disk
                 // path is fully off the event loop. The fallback (sync
                 // write) is only reached if Writer::start failed at
-                // boot \u2014 in that case we accept the legacy stall risk
+                // boot — in that case we accept the legacy stall risk
                 // rather than losing the snapshot entirely.
                 let queued = match recovery_writer.as_ref() {
                     Some(w) => w.submit(ids.clone()),
@@ -726,7 +726,7 @@ pub fn run_daemon() -> Result<()> {
     dwmend_platform::keyboard::stop();
     dwmend_platform::winevent::stop();
     // Drain any in-flight snapshot write before we delete the file
-    // below \u2014 otherwise the worker could race `clear()` and recreate
+    // below — otherwise the worker could race `clear()` and recreate
     // hwnds.json after we've removed it, leaving a stale snapshot for
     // the next startup to interpret as crash-recovery state.
     if let Some(mut w) = recovery_writer {
@@ -866,7 +866,7 @@ fn parse_focus_color(cfg: &config::Config) -> u32 {
 }
 
 /// Build a `BarColors` from the `[bar.colors]` config table. Each field is
-/// parsed independently so a single typo only fails its own slot \u2014 the
+/// parsed independently so a single typo only fails its own slot — the
 /// rest of the bar still reflects the user's edits.
 fn parse_bar_colors(cfg: &config::Bar) -> ui::bar::BarColors {
     let defaults = ui::bar::BarColors::default();
@@ -904,7 +904,7 @@ fn bar_segments_from_cfg(cfg: &config::Bar) -> ui::bar::BarSegments {
     }
 }
 
-/// TOML `general.layout` \u2192 layout-engine enum. Kept in `daemon.rs` so
+/// TOML `general.layout` → layout-engine enum. Kept in `daemon.rs` so
 /// `dwmend-layout` doesn't need to know about serde / the wire format.
 fn map_layout(k: config::LayoutKind) -> dwmend_layout::bsp::LayoutMode {
     match k {
@@ -914,7 +914,7 @@ fn map_layout(k: config::LayoutKind) -> dwmend_layout::bsp::LayoutMode {
 }
 /// Build a `PeekConfig` from the `[peek]` section. The `highlight`
 /// field falls back to `general.focused_border_color` when blank,
-/// so peek matches the focus overlay by default \u2014 if the user has
+/// so peek matches the focus overlay by default — if the user has
 /// already themed one, the other follows automatically.
 fn parse_peek_config(peek: &config::Peek, general: &config::General) -> ui::peek::PeekConfig {
     let defaults = ui::peek::PeekConfig::default();
@@ -1012,7 +1012,7 @@ fn build_toast_specs(
 /// `is_alive()` flips to false the supervisor calls `restart()` with
 /// exponential backoff and surfaces a one-shot toast on persistent
 /// failure. Without this, a panic or init failure inside a listener
-/// thread would leave the daemon "alive but blind" \u2014 the audit's
+/// thread would leave the daemon "alive but blind" — the audit's
 /// most-cited Tier-1 risk.
 struct ListenerHealth {
     name: &'static str,
@@ -1102,7 +1102,7 @@ fn supervise<F: FnMut() -> Result<()>>(
     }
 
     // One-shot toast on persistent failure. Three failures at the
-    // 1/2/4-second cadence is ~7 s of dead listener \u2014 long enough that
+    // 1/2/4-second cadence is ~7 s of dead listener — long enough that
     // the user has noticed, short enough to be actionable.
     if health.failures == 3 && !health.toasted {
         health.toasted = true;

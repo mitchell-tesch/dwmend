@@ -643,7 +643,7 @@ mod tests {
     //!
     //! Most state-mutating methods (`manage`, `focus_*`, etc.) call into
     //! `dwmend_platform::window::Window` for Win32 ops on a real `HWND`
-    //! \u2014 they cannot be exercised in a headless unit test without
+    //! — they cannot be exercised in a headless unit test without
     //! refactoring those calls behind a trait. We can, however, freeze
     //! the constructor's deterministic shape: how many workspaces it
     //! creates, which monitor gets which workspace, and where focus

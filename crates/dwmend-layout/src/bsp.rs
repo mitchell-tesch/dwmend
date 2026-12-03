@@ -42,19 +42,19 @@ const NONE: NodeIdx = u32::MAX;
 
 /// How `insert` chooses the split axis when a new window enters the tree.
 ///
-/// * **Dwindle** \u2014 default i3 / Hyprland behaviour. The split axis is
+/// * **Dwindle** — default i3 / Hyprland behaviour. The split axis is
 ///   driven by the focused leaf's aspect ratio: wider rects split
 ///   vertically, taller rects split horizontally. Visually this produces
 ///   a chain of progressively smaller halves down the right (or bottom)
 ///   edge, hence "dwindle".
-/// * **Spiral** \u2014 fixed alternation: each new split flips the axis of
+/// * **Spiral** — fixed alternation: each new split flips the axis of
 ///   the parent split. From a single window the first split is vertical;
 ///   the next split (added on either side) is horizontal; and so on.
 ///   This yields a spiral pattern that winds inward and is the canonical
 ///   alternative offered by every other BSP tiler.
 ///
-/// Both modes share the same insertion mechanics \u2014 only the `axis`
-/// decision differs \u2014 so users can flip per-workspace at runtime
+/// Both modes share the same insertion mechanics — only the `axis`
+/// decision differs — so users can flip per-workspace at runtime
 /// without a tree rebuild. The new policy applies to subsequent inserts
 /// only; existing splits keep their axes.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -120,7 +120,7 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
         Self::default()
     }
 
-    /// Read the current layout mode \u2014 see [`LayoutMode`].
+    /// Read the current layout mode — see [`LayoutMode`].
     pub fn layout_mode(&self) -> LayoutMode {
         self.mode
     }
@@ -339,7 +339,7 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
                 } else if let NodeKind::Split { axis, .. } = self.nodes[parent_idx as usize].kind {
                     axis.flip()
                 } else {
-                    // Parent is a Stack \u2014 we already early-returned for
+                    // Parent is a Stack — we already early-returned for
                     // stack focuses above; this branch is unreachable in
                     // practice but a safe fallback keeps the match total.
                     if focused_rect.w >= focused_rect.h {
@@ -1375,7 +1375,7 @@ mod tests {
         t.insert(1, fhd());
         t.insert(2, fhd());
 
-        // Push the split as far left as possible \u2014 enough to overshoot
+        // Push the split as far left as possible — enough to overshoot
         // the 0.1 floor by an order of magnitude.
         t.resize(1, Direction::Left, 10_000, fhd());
         let rects = t.compute(fhd(), 0);
@@ -1393,7 +1393,7 @@ mod tests {
             );
         }
         // Specifically: the smaller side must still be at least 10% of
-        // the work area's width \u2014 the documented contract of the 0.1
+        // the work area's width — the documented contract of the 0.1
         // clamp. Pinning the lower edge directly catches any "0.05 is
         // close enough" softening of the bound.
         let min_w = rects.iter().map(|(_, r)| r.w).min().unwrap();

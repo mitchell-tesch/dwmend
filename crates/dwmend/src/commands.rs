@@ -25,7 +25,7 @@ pub enum Command {
     ToggleMonocle,
     ToggleStack,
     /// Cycle the focused workspace through layout modes
-    /// (Dwindle \u2192 Spiral \u2192 Dwindle\u2026). Affects future inserts on the
+    /// (Dwindle → Spiral → Dwindle…). Affects future inserts on the
     /// workspace; existing splits keep their axes.
     ToggleLayoutMode,
     StackSwallow(Direction),

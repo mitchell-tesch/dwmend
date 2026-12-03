@@ -123,7 +123,7 @@ jobs:
             exit 0
           }
 
-          # 3. Genuinely missing \u2014 install whatever choco has.
+          # 3. Genuinely missing — install whatever choco has.
           Write-Host "WiX not preinstalled; installing via Chocolatey"
           choco install wixtoolset -y --no-progress
           $bin = Get-ChildItem `
@@ -152,7 +152,7 @@ jobs:
         # and does NOT register the wxs source directory as a binder
         # path. So `License.rtf` and the ARP icon (referenced in
         # `crates/dwmend/wix/main.wxs` by simple filename) have to be
-        # staged into `target\wix\` first \u2014 otherwise light bails with
+        # staged into `target\wix\` first — otherwise light bails with
         # LGHT0103 "system cannot find the file". The same staging is
         # documented in the README so local builds work the same way.
         shell: pwsh

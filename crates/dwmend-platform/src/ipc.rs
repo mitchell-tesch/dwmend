@@ -115,7 +115,7 @@ pub fn client_send(request: &str) -> Result<String> {
 
 /// RAII wrapper around a `LocalAlloc`-owned security descriptor so the
 /// memory is freed if the server thread ever unwinds. The descriptor is
-/// referenced by every subsequent `CreateNamedPipeW` call \u2014 the kernel
+/// referenced by every subsequent `CreateNamedPipeW` call — the kernel
 /// copies it into each new pipe object, so the lifetime here only needs
 /// to outlive the calls themselves.
 struct SecurityDescriptor {
@@ -142,7 +142,7 @@ impl Drop for SecurityDescriptor {
 ///
 /// Without this the pipe inherits the token's default DACL, which
 /// allows ANY same-user process to send commands or scrape window
-/// state \u2014 the audit's flagged Tier-2 risk. SDDL form:
+/// state — the audit's flagged Tier-2 risk. SDDL form:
 ///
 /// ```text
 ///   D:P(A;;GA;;;<user-sid>)
@@ -151,7 +151,7 @@ impl Drop for SecurityDescriptor {
 /// `D:P` = DACL, protected from inheritance. `A` = Allow ACE. `GA` =
 /// Generic All. The trailing SID is the current user's, looked up via
 /// the process token. We deliberately do NOT also grant
-/// `BUILTIN\\Administrators` \u2014 a personal WM has no admin-tooling
+/// `BUILTIN\\Administrators` — a personal WM has no admin-tooling
 /// surface, and admins can elevate into the user session anyway.
 fn owner_only_security_descriptor() -> Result<SecurityDescriptor> {
     let sid_string = current_user_sid_string()?;
@@ -161,7 +161,7 @@ fn owner_only_security_descriptor() -> Result<SecurityDescriptor> {
     let mut psd = PSECURITY_DESCRIPTOR(std::ptr::null_mut());
     // SAFETY: sddl_w is a null-terminated UTF-16 string; psd is a valid
     // out-pointer; the optional size out-param is left None because we
-    // don't need to know the descriptor size \u2014 the kernel does.
+    // don't need to know the descriptor size — the kernel does.
     unsafe {
         ConvertStringSecurityDescriptorToSecurityDescriptorW(
             PCWSTR(sddl_w.as_ptr()),
@@ -204,7 +204,7 @@ fn current_user_sid_string() -> Result<String> {
     let mut needed = 0u32;
     // SAFETY: token is valid; first call deliberately undersized so the
     // kernel reports the required buffer size in `needed` and returns
-    // ERROR_INSUFFICIENT_BUFFER \u2014 we ignore the Result.
+    // ERROR_INSUFFICIENT_BUFFER — we ignore the Result.
     let _ = unsafe { GetTokenInformation(token, TokenUser, None, 0, &mut needed) };
     if needed == 0 {
         return Err(eyre!(
@@ -259,7 +259,7 @@ fn run_server_thread() {
     // Build the owner-only security descriptor once. If this fails we
     // fall back to NULL (default DACL: any same-user process can
     // connect) and log a warning, so a Win32 quirk on some host can
-    // never block the daemon from booting \u2014 it just degrades to
+    // never block the daemon from booting — it just degrades to
     // pre-Tier-2 behaviour.
     let sd = match owner_only_security_descriptor() {
         Ok(sd) => Some(sd),
@@ -307,7 +307,7 @@ fn create_pipe(sd: Option<&SecurityDescriptor>) -> std::result::Result<HANDLE, S
             PIPE_ACCESS_DUPLEX,
             // Refuse clients connecting over the network (SMB).
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1, // max concurrent instances \u2014 we serialise
+            1, // max concurrent instances — we serialise
             4096,
             4096,
             0,
