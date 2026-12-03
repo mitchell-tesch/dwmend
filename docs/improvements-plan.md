@@ -111,7 +111,7 @@ Small, low-risk and mostly independent: a good first batch.
 | Q6 | **Done.** Create the named pipe with `PIPE_REJECT_REMOTE_CLIENTS`, so the README's "local-only" claim is true. Remote rejection can't be exercised on one machine; the live check at the end of batch 1 confirms local clients still connect. | `CreateNamedPipeW` in [ipc.rs (platform)](../crates/dwmend-platform/src/ipc.rs) |
 | Q7 | **Done.** Add `dwmendc --version` and `dwmendc config check`. The check parses the config, compiles the rules and parses the bindings, and exits non-zero on any error. It also takes an optional path, and reports colours that aren't `#RRGGBB` (the daemon silently falls back for those). #17's unknown-key warnings should be added to it too. | [cli.rs](../crates/dwmend/src/cli.rs), [lib.rs](../crates/dwmend/src/lib.rs) |
 | Q8 | **Done** (unit-tested parser; live check owed). Add a `send_to_workspace N` action that moves a window without following it. The state method already exists. Ships unbound; the README suggests `ALT+CTRL+N`. If nothing is left on the source workspace and the target is visible on another monitor, focus stays with the window. | `send_window_to_workspace` in [state/workspaces.rs](../crates/dwmend/src/state/workspaces.rs); `parse_action` in [hotkey.rs](../crates/dwmend/src/hotkey.rs) |
-| Q9 | The tray's "Open config file" does nothing when no app is associated with `.toml` files. Fall back to Notepad. | [tray.rs](../crates/dwmend/src/ui/tray.rs) |
+| Q9 | **Done** (live check owed). The tray's "Open config file" does nothing when no app is associated with `.toml` files. Fall back to Notepad. `.toml` has no association on the dev machine, so the live check exercises the fallback. | [tray.rs](../crates/dwmend/src/ui/tray.rs) |
 | Q10 | Re-add the tray icon when Explorer restarts, by handling the `TaskbarCreated` registered message. | [tray.rs](../crates/dwmend/src/ui/tray.rs) |
 | Q11 | Show a toast naming any hotkeys that failed to register. Today only the log says so. | `run_listener_thread` in [keyboard.rs](../crates/dwmend-platform/src/keyboard.rs): return the conflicts to the daemon |
 | Q12 | Replace the literal `\u2014` and `\u00a0` escapes left in Rust comments, e.g. in recovery.rs, daemon.rs and watcher.rs. | Cosmetic |
@@ -213,7 +213,7 @@ Fix:
 **#24 Tray (S–M).**
 - Add a "Start with Windows" toggle. The `autostart` module already has enable, disable and status, but MSI users can't turn autostart on today without a terminal.
 - Re-add the icon when Explorer restarts (Q10).
-- Fall back to Notepad for "Open config file" (Q9).
+- Fall back to Notepad for "Open config file" (Q9, done).
 
 **#25 Log files (S).** Done in Q5.
 

@@ -12,7 +12,8 @@
 //! Menu selections are pushed onto a `Receiver<TrayAction>` for the daemon
 //! to convert into `Command`s on its own select loop. "Open config file" /
 //! "Open log folder" are handled inline via `ShellExecuteW` because they
-//! never need to touch DWMend state.
+//! never need to touch DWMend state. The config opens in Notepad when no
+//! app is associated with `.toml` files.
 //!
 //! ## Win11 visibility caveat
 //!
@@ -25,6 +26,7 @@ use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use crossbeam_channel::{Receiver, Sender, unbounded};
 use parking_lot::Mutex;
+use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -43,7 +45,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WINDOW_EX_STYLE, WM_APP, WM_DESTROY,
     WM_LBUTTONDBLCLK, WM_QUIT, WM_RBUTTONUP, WNDCLASSEXW, WS_OVERLAPPED,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 
 /// Application-defined ID for our single tray icon entry. Must be unique per
 /// HWND but we only ever own one icon, so a constant is fine.
@@ -374,8 +376,12 @@ fn show_menu(hwnd: HWND) {
     match id.0 as usize {
         MENU_ID_PAUSE => send_action(TrayAction::TogglePause),
         MENU_ID_RELOAD => send_action(TrayAction::ReloadConfig),
-        MENU_ID_OPEN_CONFIG => open_path(CONFIG_PATH.lock().clone()),
-        MENU_ID_OPEN_LOG_DIR => open_path(LOG_DIR.lock().clone()),
+        MENU_ID_OPEN_CONFIG => open_config(),
+        MENU_ID_OPEN_LOG_DIR => {
+            if let Some(dir) = LOG_DIR.lock().clone() {
+                shell_open(dir.as_os_str(), None);
+            }
+        }
         MENU_ID_QUIT => send_action(TrayAction::Quit),
         0 => {} // dismissed without selection
         other => tracing::debug!(other, "tray: unknown menu id"),
@@ -391,26 +397,44 @@ fn send_action(action: TrayAction) {
     }
 }
 
-fn open_path(p: Option<PathBuf>) {
-    let Some(p) = p else { return };
-    let wide: Vec<u16> = p
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let verb = utf16(b"open\0");
-    // SAFETY: ShellExecuteW accepts null PCWSTRs for unused fields; both
-    // verb and path are valid null-terminated UTF-16 strings.
-    let _ = unsafe {
+/// Open the config in its associated app, or in Notepad when `.toml` files
+/// have none.
+fn open_config() {
+    let Some(path) = CONFIG_PATH.lock().clone() else {
+        return;
+    };
+    if shell_open(path.as_os_str(), None) {
+        return;
+    }
+    tracing::info!(path = %path.display(), "opening the config in Notepad");
+    let quoted = format!("\"{}\"", path.display());
+    if !shell_open(OsStr::new("notepad.exe"), Some(OsStr::new(&quoted))) {
+        tracing::warn!(path = %path.display(), "couldn't open the config file");
+    }
+}
+
+/// `ShellExecuteW` with the `open` verb. Returns false if it failed, e.g.
+/// because no app is associated with the file's type.
+fn shell_open(file: &OsStr, params: Option<&OsStr>) -> bool {
+    let wide = |s: &OsStr| -> Vec<u16> { s.encode_wide().chain(std::iter::once(0)).collect() };
+    let file = wide(file);
+    let params = params.map(wide);
+    // SAFETY: every PCWSTR is null or points to a NUL-terminated UTF-16
+    // buffer that outlives the call.
+    let result = unsafe {
         ShellExecuteW(
             None,
-            PCWSTR(verb.as_ptr()),
-            PCWSTR(wide.as_ptr()),
-            PCWSTR::null(),
+            w!("open"),
+            PCWSTR(file.as_ptr()),
+            params
+                .as_ref()
+                .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr())),
             PCWSTR::null(),
             SW_SHOWNORMAL,
         )
     };
+    // ShellExecuteW reports failure as a value of 32 or less.
+    result.0 as isize > 32
 }
 
 fn utf16(bytes: &[u8]) -> Vec<u16> {
