@@ -390,7 +390,7 @@ impl WindowManager {
         // floating list; a soft-removed one rejoins in its new mode later.
         if floating {
             let rect = dwmend_platform::window::Window(id.0)
-                .rect()
+                .visual_rect()
                 .unwrap_or(FALLBACK_FLOAT_RECT);
             if let Some(ws) = self.workspaces.get_mut(&ws_id)
                 && ws.tree.remove(id)
@@ -417,7 +417,7 @@ impl WindowManager {
         let Some(src) = self.workspace_of_window(id) else {
             return Ok(false);
         };
-        let Ok(rect) = dwmend_platform::window::Window(id.0).rect() else {
+        let Ok(rect) = dwmend_platform::window::Window(id.0).visual_rect() else {
             return Ok(false);
         };
         let Some(entry) = self
@@ -451,7 +451,7 @@ impl WindowManager {
                 continue;
             }
             for (id, rect) in ws.floating.iter_mut() {
-                if let Ok(r) = dwmend_platform::window::Window(id.0).rect() {
+                if let Ok(r) = dwmend_platform::window::Window(id.0).visual_rect() {
                     *rect = r;
                 }
             }

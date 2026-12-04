@@ -3,9 +3,10 @@
 # mistakes show up in a warning toast; `dwmendc config check` lists them all.
 
 [general]
-# Pixel gap between adjacent tiles.
+# Visible pixel gap between adjacent tiles, and between the tiles and the
+# edges of the screen (plus any outer gap below). Monocle uses it too.
 gap = 8
-# Reserved space (work-area inset) per side.
+# Extra space reserved (work-area inset) per side, on top of `gap`.
 outer_gap_top    = 0
 outer_gap_right  = 0
 outer_gap_bottom = 0

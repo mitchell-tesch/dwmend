@@ -406,8 +406,9 @@ impl WindowManager {
 
         // Always disable transitions on first encounter — the smoothness lever.
         let _ = win.disable_transitions();
-        // Read the app's own geometry before anything moves the window.
-        let app_rect = win.rect().ok();
+        // Read the app's own geometry before anything moves the window. Like
+        // every layout rect, a floating window's is its visible frame.
+        let app_rect = win.visual_rect().ok();
 
         self.windows.insert(
             id,
@@ -572,7 +573,7 @@ impl WindowManager {
                 }
                 WindowMode::Floating => {
                     let rect = dwmend_platform::window::Window(id.0)
-                        .rect()
+                        .visual_rect()
                         .unwrap_or(FALLBACK_FLOAT_RECT);
                     if let Some(ws) = self.workspaces.get_mut(&ws_id) {
                         ws.floating.push((id, rect));

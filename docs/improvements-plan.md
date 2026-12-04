@@ -176,7 +176,7 @@ Items #11 to #26 keep their numbers from the original review. N1 was found durin
 - Re-scale on `WM_DPICHANGED` and on display topology changes.
 - Files: [ui/bar.rs](../crates/dwmend/src/ui/bar.rs), [ui/toast.rs](../crates/dwmend/src/ui/toast.rs), [ui/peek.rs](../crates/dwmend/src/ui/peek.rs), [focus_border.rs](../crates/dwmend-platform/src/focus_border.rs), [monitor.rs](../crates/dwmend/src/monitor.rs).
 
-**#12 Even gaps (M).** Two problems:
+**#12 Even gaps (M). Done.** Two problems:
 - **Invisible border:** windows are positioned with a rectangle that includes Windows 11's invisible resize border of about 7 px, so visible gaps vary by up to about 14 px and the focus border isn't centred.
 - **Double gaps:** `Rect::inset` applies the gap on every side of every tile, so `gap = 8` leaves 16 px between tiles.
 
@@ -185,6 +185,12 @@ Fix:
 - Apply half the inner gap per side.
 - Add layout unit tests for the gap maths.
 - Files: [rect.rs](../crates/dwmend-layout/src/rect.rs), `BspTree::compute` in [bsp.rs](../crates/dwmend-layout/src/bsp.rs), [defer_pos.rs](../crates/dwmend-platform/src/defer_pos.rs), [dwm.rs](../crates/dwmend-platform/src/dwm.rs).
+- **Done** (batch 3). **As built:**
+  - **Maths:** `BspTree::compute` insets the work area by half the gap and each leaf by the other half (`GapHalves`: `lead = g/2` on the left/top, `trail = g - lead` on the right/bottom), so tiles are `g` apart and `g` from every edge, on top of `outer_gap_*`. Odd gaps add up exactly. Monocle is inset by `g` too, like a lone tile (decided). Unit tests cover 3 tiles, an odd gap and a lone tile.
+  - **Invisible border:** every layout rect is now a visible frame. `defer_pos::apply_positions` and `set_position` measure each window just before moving it (after restoring maximised ones): `GetWindowRect` vs `DWMWA_EXTENDED_FRAME_BOUNDS`, (7, 0, 7, 7) at 100 %. They grow the target by that. A probe confirmed DWM reports it for hidden windows too, so freshly shown workspace windows land right without a cache. Borders outside 0..=64 px, or a failed DWM call, count as none.
+  - **Floats:** rects are read with `visual_rect()` (5 places), so they don't creep by 7 px per retile.
+  - **#13:** a toggled-fullscreen window's visible frame now exactly covers its monitor.
+  - **Known limit:** a window moved onto a monitor with a different DPI is measured at the old DPI, so it may be a few px off until its next retile (revisit with #11).
 
 **#13 Fullscreen awareness (M–L). Done.** Today:
 - The always-on-top bar and border draw over full-screen video, F11 browsers and slideshows.
@@ -205,7 +211,7 @@ Fix:
   - **`toggle_fullscreen`:** new action, unbound by default (Alt+Shift+F is Format Document in VS Code); the README suggests `"$mod+SHIFT+F"`. On an app-fullscreen window it fails with "leave it with the app's own key".
   - **IPC:** new `fullscreen_changed {hwnd, fullscreen}` event, after `window_moved` in the diff order, also sent for a window managed while already full screen; `query state` windows gain `"fullscreen"`.
   - **Scope:** managed windows only (decided). An ignored app going full screen still has the bar drawn over it.
-  - **Known limits:** a captionless popup in monocle on a monitor with no taskbar, no bar and no outer gaps covers its monitor, so it would count as full screen. Until #12, a toggled window's visible frame sits ~7 px inside the monitor edges on three sides (its invisible resize border).
+  - **Known limits:** a captionless popup in monocle on a monitor with no taskbar, no bar and no outer gaps covers its monitor, so it would count as full screen. (A toggled window's frame sitting ~7 px inside the monitor edges was fixed by #12.)
 
 **#14 Auto-float windows that can't be resized (S).** Installers and wizards, which lack `WS_THICKFRAME`, get forced into tiles they can't fill. Default such windows to floating when they're admitted. Watch for apps with custom title bars that drop `WS_THICKFRAME` but still resize. Files: [filter.rs](../crates/dwmend/src/filter.rs), `admit` in [commands.rs](../crates/dwmend/src/commands.rs).
 

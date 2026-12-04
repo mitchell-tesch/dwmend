@@ -38,6 +38,25 @@ use std::hash::Hash;
 /// won't have more than 2^32 windows on a workspace.
 type NodeIdx = u32;
 
+/// A gap split in two: each tile is inset by `lead` on its left and top and
+/// by `trail` on its right and bottom, so the space between two neighbours
+/// is `lead + trail`, the whole gap.
+#[derive(Debug, Clone, Copy)]
+struct GapHalves {
+    lead: i32,
+    trail: i32,
+}
+
+impl GapHalves {
+    fn of(gap: i32) -> Self {
+        let gap = gap.max(0);
+        Self {
+            lead: gap / 2,
+            trail: gap - gap / 2,
+        }
+    }
+}
+
 const NONE: NodeIdx = u32::MAX;
 
 /// How `insert` chooses the split axis when a new window enters the tree.
@@ -961,22 +980,28 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
         *ratio = (*ratio + sign * delta_ratio).clamp(0.1, 0.9);
     }
 
-    /// Compute every leaf's screen-space rect within `work_area`, inset by
-    /// `gap` pixels on each side of every leaf for visual padding.
+    /// Compute every leaf's screen-space rect within `work_area`: tiles are
+    /// `gap` pixels apart, and `gap` pixels in from every edge of
+    /// `work_area`. The work area is inset by half the gap and each leaf by
+    /// the other half, so neighbouring tiles share one gap rather than
+    /// adding two; an odd gap is split unevenly but still adds up.
     pub fn compute(&self, work_area: Rect, gap: i32) -> Vec<(T, Rect)> {
         let mut out = Vec::with_capacity(self.len());
         if self.root != NONE {
-            self.layout_node(self.root, work_area, gap, &mut out);
+            let half = GapHalves::of(gap);
+            let area = work_area.inset_each(half.trail, half.trail, half.lead, half.lead);
+            self.layout_node(self.root, area, half, &mut out);
         }
         out
     }
 
     // ---- internal traversal ---------------------------------------------
 
-    fn layout_node(&self, idx: NodeIdx, area: Rect, gap: i32, out: &mut Vec<(T, Rect)>) {
+    fn layout_node(&self, idx: NodeIdx, area: Rect, gap: GapHalves, out: &mut Vec<(T, Rect)>) {
+        let leaf = |area: Rect| area.inset_each(gap.lead, gap.lead, gap.trail, gap.trail);
         match &self.nodes[idx as usize].kind {
             NodeKind::Leaf { value } => {
-                out.push((*value, area.inset(gap)));
+                out.push((*value, leaf(area)));
             }
             NodeKind::Stack { children, focused } => {
                 // Only the focused stack member is emitted — the others
@@ -984,7 +1009,7 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
                 // `hidden_in_stacks`). This keeps drag-into-stack swaps
                 // working without painting overlapped windows.
                 if let Some(v) = children.get(*focused) {
-                    out.push((*v, area.inset(gap)));
+                    out.push((*v, leaf(area)));
                 }
             }
             NodeKind::Split {
@@ -1158,6 +1183,44 @@ mod tests {
     }
 
     #[test]
+    fn gaps_are_even_between_tiles_and_at_the_edges() {
+        // 1 on the left; 2 above 3 on the right.
+        let mut t = BspTree::<u32>::new();
+        for i in 1..=3 {
+            t.insert(i, fhd());
+        }
+        let pos = t.compute(fhd(), 8);
+        let r = |id: u32| pos.iter().find(|(w, _)| *w == id).unwrap().1;
+        assert_eq!(r(1), Rect::new(8, 8, 948, 1064));
+        assert_eq!(r(2), Rect::new(964, 8, 948, 528));
+        assert_eq!(r(3), Rect::new(964, 544, 948, 528));
+        assert_eq!(r(2).left() - r(1).right(), 8);
+        assert_eq!(r(3).top() - r(2).bottom(), 8);
+        assert_eq!(1920 - r(2).right(), 8);
+        assert_eq!(1080 - r(3).bottom(), 8);
+    }
+
+    #[test]
+    fn an_odd_gap_still_adds_up() {
+        let mut t = BspTree::<u32>::new();
+        t.insert(1, fhd());
+        t.insert(2, fhd());
+        let pos = t.compute(fhd(), 5);
+        let (r1, r2) = (pos[0].1, pos[1].1);
+        assert_eq!((r1.left(), r1.top()), (5, 5));
+        assert_eq!(r2.left() - r1.right(), 5);
+        assert_eq!(1920 - r2.right(), 5);
+        assert_eq!(1080 - r1.bottom(), 5);
+    }
+
+    #[test]
+    fn a_single_tile_is_inset_by_the_gap() {
+        let mut t = BspTree::<u32>::new();
+        t.insert(1, fhd());
+        assert_eq!(t.compute(fhd(), 8), vec![(1, fhd().inset(8))]);
+    }
+
+    #[test]
     fn single_window_fills_work_area() {
         let mut t = BspTree::<u32>::new();
         t.insert(1, fhd());
@@ -1285,18 +1348,6 @@ mod tests {
         assert!(t.remove(1));
         assert!(t.is_empty());
         assert_eq!(t.len(), 0);
-    }
-
-    #[test]
-    fn gap_inset_shrinks_each_tile() {
-        let mut t = BspTree::<u32>::new();
-        t.insert(1, fhd());
-        t.insert(2, fhd());
-        let pos = t.compute(fhd(), 8);
-        // Each tile should be inset by 8 px on all sides.
-        let r1 = pos[0].1;
-        assert_eq!(r1.w, 960 - 16);
-        assert_eq!(r1.h, 1080 - 16);
     }
 
     #[test]

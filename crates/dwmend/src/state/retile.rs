@@ -50,7 +50,8 @@ impl WindowManager {
             };
             // Full-screen windows keep their slot but aren't moved into it:
             // an app's full-screen window keeps the geometry the app gave
-            // it, and a toggled one covers its whole monitor.
+            // it, and a toggled one's visible frame covers its whole monitor.
+            // (Every rect here is a visible frame; see `defer_pos`.)
             let monitor_bounds = ws
                 .active_monitor
                 .as_ref()
@@ -65,14 +66,14 @@ impl WindowManager {
                 }
             };
             let (mut moves, mut visible_ids, hidden_in_stacks) = if ws.monocle {
-                // Monocle mode: every tiled window gets the full area. The
-                // focused window's Z-order keeps it visually on top; we do
-                // not currently hide non-focused monocle members.
+                // Monocle mode: every tiled window gets the full area, inset
+                // by the gap like a lone tile. The focused window's Z-order
+                // keeps it visually on top; we do not currently hide
+                // non-focused monocle members.
                 let tiled = ws.tree.windows();
-                let moves: Vec<(HWND, Rect)> = tiled
-                    .iter()
-                    .filter_map(|id| place(*id, work_area))
-                    .collect();
+                let area = work_area.inset(self.gaps.inner.max(0));
+                let moves: Vec<(HWND, Rect)> =
+                    tiled.iter().filter_map(|id| place(*id, area)).collect();
                 (moves, tiled, Vec::new())
             } else {
                 let positions = ws.tree.compute(work_area, self.gaps.inner);
