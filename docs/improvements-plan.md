@@ -213,7 +213,12 @@ Fix:
   - **Scope:** managed windows only (decided). An ignored app going full screen still has the bar drawn over it.
   - **Known limits:** a captionless popup in monocle on a monitor with no taskbar, no bar and no outer gaps covers its monitor, so it would count as full screen. (A toggled window's frame sitting ~7 px inside the monitor edges was fixed by #12.)
 
-**#14 Auto-float windows that can't be resized (S).** Installers and wizards, which lack `WS_THICKFRAME`, get forced into tiles they can't fill. Default such windows to floating when they're admitted. Watch for apps with custom title bars that drop `WS_THICKFRAME` but still resize. Files: [filter.rs](../crates/dwmend/src/filter.rs), `admit` in [commands.rs](../crates/dwmend/src/commands.rs).
+**#14 Auto-float windows that can't be resized (S). Done.** Installers and wizards, which lack `WS_THICKFRAME`, get forced into tiles they can't fill. Default such windows to floating when they're admitted. Watch for apps with custom title bars that drop `WS_THICKFRAME` but still resize. Files: [filter.rs](../crates/dwmend/src/filter.rs), `admit` in [commands.rs](../crates/dwmend/src/commands.rs).
+- **As built** (batch 3):
+  - `filter::is_fixed_size`: a full `WS_CAPTION` but neither `WS_THICKFRAME` nor `WS_MAXIMIZEBOX`. Custom-chrome apps that resize by hit-testing are captionless `WS_POPUP` windows, and Chromium/Electron/WinUI keep `WS_THICKFRAME`, so neither matches. Requiring no maximise box also spares a captioned app that dropped the sizing border but can maximise. Unit-tested.
+  - `admit` floats such a window at its own size when no rule matched, and logs `floating a window that can't be resized`. Any rule wins; a late `tile` title match now un-floats a window (it used to be a no-op).
+  - No config option (decided): a `tile` rule or `toggle_float` overrides it.
+  - `dryrun` tags such windows `(floats: can't be resized)`. On machine B none of the open apps (Revu, VS Code, Explorer, Vivaldi) were flagged.
 
 **#15 Register the bar as a Windows app bar (M).** Maximised windows DWMend doesn't manage (such as Spotify, which the default rules ignore) slide under the bar.
 - Register each bar with `SHAppBarMessage` (`ABM_NEW`, `ABM_SETPOS`), and unregister it when the bar hides or DWMend exits.

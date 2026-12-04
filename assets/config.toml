@@ -269,7 +269,10 @@ highlight     = ""
 #                            app chose.
 #   action = "tile"       -> keep tiled. Windows tile by default, so this
 #                            mainly stops later rules (e.g. a broader
-#                            "ignore") from matching.
+#                            "ignore") from matching. It also tiles a
+#                            window that can't be resized: those (installers,
+#                            wizards: a title bar but no sizing border or
+#                            maximise button) float by default.
 #   action = "manage"     -> tile even windows DWMend normally skips (owned,
 #                            tool or no-activate windows). Use class / title
 #                            matchers: an exe-only rule would also tile the

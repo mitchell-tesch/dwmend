@@ -4,7 +4,7 @@
 //! `main.rs` calls inside the mutex.
 
 use crate::config::{Rule, RuleAction};
-use crate::filter::{is_manageable, matching_action};
+use crate::filter::{is_fixed_size, is_manageable, matching_action};
 use crate::ids::{MonitorId, WindowId, WorkspaceId};
 use crate::state::{NewWindow, WindowManager};
 use crate::window::WindowMode;
@@ -210,13 +210,19 @@ pub fn admit(wm: &mut WindowManager, rules: &[Rule], win: dwmend_platform::windo
     };
 
     // `float` rules take effect as the window is inserted, so it keeps its
-    // own size and the tiles around it never reflow.
+    // own size and the tiles around it never reflow. So does a window that
+    // can't be resized (an installer, say), unless a rule says otherwise.
+    let fixed_size = action.is_none() && is_fixed_size(win.style().0);
+    if fixed_size {
+        tracing::info!(hwnd = format!("{:#x}", win.0), exe = %exe, title = %title,
+            "floating a window that can't be resized");
+    }
     let new = NewWindow {
         id,
         title,
         class,
         exe_name: exe,
-        mode: if action == Some(RuleAction::Float) {
+        mode: if action == Some(RuleAction::Float) || fixed_size {
             WindowMode::Floating
         } else {
             WindowMode::Tiled
@@ -260,6 +266,8 @@ pub fn recheck_rules_after_title_change(
     let result = match action {
         RuleAction::Ignore => wm.unmanage(id),
         RuleAction::Float => wm.set_floating(id, true),
+        // Undoes floating a window that can't be resized.
+        RuleAction::Tile => wm.set_floating(id, false),
         RuleAction::Workspace(n) if WorkspaceId(n) != current_ws => {
             if wm.workspaces.contains_key(&WorkspaceId(n)) {
                 wm.send_window_to_workspace(id, WorkspaceId(n))
@@ -267,7 +275,7 @@ pub fn recheck_rules_after_title_change(
                 Ok(())
             }
         }
-        RuleAction::Workspace(_) | RuleAction::Tile | RuleAction::Manage => return false,
+        RuleAction::Workspace(_) | RuleAction::Manage => return false,
     };
     if let Err(e) = result {
         tracing::warn!(error = %e, "applying late rule match failed");

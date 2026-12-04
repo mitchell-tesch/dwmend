@@ -7,7 +7,7 @@
 use crate::config::{Rule, RuleAction};
 use dwmend_platform::window::Window;
 use windows::Win32::UI::WindowsAndMessaging::{
-    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+    WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_POPUP, WS_THICKFRAME,
 };
 
 /// Class names we will never manage even if the user enables an override —
@@ -106,6 +106,17 @@ pub fn is_manageable_inputs(
     has_caption || is_popup_topish
 }
 
+/// Whether a window with this `style` can't be resized: a standard title bar
+/// but no sizing border and no maximise button, the shape of installers,
+/// wizards and fixed-size utilities. Such windows float, since a tile would
+/// stretch or squash them. Apps that draw their own title bar and resize by
+/// hit-testing are captionless popups, and Chromium / Electron / WinUI
+/// windows keep `WS_THICKFRAME`, so neither matches.
+pub fn is_fixed_size(style: u32) -> bool {
+    let has_caption = style & WS_CAPTION.0 == WS_CAPTION.0;
+    has_caption && style & (WS_THICKFRAME.0 | WS_MAXIMIZEBOX.0) == 0
+}
+
 /// What `is_manageable` should consider — keeps the function pure & testable.
 pub fn is_manageable(win: Window, rules: &[Rule]) -> bool {
     // Cheap checks first; the process queries below aren't free.
@@ -145,7 +156,8 @@ mod tests {
     use crate::config::{Rule, RuleAction};
     use regex::Regex;
     use windows::Win32::UI::WindowsAndMessaging::{
-        WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_POPUP,
+        WS_CAPTION, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX,
+        WS_OVERLAPPEDWINDOW, WS_POPUP, WS_SYSMENU,
     };
 
     /// A "normal" window: alive, visible, has caption, not owned, no
@@ -433,5 +445,24 @@ mod tests {
         let mut b = normal(); // different class
         b.rules = vec![rule];
         assert!(b.run());
+    }
+
+    #[test]
+    fn an_installer_dialog_is_fixed_size() {
+        // Caption, system menu and minimise box only.
+        assert!(is_fixed_size(
+            WS_CAPTION.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0
+        ));
+    }
+
+    #[test]
+    fn resizable_and_custom_chrome_windows_are_not_fixed_size() {
+        assert!(!is_fixed_size(WS_OVERLAPPEDWINDOW.0));
+        // Custom title bar that resizes by hit-testing.
+        assert!(!is_fixed_size(WS_POPUP.0 | WS_SYSMENU.0 | WS_MINIMIZEBOX.0));
+        // Dropped the sizing border but can still maximise.
+        assert!(!is_fixed_size(
+            WS_CAPTION.0 | WS_SYSMENU.0 | WS_MAXIMIZEBOX.0
+        ));
     }
 }

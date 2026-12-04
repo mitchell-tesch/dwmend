@@ -77,9 +77,23 @@ pub fn run_dryrun() -> Result<()> {
         } else {
             skipped += 1;
         }
+        let fixed_size = manage
+            && filter::matching_action(&rules, &exe, &class, &title).is_none()
+            && filter::is_fixed_size(win.style().0);
         println!(
-            "{tag} hwnd={:#x} class={:?} exe={:?} title={:?} owner={} cloaked_shell={} elevated={}",
-            win.0, class, exe, title, owner, cloaked_shell, elevated
+            "{tag} hwnd={:#x} class={:?} exe={:?} title={:?} owner={} cloaked_shell={} elevated={}{}",
+            win.0,
+            class,
+            exe,
+            title,
+            owner,
+            cloaked_shell,
+            elevated,
+            if fixed_size {
+                " (floats: can't be resized)"
+            } else {
+                ""
+            }
         );
     }
     println!("\n=== SUMMARY ===\nwould-manage: {managed}\nwould-skip:   {skipped}");
