@@ -4,7 +4,7 @@ Handoff from the review and bug-fix session of 2026-12-03, for continuing in a f
 
 ## 1. Where things stand
 
-**Code state:** the bug-fix work (39 files) is committed as `f3b6e26` on `main`, on top of `505ae4e`. Each improvement since then lands as its own commit; batch 4 ends at `48821ba`, plus its docs commit.
+**Code state:** the bug-fix work (39 files) is committed as `f3b6e26` on `main`, on top of `505ae4e`. Each improvement since then lands as its own commit; batch 5 ends at `132dd73`, plus its docs commit.
 
 That commit fixes the ten bugs from the review and the problems found while fixing them:
 
@@ -131,6 +131,33 @@ That commit fixes the ten bugs from the review and the problems found while fixi
   - **DWM placeholders:** for a window hidden with `SW_HIDE`, DWM sometimes gives a generic light 200×108 thumbnail, and sometimes nothing (0×0, or registration fails). Peek now draws its own card for any hidden window (decided).
   - **Focus sink:** switching to an empty workspace over IPC logged `SetForegroundWindow denied (foreground-lock)`, probably because `dwmendc` held the foreground at that moment. The hotkey path wasn't checked.
 
+**Batch 5 (background and polish), 2026-12-04, on machine A:** #24 and the rest of #26, one commit each: the tray-thread join (`a557d01`), "Start with Windows" (`d8f1e4e`), second launch (`cfa0b55`), held-key repeat (`9d269fe`), the clock (`b9fe6ff`) and virtual desktops (`132dd73`). Each was checked with fmt, clippy and tests, now 158 + 51 + 14. The final tree passes `cargo +1.91 check --locked` and `cargo deny check`. Each design was agreed before coding (see the "As built" notes in section 5). The virtual-desktop change had a code review, which found two bugs, both fixed before the commit:
+- A stack member coming back from another desktop took the tile from the member the user had moved on to, which DWMend then hid.
+- Resuming from a pause soft-removed every away tile, which lost its place.
+
+Live checks on the release build, on machine A's single monitor:
+- **Tray quit:** the log now has `tray thread exited` before `DWMend exited cleanly`. None of the earlier logs had it.
+- **Start with Windows:**
+  - The user ticked and unticked it from the tray. The log shows `autostart enabled from the tray` (with the release exe's path), then `autostart disabled from the tray`. Whether the two toasts appeared wasn't reported.
+  - The registry logic was also run with `dwmendc autostart` (debug build): enable; a Task-Manager-style `03…` StartupApproved value made `status` report "switched off"; `enable` removed that value; `disable` removed both values.
+- **Second launch:**
+  - `dwmend.exe` exited 0 after 66 ms, and a screenshot caught the "DWMend is already running" toast fading in.
+  - `dwmendc.exe` with no arguments printed `dwmend: DWMend is already running` and exited 1.
+- **Clock:**
+  - With this account's `sShortTime` briefly set to `HH:mm` (and a `WM_SETTINGCHANGE` "intl" broadcast), the bar read `22:30` within 3 s.
+  - It read `10:30 PM` again once `h:mm tt` was restored.
+- **Held keys** (injected with `keybd_event`, so the repeat presses came from repeated key-downs, not a physical key held down):
+  - Alt+Ctrl+L with 4 repeats moved the split 159 px (5 × 32).
+  - Alt+F with one repeat toggled monocle once.
+- **Virtual desktops** (two Explorer tiles on workspace 5, the split widened by 96 px first):
+  - Win+Ctrl+D shell-cloaked both (`DWMWA_CLOAKED` = 2), and both stayed on the workspace.
+  - An Explorer window opened on the new desktop had the whole screen.
+  - Win+Ctrl+Left put both tiles back exactly where they were, including the widened split.
+  - Win+Ctrl+Right gave the new window the whole screen again.
+  - Win+Ctrl+F4 moved that window onto desktop 1, where it took half of the tile it had been inserted beside. The log had no warnings.
+- **Found:**
+  - **Stale cargo build:** once, cargo didn't see an edit to `bsp.rs`. Clippy reported an error in code that was already fixed, and the test count didn't change. Touching the file fixed it. If a new test doesn't appear in the count, touch the files you edited (or `cargo clean -p <crate>`).
+
 **Not yet verified:**
 - The Notepad fallback for "Open Config File" (Q9). It needs a machine where nothing handles `.toml`, VS Code included. Machine B has VS Code too.
 - The MSI build (WiX isn't installed on the dev machine), and whether WiX's `CloseApplication` reaches DWMend's hidden helper window.
@@ -140,6 +167,11 @@ That commit fixes the ten bugs from the review and the problems found while fixi
 - #15's fallback with Explorer not running (the bar reserves its own space), and re-registration after an Explorer restart ("TaskbarCreated").
 - Batch 4 on two monitors (machine B): #20's focus, `move` and `move_to_monitor` across monitors, the focus-flicker fix, #21's drop onto a tile on another monitor, and the startup time after `92465e3`.
 - #23 at 150 % scaling and on a second monitor, with Tab / Shift+Tab, and with enough windows to make cells shrink below `cell_min_w`.
+- Batch 5:
+  - Virtual desktops on two monitors, with stacks, and with a window moved to another desktop through Task View rather than a whole desktop switch.
+  - Held keys with a physical keyboard.
+  - Whether the user saw the tray toggle's toasts.
+  - The MSI leaves the `Run` entry behind on uninstall (see #24); fix it with the WiX v7 work.
 
 ## 2. Working notes
 
@@ -170,7 +202,7 @@ cargo build --workspace --release   # quit the daemon first: Windows locks the r
 
 **Dev machine quirks.** There are two dev machines.
 
-*Machine A* (batches 0, 1 and the end of batch 4):
+*Machine A* (batches 0, 1, the end of batch 4, and batch 5):
 - Another app holds Alt+Shift+R, so the reload hotkey never registers there; startup logs `failed=1` and, since Q11, shows "Hotkey in use elsewhere: ALT+SHIFT+R".
 - PowerToys (FancyZones, Keyboard Manager) is running. FancyZones snaps windows that are dragged with Shift held.
 - One monitor only: `\\.\DISPLAY1`, 2560×1440 at 100 %.
@@ -195,6 +227,9 @@ cargo build --workspace --release   # quit the daemon first: Windows locks the r
 - Run `cargo fmt --all -- --check` before each commit; #20's commit went in unformatted.
 - Live checks hide the user's real windows whenever DWMend switches away from their workspace. To put a test window on another workspace without switching, `send_to_workspace N` it while it's focused (it is when it first opens). Keep any switch away from the user's workspace short.
 - Plain keys can be injected with `keybd_event` from a P/Invoke snippet, e.g. to drive peek once it has grabbed Esc, Enter and the arrows.
+- **Held keys:** send repeated key-downs before the key-up to simulate a held key. With `MOD_NOREPEAT`, Windows ignores the repeats.
+- **Virtual desktops:** Win+Ctrl+D / Left / Right / F4 can be injected the same way. Read `DWMWA_CLOAKED` (attribute 14) to tell a shell cloak (2) from an app cloak (1).
+- **Screenshots:** `System.Drawing`'s `CopyFromScreen` captures the screen (or just the bar's strip) for checking the clock or a toast. Toasts fade in, so one captured straight away is faint.
 
 ## 3. Decisions
 
@@ -424,21 +459,54 @@ Fix:
 
 ### D. Running in the background
 
-**#24 Tray (S–M).**
+**#24 Tray (S–M). Done.**
 - Add a "Start with Windows" toggle. The `autostart` module already has enable, disable and status, but MSI users can't turn autostart on today without a terminal.
 - Re-add the icon when Explorer restarts (Q10, done).
 - Fall back to Notepad for "Open config file" (Q9, done).
 - **Found 2026-12-04: the icon may outlive a quit.** `tray::stop` posts `WM_QUIT`, but the daemon doesn't wait for the tray thread, which removes the icon (`NIM_DELETE`) only once it gets that message. None of the clean exits in the logs has a `tray thread exited` line, so the process probably ends first. Batch 2's clean quit on machine B was the same. That leaves a ghost icon until the mouse passes over it. Fix: join the tray thread with a short timeout on shutdown, like `keyboard::stop_listener`. Pre-existing, not caused by Q10.
+- **As built** (batch 5, design agreed 2026-12-04):
+  - **Quit:** `tray::stop` waits up to 1 s for the tray thread, like `bar::stop`. The thread logs `tray thread exited` before clearing its id, so the line isn't lost to the exit.
+  - **"Start with Windows":**
+    - It's a checkable item above Quit. It's ticked only when the `Run` entry exists, points at this `dwmend.exe` (compared case-insensitively, then canonicalised) and isn't switched off (decided).
+    - An entry for another copy, such as a dev build or an old install, shows unticked, and clicking re-points it here.
+    - Clicking runs `autostart::enable` / `disable` on the tray thread and shows an info toast, "DWMend will start with Windows" or "won't" (decided), or an error toast if it fails.
+  - **Switched off in Task Manager or Settings:**
+    - `autostart::status` now returns an `Entry { path, switched_off }`. `switched_off` is read from `Explorer\StartupApproved\Run`, where an odd first byte means off. This machine had `01`, `02` and `03`; `02` is on and `03` off, and `01` is taken as off.
+    - `enable` and `disable` both delete our StartupApproved value. `dwmendc autostart status` says when the entry is switched off.
+  - **Not done:** the MSI doesn't remove the `Run` value on uninstall. It belongs with the WiX v7 work in batch 6.
 
 **#25 Log files (S).** Done in Q5.
 
-**#26 Small touches.**
+**#26 Small touches. Done.**
 - **Commands:** `--version` and `config check` (Q7, done).
 - **Second launch:** launching `dwmend.exe` while it's already running shows a "DWMend couldn't start: another dwmend.exe is already running" error dialog ([lib.rs](../crates/dwmend/src/lib.rs)). Ask the running copy to show a toast instead, and exit quietly.
 - **Held keys:** holding a resize or move key doesn't repeat, because every binding gets `MOD_NOREPEAT` (`Mods::to_win32` in [keyboard.rs](../crates/dwmend-platform/src/keyboard.rs)). Allow repeat for resize and move actions.
 - **Clock:** the bar clock is hard-coded to 12-hour. Follow the system setting via `GetTimeFormatEx`.
 - **Virtual desktops:** switching virtual desktops rebuilds layouts. Windows on another desktop are cloaked and taken out of the layout, then reinserted next to the focused tile when they come back. Keep their place in the layout while they're away.
 - **Remote pipe clients:** rejected (Q6, done).
+- **As built** (batch 5, designs agreed 2026-12-04):
+  - **Second launch:**
+    - `runtime::ensure_single_instance` returns `None` when the mutex is taken. `run_daemon` then sends `cmd "notify info 'DWMend is already running'"` over the pipe, retrying for up to 2 s in case the first copy is still starting, and returns a typed `daemon::AlreadyRunning`.
+    - `lib::run` turns that into the agreed behaviour for each exe (decided). `dwmend.exe` exits 0 silently if the running copy answered, and otherwise shows the old dialog, now saying the copy isn't answering. `dwmendc.exe` prints `dwmend: DWMend is already running` to stderr and exits 1.
+  - **Held keys:**
+    - The platform table's values are now `Binding { id, repeat }`, and `Mods::to_win32(repeat)` leaves out `MOD_NOREPEAT` when `repeat` is set.
+    - `Command::repeats_when_held` covers `focus`, `move`, `resize`, `focus_stack_next` / `prev`, and peek's arrows, Tab and Shift+Tab (decided: all of them, accepting that a held `move` or `focus` carries on across monitors). Every other action runs once per press, including peek's Esc and Enter.
+  - **Clock:**
+    - `bar::clock_text` formats with `GetTimeFormatEx` in the user's `LOCALE_SSHORTTIME`, the taskbar's format. If that can't be read, it uses the long format with `TIME_NOSECONDS`.
+    - The 1 Hz timer repaints when the text changes, not the minute, so a format with seconds works too.
+    - The format is read on every tick, so a change in Settings shows within a second. No config option (decided).
+  - **Virtual desktops** (option A, decided over remembering a neighbour or keeping an empty slot; shell cloaks only, decided):
+    - **The tree:** `BspTree` has an `away` set. `set_away` keeps the leaf, its splits and their ratios. `child_areas` gives a split's whole area to its present side when the other side is all away, and compute, `leaf_rect`, `work_area_in_subtree` and `relayout` all use it.
+    - **Operations:** focus never rests on an away tile; it moves to the nearest present one. Navigation goes through compute, so it skips away tiles. Resize, `drag_edge` and `toggle_split` pass over collapsed splits. `balance` counts present tiles only and keeps a collapsed split's ratio. A stack shows a present member, and `hidden_in_stacks` leaves away members alone. Stack cycling, popping and expanding use the shown member.
+    - **New windows:** a window inserted while everything else is away splits a present tile if there is one, and never joins a stack that's entirely away.
+    - **The daemon:**
+      - A `Cloaked` event with `DWM_CLOAKED_SHELL` on a tile calls `window_left_desktop`. App cloaks and floats are soft-removed as before.
+      - If the focused window left, focus moves to the tree's new focus. DWMend takes the foreground only when the departed window still had it, which is the case for a window moved away on its own; on a desktop switch Windows activates a window itself.
+      - `Uncloaked` on an away tile calls `window_back_on_desktop`. `keep_tree_focus` keeps a returning stack member from taking the tile from the focused window (from the review).
+      - `retile_workspace` first reclaims away tiles whose window is no longer shell-cloaked (`reclaim_returned_tiles`), so a desktop switch lays out every returning window in one retile.
+      - `resync_after_pause` keeps away tiles, and treats a tile shell-cloaked during the pause as away (from the review).
+      - Monocle lays out `present_windows`.
+    - **Workspaces:** away windows stay in `all_windows`, so DWMend workspace switches still hide and show them. Peek already listed every window on a workspace.
 
 ### E. Dependencies
 
@@ -462,6 +530,7 @@ No security advisories affected the lockfile at review time. The `cargo deny` or
   - Convert [main.wxs](../crates/dwmend/wix/main.wxs) with `wix convert`.
   - Build with `wix build` directly in [release.yml](../.github/workflows/release.yml).
   - Retest upgrading over a running DWMend, which exercises `CloseApplication`.
+  - Remove the HKCU `Run` value `Dwmend` (and its `StartupApproved` value) on uninstall, now that the tray can create it (#24).
   - WiX v7 enforces acceptance of its OSMF EULA: pass `-acceptEula wix7` to `wix build` in CI (D6). The fee itself only applies to organisations with more than $10k annual revenue.
 - Consider winget and Scoop manifests for one-line installs and updates.
 
@@ -483,7 +552,7 @@ No security advisories affected the lockfile at review time. The `cargo deny` or
 3. ~~**Batch 2, configuration and feedback:** #16, #17, #18.~~ Done on 2026-12-04 (see section 1).
 4. ~~**Batch 3, look and feel:** N1 first, since #13 builds on it; then #13, #12, #14, #15, #11.~~ Done on 2026-12-04, with the #20 empty-monitor focus fix (see section 1).
 5. ~~**Batch 4, navigation:** #22, #21, #20, #23.~~ Done on 2026-12-04, with a crash-recovery fix (see section 1). Two-monitor checks are still owed.
-6. **Batch 5, background and polish:** #24 and the rest of #26.
+6. ~~**Batch 5, background and polish:** #24 and the rest of #26.~~ Done on 2026-12-04 (see section 1). Two-monitor and physical-keyboard checks are still owed.
 7. **Batch 6, packaging:** WiX v7, winget and Scoop; then the verification debt in G.
 
 After each batch, run fmt, clippy and the tests, do a live check with the commands in section 2, and update the README and [assets/config.toml](../assets/config.toml) for any new option or action.
