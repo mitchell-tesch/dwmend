@@ -85,10 +85,19 @@ cargo build --workspace --release   # quit the daemon first: Windows locks the r
   - `previous session ended uncleanly; showed the windows it had hidden shown=N`.
   - `config is invalid; running on the built-in defaults`.
 
-**Dev machine quirks**
+**Dev machine quirks.** There are two dev machines.
+
+*Machine A* (where batches 0 and 1 were done):
 - Another app holds Alt+Shift+R, so the reload hotkey never registers there; startup logs `failed=1` and, since Q11, shows "Hotkey in use elsewhere: ALT+SHIFT+R".
 - PowerToys (FancyZones, Keyboard Manager) is running. FancyZones snaps windows that are dragged with Shift held.
 - One monitor only.
+
+*Machine B* (batch 2 onwards; checked 2026-12-04):
+- **Two monitors**, both at 96 DPI (100 %): `\\.\DISPLAY2` is the primary, 3440×1440 at (0, 0); `\\.\DISPLAY1` is 1920×1200 to its right at (3440, 247), so their tops don't line up. June 2026 logs show it's a docked laptop whose displays come and go.
+- **Hotkeys:** all 44 default combos are free. A `RegisterHotKey` probe of each found no conflicts, and earlier runs in June 2026 logged `registered=44 failed=0`. Expect `failed=0` here, not `failed=1`.
+- **`.toml`:** same as machine A. `assoc .toml` reports nothing, but VS Code is registered through `OpenWithProgids`, so Q9's Notepad fallback can't be exercised here either.
+- **PowerToys** is running, but without FancyZones or Keyboard Manager. Its modules here are Advanced Paste, Always On Top, Color Picker, Peek, PowerToys Run, Text Extractor and Shortcut Guide. None of their hotkeys clash with DWMend's.
+- An older DWMend config (June 2026) and `dwmend.log.<date>` logs were already present at the start of batch 2.
 
 **Agent tooling notes** (for an AI-assisted session)
 - `Stop-Process` needs a literal `-Id <PID>`. Look the PID up in one call and kill the process in the next.
