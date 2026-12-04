@@ -4,7 +4,7 @@ Handoff from the review and bug-fix session of 2026-12-03, for continuing in a f
 
 ## 1. Where things stand
 
-**Code state:** the bug-fix work (39 files) is committed as `f3b6e26` on `main`, on top of `505ae4e`. Each improvement since then lands as its own commit; batch 5 ends at `132dd73`, plus its docs commit.
+**Code state:** the bug-fix work (39 files) is committed as `f3b6e26` on `main`, on top of `505ae4e`. Each improvement since then lands as its own commit; batch 5 ends at `132dd73`, plus its docs commit, and batch 6 (packaging) at `25e2a4d`, plus its docs commit.
 
 That commit fixes the ten bugs from the review and the problems found while fixing them:
 
@@ -158,9 +158,42 @@ Live checks on the release build, on machine A's single monitor:
 - **Found:**
   - **Stale cargo build:** once, cargo didn't see an edit to `bsp.rs`. Clippy reported an error in code that was already fixed, and the test count didn't change. Touching the file fixed it. If a new test doesn't appear in the count, touch the files you edited (or `cargo clean -p <crate>`).
 
+**Batch 6 (packaging), 2026-12-04, on machine A:** WiX v7, winget and Scoop, as three commits: `autostart disable --if-this` (`a59fec8`), the WiX v7 MSI (`5c9685a`) and winget plus Scoop (`25e2a4d`). Each design was agreed before coding (see section 5F). Checks:
+- **Build checks:** fmt, clippy and tests (158 + 51 + 14, unchanged) passed. `cargo +1.91 check --locked` and `cargo deny check` passed. actionlint 1.7.12 passed on all three workflows.
+- **MSI build:**
+  - `scripts\build-msi.ps1 -AcceptEula` built the MSI with no warnings.
+  - `wix msi validate` raised only ICE91, which is expected for a per-user-only package.
+  - The decompiled tables matched the design: the PATH entry, `RemoveAutostart` before RemoveFiles on a full uninstall only, and CloseApplication.
+- **Scoop:** `bucket/dwmend.json` validates against Scoop's draft-07 `schema.json`. Its hash for v0.2.1 matches the published `dwmend.exe.sha256`.
+
+Live MSI checks on machine A, all silent (`/qn`, as winget runs them), with test MSIs built from the same code as 0.2.2, 0.2.3 and 0.2.4 through `-Version`:
+- **v0.2.1 (WiX v3) → 0.2.2 (v7), with v0.2.1 running:**
+  - The upgrade succeeded (exit 0, 42 s). The files, the PATH entry and the `Run` value were all right.
+  - But the v0.2.1 daemon kept running from its renamed exe, which MSI scheduled for deletion at reboot. v0.2.1 predates the WM_CLOSE and `WM_ENDSESSION` handling from `f3b6e26`, so neither Restart Manager nor CloseApplication can stop it. Release notes for the next version should say to quit DWMend before upgrading from v0.2.1.
+- **0.2.2 → 0.2.3, with the current build running:**
+  - It took 3 s, and DWMend logged `reason=SessionEnding` and then `DWMend exited cleanly`.
+  - Restart Manager did the closing: in silent mode it sends `WM_QUERYENDSESSION`/`WM_ENDSESSION`. CloseApplication found nothing left to close.
+  - `RemoveAutostart` was skipped (an upgrade), and the `Run` value survived.
+  - RM then "restarted previously shut down applications". DWMend isn't one of them, because it doesn't call `RegisterApplicationRestart`, so it stays stopped after an upgrade.
+- **0.2.3 → 0.2.4 with `MSIRESTARTMANAGERCONTROL=Disable`:** the property only reached the outer install, and the nested removal of the old version still used Restart Manager.
+- **Full uninstall, DWMend running, Restart Manager disabled:**
+  - CloseApplication's WM_CLOSE alone stopped DWMend: `reason=CloseRequested`, then `DWMend exited cleanly`. This answers the question of whether CloseApplication reaches the hidden helper window.
+  - `RemoveAutostart` removed the `Run` value. The install folder, Start Menu shortcut, PATH entry and `HKCU\Software\DWMend` were removed too.
+  - It took 29 s, which is MSI's built-in files-in-use wait without Restart Manager.
+- **`--if-this` with autostart pointing at `target\release\dwmend.exe`:**
+  - Running `autostart disable --if-this` from the installed copy left the entry alone.
+  - Uninstalling the MSI also left it alone.
+  - Running it from `target\release` removed it.
+  - `status --if-this` exited 2.
+- The machine was left as it started: nothing installed, no `Run` value, and DWMend not running.
+
+Found:
+- **`wix convert` skips windows-1252 files silently:** it exits 0 and changes nothing. Switching the declaration to UTF-8 made it work. The v7 source was then written by hand from its output, because the converter puts each element on one line.
+
 **Not yet verified:**
 - The Notepad fallback for "Open Config File" (Q9). It needs a machine where nothing handles `.toml`, VS Code included. Machine B has VS Code too.
-- The MSI build (WiX isn't installed on the dev machine), and whether WiX's `CloseApplication` reaches DWMend's hidden helper window.
+- The MSI with its full UI (a double-click). An upgrade over a running DWMend should show Restart Manager's files-in-use dialog. Silent installs, upgrades and uninstalls were checked in batch 6.
+- winget and Scoop installs. winget needs the first release after v0.2.1 and a manual first submission (see section 5F). Scoop isn't installed on machine A; `scoop install dwmend`, `update` and `uninstall` (including the `pre_uninstall` hook's `$cmd` check) are untested.
 - Sign-out: the `WM_ENDSESSION` handler waits up to 2 s for DWMend to finish cleaning up.
 - Windows of apps running as administrator (needs a UAC prompt). Machine B's June logs show the old build failing on them with "Access is denied"; the fix (leave them alone) is untested live.
 - Monitor hot-plug (and the `monitors_changed` event). Machine B's monitors are both 100 %, and docking or undocking wasn't tried. A DPI change on one monitor was tested in batch 3.
@@ -171,7 +204,7 @@ Live checks on the release build, on machine A's single monitor:
   - Virtual desktops on two monitors, with stacks, and with a window moved to another desktop through Task View rather than a whole desktop switch.
   - Held keys with a physical keyboard.
   - Whether the user saw the tray toggle's toasts.
-  - The MSI leaves the `Run` entry behind on uninstall (see #24); fix it with the WiX v7 work.
+  - ~~The MSI leaves the `Run` entry behind on uninstall (see #24).~~ Fixed in batch 6 and checked live.
 
 ## 2. Working notes
 
@@ -184,6 +217,8 @@ cargo test --workspace --all-targets
 cargo deny check                    # needs `cargo install cargo-deny --locked`
 cargo +1.91 check --workspace --all-targets --locked   # MSRV; needs `rustup toolchain install 1.91`
 cargo build --workspace --release   # quit the daemon first: Windows locks the running exe
+.\scripts\build-msi.ps1 -AcceptEula # MSI into target\wix\; needs the .NET 8+ SDK; -Version 0.2.9 for upgrade tests
+.\scripts\update-scoop-manifest.ps1 -Tag v0.3.0   # rewrite bucket\dwmend.json (the release workflow does this)
 ```
 
 **Running it live**
@@ -230,6 +265,11 @@ cargo build --workspace --release   # quit the daemon first: Windows locks the r
 - **Held keys:** send repeated key-downs before the key-up to simulate a held key. With `MOD_NOREPEAT`, Windows ignores the repeats.
 - **Virtual desktops:** Win+Ctrl+D / Left / Right / F4 can be injected the same way. Read `DWMWA_CLOAKED` (attribute 14) to tell a shell cloak (2) from an app cloak (1).
 - **Screenshots:** `System.Drawing`'s `CopyFromScreen` captures the screen (or just the bar's strip) for checking the clock or a toast. Toasts fade in, so one captured straight away is faint.
+- **MSI tests:**
+  - Run `msiexec` through `Start-Process -Wait -PassThru` with `/qn /l*v <log>`, then search the log for `RESTART MANAGER`, `CloseApplications` and `RemoveAutostart`.
+  - The per-user product isn't listed under `HKCU\…\Uninstall`, so uninstall with `msiexec /x <the .msi>` rather than by product code.
+  - `dotnet wix msi decompile` shows the built tables.
+  - `dotnet wix` only works inside the repo, where the tool manifest is.
 
 ## 3. Decisions
 
@@ -474,6 +514,7 @@ Fix:
     - `autostart::status` now returns an `Entry { path, switched_off }`. `switched_off` is read from `Explorer\StartupApproved\Run`, where an odd first byte means off. This machine had `01`, `02` and `03`; `02` is on and `03` off, and `01` is taken as off.
     - `enable` and `disable` both delete our StartupApproved value. `dwmendc autostart status` says when the entry is switched off.
   - **Not done:** the MSI doesn't remove the `Run` value on uninstall. It belongs with the WiX v7 work in batch 6.
+    - **Done in batch 6:** a full uninstall runs `dwmend.exe autostart disable --if-this` (see F).
 
 **#25 Log files (S).** Done in Q5.
 
@@ -533,11 +574,43 @@ No security advisories affected the lockfile at review time. The `cargo deny` or
   - Remove the HKCU `Run` value `Dwmend` (and its `StartupApproved` value) on uninstall, now that the tray can create it (#24).
   - WiX v7 enforces acceptance of its OSMF EULA: pass `-acceptEula wix7` to `wix build` in CI (D6). The fee itself only applies to organisations with more than $10k annual revenue.
 - Consider winget and Scoop manifests for one-line installs and updates.
+- **As built** (batch 6, decisions agreed 2026-12-04; every recommendation accepted):
+  - **Toolchain:** `wix` 7.0.1 is pinned in `.config/dotnet-tools.json`. [scripts/build-msi.ps1](../scripts/build-msi.ps1) builds the MSI, for both CI and local builds:
+    - It runs `dotnet tool restore`, then adds `WixToolset.Util.wixext` and `WixToolset.UI.wixext` at the tool's version (cached in `.wix\`, git-ignored).
+    - It runs `wix build -arch x64 -d Version=… -d BinDir=…`. The version comes from Cargo.toml, with any `-rc.N` suffix dropped, because MSI versions must be numeric; `-Version` overrides it.
+    - `-AcceptEula` passes `-acceptEula wix7`.
+    - cargo-wix and `[package.metadata.wix]` are gone. The wxs finds the icon and licence through `$(sys.SOURCEFILEDIR)`, so nothing is copied into `target\wix` first.
+  - **CI and Dependabot:** CI sets up .NET 8 and builds the MSI after the release build, on every push. Dependabot's `nuget` ecosystem watches the tool manifest.
+  - **[main.wxs](../crates/dwmend/wix/main.wxs):**
+    - It's v4-schema authoring (`Package Scope="perUser"`, `StandardDirectory`, `ui:WixUI`), and keeps the UpgradeCode and both component GUIDs.
+    - The explicit `ALLUSERS`/`MSIINSTALLPERUSER` properties went, since `Scope` covers them.
+    - A new `PathEntry` component (its own permanent GUID) appends `[INSTALLDIR]` to the user's PATH (decided).
+  - **Autostart on uninstall:** the `RemoveAutostart` custom action is deferred, impersonated and `Return="ignore"`, and runs before RemoveFiles when `REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE`. It runs `dwmend.exe autostart disable --if-this`. That new flag (`autostart::disable_if_this`) removes the `Run` and `StartupApproved` values only if the entry points at this copy, switched off or not (decided over an unconditional disable).
+  - **Closing a running DWMend:** see section 1 for how Restart Manager and CloseApplication each stop it.
+  - **winget** (decided: the MSI as the installer; the first version submitted by hand, later ones automated):
+    - The release workflow's `winget` job runs `vedantmgoyal9/winget-releaser@v2` for `MitchellTesch.DWMend` with `installers-regex: '\.msi$'`.
+    - It's skipped for prereleases, and does nothing until a `WINGET_TOKEN` secret exists.
+    - **Owed by the maintainer, after the next release:**
+      1. Fork `microsoft/winget-pkgs`.
+      2. Submit the first version with `wingetcreate new <msi url>`.
+      3. Once that's merged, add a classic PAT with `public_repo` as the `WINGET_TOKEN` repo secret.
+  - **Scoop** (decided: a bucket in this repo):
+    - Users add it with `scoop bucket add dwmend https://github.com/mitchell-tesch/dwmend`. Scoop serves `bucket/` from a repo.
+    - [scripts/update-scoop-manifest.ps1](../scripts/update-scoop-manifest.ps1) `-Tag vX` downloads the release's exes, hashes them and writes [bucket/dwmend.json](../bucket/dwmend.json). The manifest has:
+      - Both exes; dwmendc is left out for a release without it, such as v0.2.1, which the committed manifest points at.
+      - A `dwmendc` shim.
+      - A "DWMend" shortcut.
+      - Notes.
+      - `checkver: github`, and `autoupdate` with `$url.sha256` hashes.
+      - A `pre_uninstall` hook that runs `autostart disable --if-this` only when `$cmd -eq 'uninstall'`, because `scoop update` runs `pre_uninstall` too.
+    - The release workflow's `scoop` job runs the script after each non-prerelease and pushes the result to `main` as `github-actions[bot]`. That needs `main` to accept pushes from `GITHUB_TOKEN`.
+    - Scoop refuses to update or uninstall a running app, so the notes and README say to quit DWMend first.
+  - **Idea, not decided:** call `RegisterApplicationRestart` (with `RESTART_NO_CRASH | RESTART_NO_HANG | RESTART_NO_REBOOT`), so Restart Manager starts DWMend again after an MSI upgrade.
 
 ### G. Verification debt and tooling
 
 - **Manual tests still owed:**
-  - The MSI: install, upgrade over a running daemon, uninstall.
+  - The MSI with its full UI. Silent install, upgrade over a running daemon and uninstall were checked in batch 6.
   - Signing out with DWMend running: the log should end with "DWMend exited cleanly".
   - A window running as administrator, which should stay untiled.
   - Multi-monitor hot-plug (docking and undocking) and mixed DPI. Basic two-monitor behaviour was checked on 2026-12-04.
@@ -553,6 +626,7 @@ No security advisories affected the lockfile at review time. The `cargo deny` or
 4. ~~**Batch 3, look and feel:** N1 first, since #13 builds on it; then #13, #12, #14, #15, #11.~~ Done on 2026-12-04, with the #20 empty-monitor focus fix (see section 1).
 5. ~~**Batch 4, navigation:** #22, #21, #20, #23.~~ Done on 2026-12-04, with a crash-recovery fix (see section 1). Two-monitor checks are still owed.
 6. ~~**Batch 5, background and polish:** #24 and the rest of #26.~~ Done on 2026-12-04 (see section 1). Two-monitor and physical-keyboard checks are still owed.
-7. **Batch 6, packaging:** WiX v7, winget and Scoop; then the verification debt in G.
+7. ~~**Batch 6, packaging:** WiX v7, winget and Scoop.~~ Done on 2026-12-04 (see section 1). The first winget submission and the `WINGET_TOKEN` secret are owed by the maintainer after the next release (see section 5F).
+8. **Batch 7:** the verification debt in G, and the `RegisterApplicationRestart` idea in 5F if wanted.
 
 After each batch, run fmt, clippy and the tests, do a live check with the commands in section 2, and update the README and [assets/config.toml](../assets/config.toml) for any new option or action.
