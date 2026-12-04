@@ -51,12 +51,36 @@ That commit fixes the ten bugs from the review and the problems found while fixi
 - The first run renamed yesterday's `dwmend.log.2026-12-03` to `dwmend.2026-12-03.log` (Q5).
 - A clean quit re-showed the window on workspace 3.
 
+**Batch 2 (configuration and feedback), 2026-12-04, on machine B:** #16, #17 and #18, one commit each (`1e14288`, `f69c19b`, `4b818ab`). Each was checked with fmt, clippy and tests, now 126 + 39 + 1. The final tree passes `cargo +1.91 check --locked` and `cargo deny check`. #18 had a code review, which found that a server-ended stream lost buffered events and errored on the client; that was fixed before the commit. A scratch test (not committed) also ran the new pipe server with a stream open alongside 20 concurrent requests. Live checks on the release build, with 2 monitors:
+- **Startup:** `registered=44 failed=0`, no config problems. This machine's old-style full keybinding table behaves as before.
+- **#18 `cmd`:**
+  - `workspace 42` and an unknown action replied `ok:false` with the reason, and exited 1.
+  - While paused, `workspace 3` was refused with "DWMend is paused", while `notify` still ran.
+  - `quit` replied `{"ok":true}` before shutting down.
+- **#18 `subscribe`:** `dwmendc subscribe` received every event type except `monitors_changed`, which needs a display change: workspace swaps across the two monitors, `focus_changed` (including the user's own clicks), Notepad's `window_managed`, a `title_changed`, `window_moved` from `send_to_workspace` and `move_to_workspace`, `pause_changed` both ways, and `config_reloaded` with warnings. It exited 0 when DWMend quit.
+- **#17:**
+  - A typo'd key logged `config problem` and `reload_config` replied with `warnings`.
+  - A save with 5 problems (unknown keys and a bad binding) logged all 5. The user confirmed the warning toast wrapped onto 3 lines and ended in "…". The bad `ALT+W` override kept the default, so 44 bindings stayed.
+- **#16:**
+  - `mod = "SUPER+ALT"` plus `"$mod+W" = "none"` over the old literal ALT table resolved to 87 bindings (44 ALT and 43 SUPER+ALT). Windows reserves 15 of the Win+Alt combos, so it logged `registered=72 failed=15`.
+  - With `mod` back to ALT, `"$mod+W" = "none"` next to the table's `"ALT+W" = "close"` was reported as a duplicate by the log, the toast and `config check` (exit 1). `$mod+W` won, giving `registered=43`.
+  - Restoring the config gave `registered=44` again.
+- **Multi-monitor** (first time):
+  - Swapping a workspace shown on the other monitor works.
+  - `focus_monitor` left and right work, and is a no-op where there's no monitor in that direction.
+  - A workspace shown on the offset 1920×1200 monitor tiles inside its work area, minus the bar and gaps.
+  - `move_to_workspace` across monitors moves the window and focus follows it.
+  - The user confirmed both bars' pills were correct.
+  - Found: `focus_monitor` onto an empty workspace leaves focus behind (see #20).
+- **Clean quit:** `DWMend exited cleanly`, and the snapshot was removed.
+- **Unexplained reload:** one extra `config reloaded` was logged at 03:35:31Z with no save by the agent. The content was unchanged, and something else probably touched the file (VS Code had the folder open). It's harmless, but worth watching for in later live checks.
+
 **Not yet verified:**
-- The Notepad fallback for "Open Config File" (Q9). It needs a machine where nothing handles `.toml`, VS Code included.
+- The Notepad fallback for "Open Config File" (Q9). It needs a machine where nothing handles `.toml`, VS Code included. Machine B has VS Code too.
 - The MSI build (WiX isn't installed on the dev machine), and whether WiX's `CloseApplication` reaches DWMend's hidden helper window.
 - Sign-out: the `WM_ENDSESSION` handler waits up to 2 s for DWMend to finish cleaning up.
-- Windows of apps running as administrator (needs a UAC prompt).
-- Anything multi-monitor. The dev machine has one 2560×1440 display.
+- Windows of apps running as administrator (needs a UAC prompt). Machine B's June logs show the old build failing on them with "Access is denied"; the fix (leave them alone) is untested live.
+- Monitor hot-plug (and the `monitors_changed` event), and mixed-DPI setups. Machine B's monitors are both 100 %, and docking or undocking wasn't tried.
 
 ## 2. Working notes
 
@@ -242,7 +266,9 @@ Fix:
 **#20 Move across monitors with the same keys (M).** `focus` and `move` stop at the screen edge, `focus_monitor` isn't bound by default, and there's no `move_to_monitor`.
 - At an edge, continue onto the neighbouring monitor: focus its nearest tile, or move the window onto its workspace.
 - Files: `focus_direction` and `move_focused_direction` in [state/commands.rs](../crates/dwmend/src/state/commands.rs), and `focus_monitor_direction` in [state/monitors.rs](../crates/dwmend/src/state/monitors.rs).
-- Needs a second monitor to test.
+- Needs a second monitor to test. Machine B has two.
+- **Found 2026-12-04 (pre-existing): focus is left behind on an empty monitor.** When `focus_monitor` lands on a monitor whose workspace is empty, `focus_monitor_direction` changes `focused_monitor` but keeps `focused_window`, and keyboard focus, on the window on the other monitor. So `close` would close that window, and `query focused` / `focus_changed` name a window that isn't on the focused workspace. Fix: in that case clear the focus like switching to an empty workspace does, with `apply_focus_borders(None)` and `focused_window = None` (the focus sink takes keyboard focus).
+- **Seen 2026-12-04: focus flicker.** Switching the other monitor to a workspace with a window produced `focus_changed` events Notepad → the terminal on the first monitor → Notepad within 50 ms. Something briefly takes the foreground back mid-switch. Check whether it's DWMend's own activation order.
 
 **#21 Hyprland-style layout controls (M–L).**
 - Add `toggle_split` (flip the focused split's direction) and `balance` (even out sizes) in [bsp.rs](../crates/dwmend-layout/src/bsp.rs).
@@ -265,7 +291,7 @@ Fix:
 - Add a "Start with Windows" toggle. The `autostart` module already has enable, disable and status, but MSI users can't turn autostart on today without a terminal.
 - Re-add the icon when Explorer restarts (Q10, done).
 - Fall back to Notepad for "Open config file" (Q9, done).
-- **Found 2026-12-04: the icon may outlive a quit.** `tray::stop` posts `WM_QUIT`, but the daemon doesn't wait for the tray thread, which removes the icon (`NIM_DELETE`) only once it gets that message. None of the clean exits in the logs has a `tray thread exited` line, so the process probably ends first. That leaves a ghost icon until the mouse passes over it. Fix: join the tray thread with a short timeout on shutdown, like `keyboard::stop_listener`. Pre-existing, not caused by Q10.
+- **Found 2026-12-04: the icon may outlive a quit.** `tray::stop` posts `WM_QUIT`, but the daemon doesn't wait for the tray thread, which removes the icon (`NIM_DELETE`) only once it gets that message. None of the clean exits in the logs has a `tray thread exited` line, so the process probably ends first. Batch 2's clean quit on machine B was the same. That leaves a ghost icon until the mouse passes over it. Fix: join the tray thread with a short timeout on shutdown, like `keyboard::stop_listener`. Pre-existing, not caused by Q10.
 
 **#25 Log files (S).** Done in Q5.
 
@@ -308,7 +334,7 @@ No security advisories affected the lockfile at review time. The `cargo deny` or
   - The MSI: install, upgrade over a running daemon, uninstall.
   - Signing out with DWMend running: the log should end with "DWMend exited cleanly".
   - A window running as administrator, which should stay untiled.
-  - Multi-monitor behaviour.
+  - Multi-monitor hot-plug (docking and undocking) and mixed DPI. Basic two-monitor behaviour was checked on 2026-12-04.
 - **Smoke-test script:** add `scripts/smoke.ps1` to automate the live checks done on 2026-12-03 and 2026-12-04 against `target\release`: pause hotkey counts, a half-written save, the bar toggle, crash recovery, a broken config at startup, autostart, `send_to_workspace`, and `config check` exit codes.
 - **Log toasts:** `ui::toast::show` doesn't log, so a script can't confirm a toast appeared (Q11's had to be confirmed by eye). Log each toast's level and text at `debug`, or at `info` for warnings and errors.
 - **Platform crate tests:** it has one test. Add focused tests where behaviour doesn't need a desktop, e.g. the process start-time and integrity-level helpers run against DWMend's own process.
@@ -317,7 +343,7 @@ No security advisories affected the lockfile at review time. The `cargo deny` or
 
 1. ~~Commit the bug-fix work and settle D1–D6.~~ Done: committed as `f3b6e26`; decisions settled on 2026-12-04.
 2. ~~**Batch 1, quick wins:** Q1–Q12, plus notify 9 if D1 allows it.~~ Done on 2026-12-04 (see section 1).
-3. **Batch 2, configuration and feedback:** #16, #17, #18.
+3. ~~**Batch 2, configuration and feedback:** #16, #17, #18.~~ Done on 2026-12-04 (see section 1).
 4. **Batch 3, look and feel:** N1 first, since #13 builds on it; then #12, #14, #15, #11.
 5. **Batch 4, navigation:** #22, #21, #20, #23.
 6. **Batch 5, background and polish:** #24 and the rest of #26.
