@@ -91,7 +91,10 @@ fn dispatch_subcommand(frontend: Frontend, subcommand: &str, args: &[String]) ->
         "" => daemon::run_daemon(),
         "restore" => recovery::run_restore(),
         "dryrun" => daemon::run_dryrun(),
-        "autostart" => cli::run_autostart(args.get(1).map(|s| s.as_str()).unwrap_or("")),
+        "autostart" => cli::run_autostart(
+            args.get(1).map(|s| s.as_str()).unwrap_or(""),
+            args.get(2).map(|s| s.as_str()),
+        ),
         "cmd" => cli::run_cmd(&args[1..].join(" ")),
         "query" => cli::run_query(args.get(1).map(|s| s.as_str()).unwrap_or("")),
         "subscribe" => cli::run_subscribe(&args[1..]),

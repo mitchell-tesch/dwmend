@@ -53,7 +53,12 @@ pub struct Entry {
 impl Entry {
     /// Whether this entry starts this copy of DWMend at sign-in.
     pub fn starts_this_exe(&self) -> bool {
-        !self.switched_off && daemon_exe().is_ok_and(|exe| same_path(&exe, &self.path))
+        !self.switched_off && self.is_this_exe()
+    }
+
+    /// Whether this entry points at this copy of DWMend, switched off or not.
+    fn is_this_exe(&self) -> bool {
+        daemon_exe().is_ok_and(|exe| same_path(&exe, &self.path))
     }
 }
 
@@ -103,6 +108,16 @@ pub fn enable() -> Result<PathBuf> {
 pub fn disable() -> Result<()> {
     delete_value(RUN_KEY_PATH)?;
     clear_switched_off()
+}
+
+/// Remove the autostart entry only if it points at this copy of DWMend,
+/// switched off or not, leaving another copy's entry alone. The MSI runs
+/// this on uninstall. Returns whether an entry was removed.
+pub fn disable_if_this() -> Result<bool> {
+    match status()? {
+        Some(entry) if entry.is_this_exe() => disable().map(|()| true),
+        _ => Ok(false),
+    }
 }
 
 /// The registered entry, or `None` if autostart isn't registered.

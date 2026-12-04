@@ -109,24 +109,32 @@ fn print_response(resp: &str) -> Result<()> {
     Ok(())
 }
 
-/// Handle `dwmend autostart {enable|disable|status}`.
+/// Handle `dwmend autostart {enable|disable [--if-this]|status}`.
 ///
 /// Writes / reads / clears an HKCU Run entry pointing at the currently
 /// running `dwmend.exe`. Per-user means no elevation; uninstalling is one
 /// `dwmend autostart disable` away.
-pub fn run_autostart(action: &str) -> Result<()> {
-    match action {
-        "enable" | "on" => {
+pub fn run_autostart(action: &str, option: Option<&str>) -> Result<()> {
+    match (action, option) {
+        ("enable" | "on", None) => {
             let path = autostart::enable()?;
             println!("autostart enabled: {}", path.display());
             Ok(())
         }
-        "disable" | "off" => {
+        ("disable" | "off", Some("--if-this")) => {
+            if autostart::disable_if_this()? {
+                println!("autostart disabled");
+            } else {
+                println!("autostart left alone: it doesn't start this copy of DWMend");
+            }
+            Ok(())
+        }
+        ("disable" | "off", None) => {
             autostart::disable()?;
             println!("autostart disabled");
             Ok(())
         }
-        "status" | "" => {
+        ("status" | "", None) => {
             match autostart::status()? {
                 Some(entry) if entry.switched_off => println!(
                     "autostart switched off in Task Manager or Settings: {} \
@@ -138,8 +146,12 @@ pub fn run_autostart(action: &str) -> Result<()> {
             }
             Ok(())
         }
-        other => {
+        (other, None) => {
             eprintln!("dwmend autostart: unknown action `{other}` (try enable | disable | status)");
+            std::process::exit(2);
+        }
+        (other, Some(option)) => {
+            eprintln!("dwmend autostart: `{other}` doesn't take `{option}`");
             std::process::exit(2);
         }
     }
@@ -157,7 +169,8 @@ pub fn print_help() {
             dwmend query <topic>         Print daemon state as JSON (state|monitors|workspaces|focused|ping).\n  \
             dwmend subscribe [EVENT...]  Print events as JSON lines until DWMend quits (default: all).\n  \
             dwmend autostart enable      Register DWMend to launch on sign-in (HKCU Run key).\n  \
-            dwmend autostart disable     Remove the autostart entry.\n  \
+            dwmend autostart disable     Remove the autostart entry (--if-this: only if it\n  \
+                                         starts this copy; the MSI uses it on uninstall).\n  \
             dwmend autostart status      Show whether autostart is enabled.\n  \
             dwmend config check [PATH]   Check the config (default: %APPDATA%\\dwmend\\config.toml).\n  \
             dwmend --version             Print the version.\n  \
