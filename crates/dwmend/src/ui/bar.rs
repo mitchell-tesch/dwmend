@@ -41,6 +41,9 @@ use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Globalization::{
+    GetLocaleInfoEx, GetTimeFormatEx, LOCALE_SSHORTTIME, TIME_FORMAT_FLAGS, TIME_NOSECONDS,
+};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER,
@@ -220,12 +223,12 @@ struct BarHandle {
     /// Bounds of the monitor the bar sits at the top of.
     monitor: Rect,
     snapshot: Arc<Mutex<BarSnapshot>>,
-    /// `wMinute` of the last `WM_TIMER`-driven invalidate, or `-1` before
-    /// the first tick. Used to skip the per-second `InvalidateRect` when
-    /// the displayed clock minute hasn't actually changed — a 12-hour
-    /// `H:MM AM/PM` clock only needs one repaint per minute, not 60.
-    /// `WM_WTM_BAR_REFRESH` (event-driven repaints) bypasses this gate.
-    last_painted_minute: AtomicI32,
+    /// The clock text of the last `WM_TIMER`-driven invalidate, empty
+    /// before the first tick. The 1 Hz timer only repaints when the text
+    /// has changed, which for the usual `h:mm tt` / `HH:mm` formats is once
+    /// a minute. `WM_WTM_BAR_REFRESH` (event-driven repaints) bypasses this
+    /// gate.
+    last_clock: Mutex<String>,
     /// Hit-test cache: each `(workspace_id, rect)` is the bounding box of
     /// a workspace pill from the most recent `draw_bar` pass. Stored here
     /// so `WM_LBUTTONUP` can map a click coordinate back to a workspace
@@ -887,7 +890,7 @@ fn create_bar_hwnd(
             hwnd: hwnd.0 as isize,
             monitor: spec.bounds,
             snapshot,
-            last_painted_minute: AtomicI32::new(-1),
+            last_clock: Mutex::new(String::new()),
             pill_rects: Mutex::new(Vec::new()),
         },
     );
@@ -1159,22 +1162,26 @@ unsafe extern "system" fn wnd_proc(
         }
         WM_TIMER => {
             // 1 Hz clock tick (TIMER_ID_CLOCK is the only timer on this window).
-            // Skip the invalidate when the displayed minute hasn't changed:
-            // the bar's clock format is `H:MM AM/PM`, so the visible pixels
-            // only differ once per minute. Without this guard each timer
-            // tick triggered a full bar repaint (~60× more GDI work than
-            // necessary, multiplied by every connected monitor).
+            // Skip the invalidate when the displayed clock text hasn't
+            // changed, which with the usual formats is all but once a
+            // minute. Without this guard each timer tick triggered a full
+            // bar repaint (~60× more GDI work than necessary, multiplied
+            // by every connected monitor).
             //
             // `WM_WTM_BAR_REFRESH` is the event-driven path and is left
             // unconditional so live state changes (workspace switch, focus
             // move, pause toggle) still repaint immediately.
-            // SAFETY: GetLocalTime takes no inputs and always succeeds.
-            let minute = unsafe { GetLocalTime() }.wMinute as i32;
+            let text = clock_text();
             let needs_paint = if let Some(bars) = BARS.get() {
                 let bars = bars.lock();
                 bars.values()
                     .find(|h| h.hwnd == hwnd.0 as isize)
-                    .map(|h| h.last_painted_minute.swap(minute, Ordering::Relaxed) != minute)
+                    .map(|h| {
+                        let mut last = h.last_clock.lock();
+                        let changed = *last != text;
+                        *last = text;
+                        changed
+                    })
                     // Unknown bar HWND — should never happen while a
                     // timer is firing on it, but be conservative and
                     // invalidate so the user never sees a stuck clock.
@@ -1620,17 +1627,7 @@ unsafe fn draw_bar(
     // to a zero-width slot at `rc.right - 10` so battery / network /
     // pause shift right to fill the freed space.
     let (clock_str, clock_left, clock_right) = if segments.clock {
-        // SAFETY: GetLocalTime takes no inputs and always succeeds.
-        let now = unsafe { GetLocalTime() };
-        // 12-hour clock with AM/PM. wHour is 0..=23 from GetLocalTime; convert
-        // to 12-hour form: 0 -> 12 AM, 1..=11 -> AM, 12 -> 12 PM, 13..=23 -> PM.
-        let (h12, suffix) = match now.wHour {
-            0 => (12, "AM"),
-            1..=11 => (now.wHour, "AM"),
-            12 => (12, "PM"),
-            _ => (now.wHour - 12, "PM"),
-        };
-        let s = format!("{}:{:02} {}", h12, now.wMinute, suffix);
+        let s = clock_text();
         let w = measure_text(hdc, &s);
         let right = rc.right - px(10);
         let left = right - w;
@@ -1987,6 +1984,35 @@ unsafe fn draw_centered_text(
             DT_CENTER | DT_VCENTER | DT_SINGLELINE | extra_flags,
         );
     }
+}
+
+/// The time now, as the taskbar shows it: in the user's short time format
+/// (Settings → Time & language → Language & region), e.g. `9:41 PM` or
+/// `21:41`. Read each time, so a change of format shows on the next tick.
+fn clock_text() -> String {
+    // SAFETY: GetLocalTime takes no inputs and always succeeds.
+    let now = unsafe { GetLocalTime() };
+    let mut format = [0u16; 80];
+    // SAFETY: a null locale name means the user's default locale; the
+    // buffer is a valid slice for the call.
+    let format_len =
+        unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_SSHORTTIME, Some(&mut format)) };
+    // Without the short format, fall back to the locale's long one minus
+    // the seconds.
+    let (format, flags) = if format_len > 0 {
+        (PCWSTR(format.as_ptr()), TIME_FORMAT_FLAGS(0))
+    } else {
+        (PCWSTR::null(), TIME_NOSECONDS)
+    };
+    let mut out = [0u16; 80];
+    // SAFETY: `now` outlives the call, `format` is null or NUL-terminated,
+    // and the output buffer is a valid slice.
+    let len = unsafe { GetTimeFormatEx(PCWSTR::null(), flags, Some(&now), format, Some(&mut out)) };
+    if len > 1 {
+        // `len` counts the terminating NUL.
+        return String::from_utf16_lossy(&out[..len as usize - 1]);
+    }
+    format!("{}:{:02}", now.wHour, now.wMinute)
 }
 
 fn measure_text(hdc: HDC, s: &str) -> i32 {
