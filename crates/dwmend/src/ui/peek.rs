@@ -62,7 +62,7 @@ use crossbeam_channel::{Sender, bounded};
 use dwmend_platform::{Direction, Rect as PRect};
 use parking_lot::Mutex;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Dwm::{
     DWM_THUMBNAIL_PROPERTIES, DWM_TNP_OPACITY, DWM_TNP_RECTDESTINATION, DWM_TNP_VISIBLE,
@@ -197,6 +197,7 @@ const WM_PEEK_REPAINT: u32 = WM_USER + 2;
 const WM_PEEK_DISMISS: u32 = WM_USER + 3;
 
 static LISTENER_TID: AtomicIsize = AtomicIsize::new(0);
+static OPEN: AtomicBool = AtomicBool::new(false);
 static OVERLAY: OnceLock<isize> = OnceLock::new();
 static CONFIG: OnceLock<Mutex<PeekConfig>> = OnceLock::new();
 
@@ -298,10 +299,12 @@ pub fn set_config(new_cfg: PeekConfig) {
     }
 }
 
-/// True iff the overlay is currently visible. Cheap; used by the
+/// True from [`open`] until [`dismiss`] or [`confirm`], even before the
+/// peek thread has drawn the overlay. The keys peek takes and the hidden
+/// focus border go with it, so they can't outlast it. Cheap; used by the
 /// command dispatcher to route focus_direction into peek navigation.
 pub fn is_open() -> bool {
-    SESSION.lock().is_some()
+    OPEN.load(Ordering::SeqCst)
 }
 
 /// Open the overlay on `monitor` with `groups`. No-op when the
@@ -328,6 +331,7 @@ pub fn open(monitor: PeekMonitor, groups: Vec<PeekGroup>, initial_focused: Optio
         groups,
         initial_focused,
     });
+    OPEN.store(true, Ordering::SeqCst);
     grab_keys(true);
     // Both are top-most; the border could end up above the overlay.
     dwmend_platform::focus_border::set_suppressed(true);
@@ -435,42 +439,43 @@ pub fn dismiss() -> Option<WindowId> {
         .lock()
         .as_ref()
         .and_then(|s| s.cells.get(s.highlight_idx).map(|c| c.window_id));
-    grab_keys(false);
+    close();
     dwmend_platform::focus_border::set_suppressed(false);
-    let tid = LISTENER_TID.load(Ordering::SeqCst) as u32;
-    if tid == 0 {
-        return last_pick;
-    }
-    // SAFETY: PostThreadMessageW with a valid TID.
-    unsafe {
-        let _ = PostThreadMessageW(tid, WM_PEEK_DISMISS, WPARAM(0), LPARAM(0));
-    }
     last_pick
 }
 
-/// Commit the current selection. Returns the `WindowId` the
-/// caller should focus, or `None` when peek wasn't open. The focus
+/// Commit the current selection. Returns the `WindowId` the caller
+/// should focus, or `None` when peek wasn't open or had nothing
+/// highlighted yet (it's closed either way). With a pick, the focus
 /// border stays hidden; the caller shows it again
 /// (`focus_border::set_suppressed(false)`) once the pick has focus, so
 /// it doesn't flash round the old window first.
 pub fn confirm() -> Option<WindowId> {
+    if !OPEN.load(Ordering::SeqCst) {
+        return None;
+    }
     let pick = SESSION
         .lock()
         .as_ref()
         .and_then(|s| s.cells.get(s.highlight_idx).map(|c| c.window_id));
-    if pick.is_some() {
-        // Issue dismiss as a side effect so the caller doesn't need
-        // to remember to clean up.
-        grab_keys(false);
-        let tid = LISTENER_TID.load(Ordering::SeqCst) as u32;
-        if tid != 0 {
-            // SAFETY: PostThreadMessageW with a valid TID.
-            unsafe {
-                let _ = PostThreadMessageW(tid, WM_PEEK_DISMISS, WPARAM(0), LPARAM(0));
-            }
-        }
+    close();
+    if pick.is_none() {
+        dwmend_platform::focus_border::set_suppressed(false);
     }
     pick
+}
+
+/// Mark peek closed, give the keys back and hide the overlay.
+fn close() {
+    OPEN.store(false, Ordering::SeqCst);
+    grab_keys(false);
+    let tid = LISTENER_TID.load(Ordering::SeqCst) as u32;
+    if tid != 0 {
+        // SAFETY: PostThreadMessageW with a valid TID.
+        unsafe {
+            let _ = PostThreadMessageW(tid, WM_PEEK_DISMISS, WPARAM(0), LPARAM(0));
+        }
+    }
 }
 
 /// Cooperative shutdown.
@@ -525,7 +530,6 @@ fn utf16(bytes: &[u8]) -> Vec<u16> {
 fn run_peek_thread(init_tx: Sender<std::result::Result<isize, String>>) {
     // SAFETY: GetCurrentThreadId is always safe.
     let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() } as isize;
-    LISTENER_TID.store(tid, Ordering::SeqCst);
 
     let class_name = utf16(b"DwmendPeekOverlay\0");
 
@@ -583,6 +587,9 @@ fn run_peek_thread(init_tx: Sender<std::result::Result<isize, String>>) {
         }
     };
 
+    // Published only once the overlay exists, so a failed start leaves
+    // peek disabled (`open` checks for a thread) rather than half-working.
+    LISTENER_TID.store(tid, Ordering::SeqCst);
     let _ = init_tx.send(Ok(hwnd.0 as isize));
     tracing::info!(tid, "peek thread started");
 
@@ -716,12 +723,18 @@ fn layout_grid(groups: &[usize], spec: GridSpec) -> Grid {
 }
 
 /// Handle WM_PEEK_OPEN: tear down any prior session, lay out cells,
-/// register DWM thumbnails, position + show the overlay.
+/// register DWM thumbnails, position + show the overlay. Always shows
+/// the latest request, which stays in `PENDING`, and only while peek is
+/// still open: messages can queue up as open, dismiss, open while a
+/// slow build runs, and each must leave the overlay matching
+/// [`is_open`].
 fn handle_open(hwnd: HWND) {
     // First dispose of any prior session.
     handle_dismiss(hwnd);
-
-    let pending = match PENDING.lock().take() {
+    if !OPEN.load(Ordering::SeqCst) {
+        return;
+    }
+    let pending = match PENDING.lock().clone() {
         Some(p) => p,
         None => return,
     };
@@ -1278,7 +1291,7 @@ mod tests {
     }
 
     #[test]
-    fn confirm_returns_highlighted_window() {
+    fn confirm_returns_the_highlighted_window_and_closes_peek() {
         *SESSION.lock() = Some(Session {
             cells: vec![Cell {
                 window_id: WindowId(42),
@@ -1291,29 +1304,18 @@ mod tests {
             highlight_idx: 0,
             dpi: 96,
         });
+        // Not open: nothing to confirm, even with a stale session.
+        assert_eq!(confirm(), None);
+
+        OPEN.store(true, Ordering::SeqCst);
+        assert!(is_open());
         // confirm() posts a thread message then returns the pick;
         // when LISTENER_TID is 0 (no live thread in unit tests) the
         // post is silently skipped, which is fine for this test.
-        let pick = confirm();
-        assert_eq!(pick, Some(WindowId(42)));
-        // Note: confirm() does NOT clear the session synchronously
-        // (the thread does that). For unit-test isolation we clear
-        // here.
-        *SESSION.lock() = None;
-    }
-
-    #[test]
-    fn is_open_tracks_session() {
+        assert_eq!(confirm(), Some(WindowId(42)));
         assert!(!is_open());
-        *SESSION.lock() = Some(Session {
-            cells: vec![],
-            labels: Vec::new(),
-            highlight_idx: 0,
-            dpi: 96,
-        });
-        assert!(is_open());
+        // The peek thread clears the session; there's none in tests.
         *SESSION.lock() = None;
-        assert!(!is_open());
     }
 
     #[test]
