@@ -25,12 +25,17 @@ pub fn handle(wm: &mut WindowManager, rules: &[Rule], event: WinEvent) -> bool {
     }
     if wm.paused {
         // While paused, still track foreground (so re-focus works post-resume)
-        // but skip everything structural; resuming rescans the desktop.
-        if let WinEvent::Foreground(h) = event {
-            wm.set_foreground(WindowId(h));
-            return true;
+        // and full-screen windows (so the bar keeps out of their way), but
+        // skip everything structural; resuming rescans the desktop.
+        match event {
+            WinEvent::Foreground(h) => {
+                wm.set_foreground(WindowId(h));
+                wm.check_fullscreen(WindowId(h));
+                return true;
+            }
+            WinEvent::LocationChanged(_) => return wm.watched_window_moved(),
+            _ => return false,
         }
-        return false;
     }
 
     match event {
@@ -113,6 +118,9 @@ pub fn handle(wm: &mut WindowManager, rules: &[Rule], event: WinEvent) -> bool {
                 admit(wm, rules, Window(h));
             }
             wm.set_foreground(id);
+            // Catch a window that went full screen while DWMend wasn't
+            // watching it, e.g. Alt+Tab back to a game.
+            wm.check_fullscreen(id);
             true
         }
         WinEvent::MoveSizeStart(_) => {
@@ -163,19 +171,13 @@ pub fn handle(wm: &mut WindowManager, rules: &[Rule], event: WinEvent) -> bool {
             // follows the restore admits it.)
             admit(wm, rules, Window(h))
         }
-        WinEvent::LocationChanged(h) => {
-            // Only the focused window's location changes reach here (see
-            // `winevent::watch_location`): it was maximised, snapped,
-            // dragged, or resized itself. Keep the border on it. A window
-            // being minimised or hidden is about to lose focus anyway.
-            let id = WindowId(h);
-            if wm.focused_window == Some(id)
-                && wm.windows.get(&id).is_some_and(|mw| !mw.hidden_by_us)
-                && !Window(h).is_minimized()
-            {
-                wm.refresh_focus_border();
-            }
-            false
+        WinEvent::LocationChanged(_) => {
+            // Only watched windows' location changes reach here (see
+            // `WindowManager::watched_windows`): the focused one was
+            // maximised, snapped, dragged or resized itself, or one went
+            // in or out of full screen. A full-screen change can alter
+            // what subscribers see.
+            wm.watched_window_moved()
         }
         WinEvent::NameChanged(h) => {
             // Refresh the cached title so logging and IPC stay accurate. The
@@ -199,6 +201,7 @@ pub fn handle(wm: &mut WindowManager, rules: &[Rule], event: WinEvent) -> bool {
 /// window being brought forward.
 fn window_returned(wm: &mut WindowManager, id: WindowId) {
     let _ = wm.soft_restore(id);
+    wm.check_fullscreen(id);
     let on_screen = wm
         .workspace_of_window(id)
         .and_then(|ws_id| wm.workspaces.get(&ws_id))

@@ -135,6 +135,7 @@ struct WindowView {
     class: String,
     exe: String,
     mode: &'static str,
+    fullscreen: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -312,6 +313,7 @@ fn workspaces_view(g: &WindowManager) -> Vec<WorkspaceView> {
                 crate::window::WindowMode::Tiled => "tiled",
                 crate::window::WindowMode::Floating => "floating",
             },
+            fullscreen: w.fullscreen != crate::window::Fullscreen::No,
         });
     }
     g.workspaces

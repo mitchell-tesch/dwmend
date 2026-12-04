@@ -186,7 +186,7 @@ Fix:
 - Add layout unit tests for the gap maths.
 - Files: [rect.rs](../crates/dwmend-layout/src/rect.rs), `BspTree::compute` in [bsp.rs](../crates/dwmend-layout/src/bsp.rs), [defer_pos.rs](../crates/dwmend-platform/src/defer_pos.rs), [dwm.rs](../crates/dwmend-platform/src/dwm.rs).
 
-**#13 Fullscreen awareness (M–L).** Today:
+**#13 Fullscreen awareness (M–L). Done.** Today:
 - The always-on-top bar and border draw over full-screen video, F11 browsers and slideshows.
 - A window that goes full screen is pulled back into its tile on the next retile.
 - Borderless games get tiled when they launch.
@@ -197,6 +197,15 @@ Fix:
 - Restore both when the window leaves full screen.
 - Add a `toggle_fullscreen` action.
 - Depends on D5. It needs the location events from N1.
+- **Done** (batch 3). **As built** (design agreed 2026-12-04):
+  - **Test:** `is_fullscreen_shape` in [window.rs (platform)](../crates/dwmend-platform/src/window.rs): no full `WS_CAPTION`, and the window rect contains the bounds of the monitor it's mostly on. Maximised windows keep their caption, so they never match. Unit-tested.
+  - **When:** at admit, on Foreground, when a window comes back (restore/re-show), after resuming from a pause, and on location changes. N1's watch became 8 slots (`WATCH_SLOTS`): the focused window plus every app-fullscreen one, so a video leaving full screen on the other monitor is noticed. Any `LocationChanged` re-checks all watched windows, so the one pending flag still coalesces.
+  - **Slot:** `ManagedWindow.fullscreen` is `No`, `App` or `Toggled`. The window stays in the BSP tree or float list; retile (and monocle) skips an `App` one and puts a `Toggled` one at its monitor's bounds. Nothing reflows; leaving full screen retiles it back into its slot.
+  - **Hiding:** the border hides while the focused window is full screen (`show_border_around`, now the one place the state module draws it). The bar on a monitor hides (new per-monitor `bar::set_fullscreen_monitors`) while that monitor's workspace has a full-screen window that's its most recently focused (`Workspace.last_focused`). So focusing another window on that workspace brings the bar back, and focus on the other monitor doesn't. The daemon loop recomputes this, and the watch list, at the top of each iteration.
+  - **`toggle_fullscreen`:** new action, unbound by default (Alt+Shift+F is Format Document in VS Code); the README suggests `"$mod+SHIFT+F"`. On an app-fullscreen window it fails with "leave it with the app's own key".
+  - **IPC:** new `fullscreen_changed {hwnd, fullscreen}` event, after `window_moved` in the diff order, also sent for a window managed while already full screen; `query state` windows gain `"fullscreen"`.
+  - **Scope:** managed windows only (decided). An ignored app going full screen still has the bar drawn over it.
+  - **Known limits:** a captionless popup in monocle on a monitor with no taskbar, no bar and no outer gaps covers its monitor, so it would count as full screen. Until #12, a toggled window's visible frame sits ~7 px inside the monitor edges on three sides (its invisible resize border).
 
 **#14 Auto-float windows that can't be resized (S).** Installers and wizards, which lack `WS_THICKFRAME`, get forced into tiles they can't fill. Default such windows to floating when they're admitted. Watch for apps with custom title bars that drop `WS_THICKFRAME` but still resize. Files: [filter.rs](../crates/dwmend/src/filter.rs), `admit` in [commands.rs](../crates/dwmend/src/commands.rs).
 

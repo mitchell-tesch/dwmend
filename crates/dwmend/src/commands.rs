@@ -23,6 +23,8 @@ pub enum Command {
     },
     ToggleFloat,
     ToggleMonocle,
+    /// Make the focused window cover its monitor, or put it back.
+    ToggleFullscreen,
     ToggleStack,
     /// Cycle the focused workspace through layout modes
     /// (Dwindle → Spiral → Dwindle…). Affects future inserts on the
@@ -114,6 +116,7 @@ pub fn dispatch(wm: &mut WindowManager, cmd: Command) -> Result<()> {
         Resize { dir, delta_px } => wm.resize_focused(dir, delta_px),
         ToggleFloat => wm.toggle_float(),
         ToggleMonocle => wm.toggle_monocle(),
+        ToggleFullscreen => wm.toggle_fullscreen(),
         ToggleStack => wm.toggle_stack(),
         ToggleLayoutMode => wm.toggle_layout_mode(),
         StackSwallow(d) => wm.stack_swallow(d),
@@ -322,6 +325,7 @@ pub fn resync_after_pause(wm: &mut WindowManager, rules: &[Rule]) {
         }
     }
     wm.refresh_floating_rects();
+    wm.recheck_fullscreen_all();
     match dwmend_platform::enumerate::enumerate_top_level() {
         Ok(all) => {
             for win in all {

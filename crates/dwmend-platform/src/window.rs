@@ -27,7 +27,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
     GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SW_HIDE,
     SW_RESTORE, SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindowAsync, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE,
+    WINDOW_STYLE, WM_CLOSE, WS_CAPTION,
 };
 use windows::core::PWSTR;
 
@@ -293,6 +293,21 @@ impl Window {
         dwm::is_cloaked_by_shell(self.hwnd())
     }
 
+    /// Whether the app has made this window full screen: see
+    /// [`is_fullscreen_shape`].
+    pub fn is_fullscreen(self) -> bool {
+        if self.is_minimized() {
+            return false;
+        }
+        let Ok(rect) = self.rect() else {
+            return false;
+        };
+        let Some((monitor, _)) = crate::monitor::rects_for(rect) else {
+            return false;
+        };
+        is_fullscreen_shape(self.style().0, rect, monitor)
+    }
+
     /// Cloaked for any reason; see [`dwm::is_cloaked`].
     pub fn is_cloaked(self) -> bool {
         dwm::is_cloaked(self.hwnd())
@@ -327,6 +342,18 @@ impl Window {
                 .map_err(|e| eyre!("PostMessage(WM_CLOSE) failed: {e}"))
         }
     }
+}
+
+/// A window with `style` and window rect `rect` is full screen when it has
+/// no title bar and covers the whole of `monitor` (the bounds of the monitor
+/// it's mostly on). A maximised window keeps its caption, so it never counts.
+pub fn is_fullscreen_shape(style: u32, rect: Rect, monitor: Rect) -> bool {
+    let has_caption = style & WS_CAPTION.0 == WS_CAPTION.0;
+    !has_caption
+        && rect.left() <= monitor.left()
+        && rect.top() <= monitor.top()
+        && rect.right() >= monitor.right()
+        && rect.bottom() >= monitor.bottom()
 }
 
 /// The current foreground window, or `None` if there is none (e.g. lock screen).
@@ -412,5 +439,38 @@ fn integrity_level(process: HANDLE) -> Option<u32> {
             return None;
         }
         Some(*GetSidSubAuthority(sid, u32::from(count) - 1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{WS_OVERLAPPEDWINDOW, WS_POPUP};
+
+    const MONITOR: Rect = Rect::new(3440, 247, 1920, 1200);
+
+    #[test]
+    fn a_captionless_window_covering_its_monitor_is_fullscreen() {
+        assert!(is_fullscreen_shape(WS_POPUP.0, MONITOR, MONITOR));
+        // Games often overshoot the monitor slightly.
+        let bigger = Rect::new(3439, 246, 1922, 1202);
+        assert!(is_fullscreen_shape(WS_POPUP.0, bigger, MONITOR));
+    }
+
+    #[test]
+    fn a_maximised_window_with_a_caption_is_not_fullscreen() {
+        // A maximised window's rect overhangs its monitor by the frame.
+        let maximised = Rect::new(3433, 240, 1934, 1214);
+        assert!(!is_fullscreen_shape(
+            WS_OVERLAPPEDWINDOW.0,
+            maximised,
+            MONITOR
+        ));
+    }
+
+    #[test]
+    fn a_captionless_window_short_of_the_monitor_is_not_fullscreen() {
+        let tile = Rect::new(3448, 283, 1904, 1156);
+        assert!(!is_fullscreen_shape(WS_POPUP.0, tile, MONITOR));
     }
 }

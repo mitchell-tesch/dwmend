@@ -13,11 +13,13 @@
 //! monitor topology, retile) lives in submodules — each adds its own
 //! `impl WindowManager` block:
 //! * [`commands`] — intra-workspace commands
+//! * [`fullscreen`] — full-screen windows, and the bar/border around them
 //! * [`workspaces`] — multi-workspace operations
 //! * [`monitors`] — monitor focus and `reconcile_monitors`
 //! * [`retile`] — layout application + shutdown helpers
 
 mod commands;
+mod fullscreen;
 mod monitors;
 mod retile;
 mod visibility;
@@ -25,7 +27,7 @@ mod workspaces;
 
 use crate::ids::{MonitorId, WindowId, WorkspaceId};
 use crate::monitor::Monitor;
-use crate::window::{ManagedWindow, WindowMode};
+use crate::window::{Fullscreen, ManagedWindow, WindowMode};
 use crate::workspace::Workspace;
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
@@ -183,10 +185,24 @@ impl WindowManager {
         if self.paused {
             return;
         }
-        if let Some(focused) = self.focused_window
-            && let Ok(r) = dwmend_platform::window::Window(focused.0).visual_rect()
-        {
-            dwmend_platform::focus_border::show_around(r);
+        if let Some(focused) = self.focused_window {
+            self.show_border_around(focused);
+        }
+    }
+
+    /// Put the focus border around `id`'s visible frame, or hide it if the
+    /// window is full screen (the border would cover its edges) or its
+    /// rect can't be read.
+    pub(super) fn show_border_around(&self, id: WindowId) {
+        let fullscreen = self
+            .windows
+            .get(&id)
+            .is_some_and(|mw| mw.fullscreen != Fullscreen::No);
+        // The *visual* bounds exclude the invisible DWM shadow / resize
+        // margins, so the frame is symmetric on all sides.
+        match dwmend_platform::window::Window(id.0).visual_rect() {
+            Ok(r) if !fullscreen => dwmend_platform::focus_border::show_around(r),
+            _ => dwmend_platform::focus_border::hide(),
         }
     }
 
@@ -209,14 +225,8 @@ impl WindowManager {
         if prev == new_focus {
             return;
         }
-        // Position the overlay around the new focused window's *visual*
-        // bounds (excluding the invisible DWM shadow / resize margins, so
-        // the frame is symmetric on all sides).
         match new_focus {
-            Some(id) => match dwmend_platform::window::Window(id.0).visual_rect() {
-                Ok(r) => dwmend_platform::focus_border::show_around(r),
-                Err(_) => dwmend_platform::focus_border::hide(),
-            },
+            Some(id) => self.show_border_around(id),
             None => {
                 dwmend_platform::focus_border::hide();
                 // Nothing managed should be focused now — move OS
@@ -412,6 +422,13 @@ impl WindowManager {
                 pending_echoes: VecDeque::new(),
                 admitted_at: Instant::now(),
                 rule_matched: new.rule_matched,
+                // A borderless game or a player that opens full screen keeps
+                // its size; it still gets a slot for when it leaves.
+                fullscreen: if win.is_fullscreen() {
+                    Fullscreen::App
+                } else {
+                    Fullscreen::No
+                },
             },
         );
 

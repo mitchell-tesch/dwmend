@@ -35,7 +35,7 @@ use color_eyre::eyre::eyre;
 use crossbeam_channel::{Sender, bounded};
 use dwmend_platform::Rect;
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
@@ -241,6 +241,8 @@ static LISTENER_TID: AtomicIsize = AtomicIsize::new(0);
 /// Whether bars should be on screen. False after `bar_enabled = false` is
 /// hot-reloaded; bar HWNDs stay alive (hidden) so re-enabling is instant.
 static VISIBLE: AtomicBool = AtomicBool::new(true);
+/// Monitors whose bar is hidden because a full-screen window covers them.
+static FULLSCREEN_MONITORS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// Pending spec list for the next WM_WTM_BAR_SYNC. The host writes,
 /// the bar thread consumes.
 static PENDING_SYNC: Mutex<Option<Vec<BarSpec>>> = Mutex::new(None);
@@ -523,6 +525,24 @@ pub fn set_visible(visible: bool) {
     if VISIBLE.swap(visible, Ordering::SeqCst) == visible {
         return;
     }
+    post_visibility_change();
+}
+
+/// Hide the bars on these monitors (stable ids), which are showing a
+/// full-screen window, and show the rest again.
+pub fn set_fullscreen_monitors(monitor_ids: BTreeSet<String>) {
+    {
+        let mut current = FULLSCREEN_MONITORS.lock();
+        if *current == monitor_ids {
+            return;
+        }
+        tracing::debug!(?monitor_ids, "bars hidden for full-screen windows");
+        *current = monitor_ids;
+    }
+    post_visibility_change();
+}
+
+fn post_visibility_change() {
     let tid = LISTENER_TID.load(Ordering::SeqCst) as u32;
     if tid == 0 {
         return;
@@ -811,7 +831,7 @@ fn create_bar_hwnd(
         },
     );
     // SAFETY: HWND from our own CreateWindow.
-    if VISIBLE.load(Ordering::SeqCst) {
+    if is_shown(&spec.monitor_id) {
         let _ = unsafe { ShowWindow(hwnd, SW_SHOWNOACTIVATE) };
     }
     // 1 Hz clock tick; auto-killed by DestroyWindow.
@@ -860,10 +880,11 @@ fn sync_bars_on_thread(
             // SWP_SHOWWINDOW is defensive: if the OS hid the bar during
             // the topology change (it sometimes does for off-screen
             // top-most windows), show it again — unless bars are switched
-            // off. SWP_NOACTIVATE preserves focus. HWND_TOPMOST keeps the
+            // off or a full-screen window has it hidden. SWP_NOACTIVATE
+            // preserves focus. HWND_TOPMOST keeps the
             // bar above app windows even if the OS dropped its topmost flag
             // during the transition.
-            let show = if VISIBLE.load(Ordering::SeqCst) {
+            let show = if is_shown(&spec.monitor_id) {
                 SWP_SHOWWINDOW.0
             } else {
                 0
@@ -953,19 +974,26 @@ fn resize_bars_on_thread(height: i32) {
     }
 }
 
-/// Show or hide every bar HWND to match `VISIBLE`. Runs on the bar thread
-/// in response to `WM_WTM_BAR_VISIBILITY` posted by [`set_visible`].
+/// Show or hide every bar HWND to match `VISIBLE` and the monitors hidden
+/// for a full-screen window. Runs on the bar thread in response to
+/// `WM_WTM_BAR_VISIBILITY` posted by [`set_visible`] or
+/// [`set_fullscreen_monitors`].
 fn apply_visibility_on_thread() {
     let Some(bars) = BARS.get() else { return };
-    let cmd = if VISIBLE.load(Ordering::SeqCst) {
-        SW_SHOWNOACTIVATE
-    } else {
-        SW_HIDE
-    };
-    for handle in bars.lock().values() {
+    for (monitor_id, handle) in bars.lock().iter() {
+        let cmd = if is_shown(monitor_id) {
+            SW_SHOWNOACTIVATE
+        } else {
+            SW_HIDE
+        };
         // SAFETY: hwnd is from our own CreateWindow.
         let _ = unsafe { ShowWindow(HWND(handle.hwnd as *mut _), cmd) };
     }
+}
+
+/// Whether the bar on `monitor_id` should be on screen.
+fn is_shown(monitor_id: &str) -> bool {
+    VISIBLE.load(Ordering::SeqCst) && !FULLSCREEN_MONITORS.lock().contains(monitor_id)
 }
 
 unsafe extern "system" fn wnd_proc(

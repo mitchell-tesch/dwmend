@@ -12,7 +12,7 @@
 
 use crate::ipc::{MonitorView, monitors_view};
 use crate::state::WindowManager;
-use crate::window::WindowMode;
+use crate::window::{Fullscreen, WindowMode};
 use crossbeam_channel::{Receiver, Sender, TrySendError, bounded};
 use parking_lot::Mutex;
 use serde::Serialize;
@@ -44,6 +44,13 @@ pub enum Event {
         workspace: u32,
         previous: u32,
     },
+    /// A window went full screen or left it (the app did, or
+    /// `toggle_fullscreen`). Also sent for a window managed while already
+    /// full screen.
+    FullscreenChanged {
+        hwnd: isize,
+        fullscreen: bool,
+    },
     WorkspaceChanged {
         monitor_id: String,
         workspace: u32,
@@ -73,13 +80,14 @@ pub enum Event {
 }
 
 /// Every event name, as used in a subscribe filter.
-pub const EVENT_NAMES: [&str; 9] = [
+pub const EVENT_NAMES: [&str; 10] = [
     "focus_changed",
     "title_changed",
     "workspace_changed",
     "window_managed",
     "window_unmanaged",
     "window_moved",
+    "fullscreen_changed",
     "pause_changed",
     "monitors_changed",
     "config_reloaded",
@@ -92,6 +100,7 @@ impl Event {
             Event::WindowUnmanaged { .. } => "window_unmanaged",
             Event::WindowManaged { .. } => "window_managed",
             Event::WindowMoved { .. } => "window_moved",
+            Event::FullscreenChanged { .. } => "fullscreen_changed",
             Event::WorkspaceChanged { .. } => "workspace_changed",
             Event::FocusChanged { .. } => "focus_changed",
             Event::TitleChanged { .. } => "title_changed",
@@ -119,6 +128,7 @@ struct WindowSnap {
     class: String,
     exe: String,
     mode: &'static str,
+    fullscreen: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]
@@ -142,6 +152,7 @@ impl Snapshot {
                     class: w.class.clone(),
                     exe: w.exe_name.clone(),
                     mode: mode_name(w.mode),
+                    fullscreen: w.fullscreen != Fullscreen::No,
                 };
                 (w.id.0, snap)
             })
@@ -168,7 +179,7 @@ impl Snapshot {
     }
 
     /// The events that turn `self` into `next`, in a fixed order: monitors,
-    /// unmanaged, managed, moved, workspace, focus, title, pause.
+    /// unmanaged, managed, moved, fullscreen, workspace, focus, title, pause.
     pub fn diff(&self, next: &Snapshot) -> Vec<Event> {
         let mut events = Vec::new();
 
@@ -201,25 +212,40 @@ impl Snapshot {
         let mut current: Vec<(&isize, &WindowSnap)> = next.windows.iter().collect();
         current.sort_by_key(|(hwnd, _)| **hwnd);
         let mut moved = Vec::new();
+        let mut fullscreen = Vec::new();
         for (&hwnd, w) in current {
-            match self.windows.get(&hwnd) {
-                None => events.push(Event::WindowManaged {
+            let was_fullscreen = match self.windows.get(&hwnd) {
+                None => {
+                    events.push(Event::WindowManaged {
+                        hwnd,
+                        title: w.title.clone(),
+                        class: w.class.clone(),
+                        exe: w.exe.clone(),
+                        workspace: w.workspace,
+                        mode: w.mode,
+                    });
+                    false
+                }
+                Some(old) => {
+                    if old.workspace != w.workspace {
+                        moved.push(Event::WindowMoved {
+                            hwnd,
+                            workspace: w.workspace,
+                            previous: old.workspace,
+                        });
+                    }
+                    old.fullscreen
+                }
+            };
+            if was_fullscreen != w.fullscreen {
+                fullscreen.push(Event::FullscreenChanged {
                     hwnd,
-                    title: w.title.clone(),
-                    class: w.class.clone(),
-                    exe: w.exe.clone(),
-                    workspace: w.workspace,
-                    mode: w.mode,
-                }),
-                Some(old) if old.workspace != w.workspace => moved.push(Event::WindowMoved {
-                    hwnd,
-                    workspace: w.workspace,
-                    previous: old.workspace,
-                }),
-                Some(_) => {}
+                    fullscreen: w.fullscreen,
+                });
             }
         }
         events.extend(moved);
+        events.extend(fullscreen);
 
         for (monitor_id, &workspace) in &next.shown {
             if let Some(&previous) = self.shown.get(monitor_id)
@@ -386,6 +412,7 @@ mod tests {
             class: "Class".to_string(),
             exe: "app.exe".to_string(),
             mode: "tiled",
+            fullscreen: false,
         }
     }
 
@@ -456,6 +483,32 @@ mod tests {
     }
 
     #[test]
+    fn fullscreen_changes_follow_moves() {
+        let mut video = window(1, "Video");
+        video.fullscreen = true;
+        let before = snapshot(1, &[(10, window(1, "A")), (11, window(1, "Game"))], None);
+        let after = snapshot(
+            1,
+            &[(10, window(2, "A")), (11, window(1, "Game")), (12, video)],
+            None,
+        );
+        let mut game_left = before.clone();
+        game_left.windows.get_mut(&11).unwrap().fullscreen = true;
+        let events = json(&before.diff(&after));
+        assert_eq!(
+            events[1..],
+            [
+                r#"{"event":"window_moved","hwnd":10,"workspace":2,"previous":1}"#,
+                r#"{"event":"fullscreen_changed","hwnd":12,"fullscreen":true}"#,
+            ]
+        );
+        assert_eq!(
+            json(&game_left.diff(&before)),
+            [r#"{"event":"fullscreen_changed","hwnd":11,"fullscreen":false}"#]
+        );
+    }
+
+    #[test]
     fn a_focused_title_change_is_its_own_event() {
         let before = snapshot(1, &[(10, window(1, "Old")), (11, window(1, "X"))], Some(10));
         let after = snapshot(1, &[(10, window(1, "New")), (11, window(1, "Y"))], Some(10));
@@ -511,6 +564,10 @@ mod tests {
                 previous: 0,
             },
             Event::PauseChanged { paused: false },
+            Event::FullscreenChanged {
+                hwnd: 0,
+                fullscreen: true,
+            },
             Event::ConfigReloaded { warnings: vec![] },
             Event::TitleChanged {
                 hwnd: 0,

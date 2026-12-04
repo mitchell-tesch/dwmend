@@ -50,7 +50,7 @@ pub enum WinEvent {
     Minimized(isize),
     /// Window restored from minimized state.
     Restored(isize),
-    /// The watched window's position or size changed (see [`watch_location`]).
+    /// A watched window's position or size changed (see [`watch_location`]).
     LocationChanged(isize),
     /// Window title changed — useful for refreshing rule matches.
     NameChanged(isize),
@@ -73,9 +73,13 @@ static HOOK: AtomicIsize = AtomicIsize::new(0);
 /// daemon's supervisor tick to detect silent thread death.
 static LISTENER_ALIVE: AtomicBool = AtomicBool::new(false);
 
-/// The one window whose location changes are forwarded (the focused one),
-/// or 0 for none. Every other window's location changes are dropped.
-static WATCHED: AtomicIsize = AtomicIsize::new(0);
+/// The windows whose location changes are forwarded (the focused one and
+/// any full-screen ones), 0 in unused slots. Every other window's location
+/// changes are dropped.
+static WATCHED: [AtomicIsize; WATCH_SLOTS] = [const { AtomicIsize::new(0) }; WATCH_SLOTS];
+
+/// How many windows [`watch_location`] can follow at once.
+pub const WATCH_SLOTS: usize = 8;
 
 /// Set while a `LocationChanged` is waiting in the channel, so a drag queues
 /// at most one; the daemon reads the window's rect after clearing it.
@@ -102,9 +106,12 @@ pub fn is_alive() -> bool {
     LISTENER_ALIVE.load(Ordering::SeqCst)
 }
 
-/// Forward location changes for `hwnd` only (`None`: for no window).
-pub fn watch_location(hwnd: Option<isize>) {
-    WATCHED.store(hwnd.unwrap_or(0), Ordering::SeqCst);
+/// Forward location changes for these windows only (the first
+/// [`WATCH_SLOTS`] of them); an empty slice stops them all.
+pub fn watch_location(hwnds: &[isize]) {
+    for (i, slot) in WATCHED.iter().enumerate() {
+        slot.store(hwnds.get(i).copied().unwrap_or(0), Ordering::SeqCst);
+    }
 }
 
 /// Call when taking a [`WinEvent::LocationChanged`] off the channel, before
@@ -277,10 +284,13 @@ unsafe extern "system" fn hook_callback(
         EVENT_SYSTEM_MINIMIZESTART => WinEvent::Minimized(hwnd_isize),
         EVENT_SYSTEM_MINIMIZEEND => WinEvent::Restored(hwnd_isize),
         // Location changes fire on every pixel of a drag and for animations
-        // all over the desktop, so only the watched (focused) window's get
-        // through, and at most one at a time waits in the channel.
+        // all over the desktop, so only the watched windows' get through,
+        // and at most one at a time waits in the channel (the daemon then
+        // re-reads every watched window).
         EVENT_OBJECT_LOCATIONCHANGE => {
-            if hwnd_isize != WATCHED.load(Ordering::Relaxed)
+            if !WATCHED
+                .iter()
+                .any(|w| w.load(Ordering::Relaxed) == hwnd_isize)
                 || LOCATION_PENDING.swap(true, Ordering::SeqCst)
             {
                 return;

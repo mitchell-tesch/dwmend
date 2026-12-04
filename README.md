@@ -20,6 +20,7 @@ A lightweight (and opinionated) tiling window manager for Windows 11, inspired b
 - **Global workspace pool** — 10 named workspaces; `Alt+#` (where # is the workspace number) brings a workspace to the focused monitor (swapping it from whichever monitor was showing it). `Alt+Shift+N` moves the focused window *and* follows focus to the target workspace. When an app brings forward a window on another workspace (you click a link and your browser lives on workspace 3, or you restore a minimised window from the taskbar), DWMend switches you to it, or moves it to you with `[general] on_hidden_window_activated = "move_here"`.
 - **Status bar** — thin GDI bar on each monitor showing workspace pills (active / visible-elsewhere / occupied / empty), the focused window title centred on the bar and a clock / battery / network indicators on the right. **Click a pill to switch that monitor's workspace.** Colours, height, and per-segment toggles are configurable under `[bar]`.
 - **Active tile focus border** — thick configurable-colour overlay frame around the focused window. It follows the window when it's maximised, snapped (Win+Arrow), dragged, or resizes itself, and stays on the window's monitor.
+- **Full-screen aware** — when an app goes full screen (an F11 browser, a full-screen video, a borderless game), DWMend leaves its size alone, and the bar and focus border get out of the way on that monitor until it leaves full screen or you focus another window there. Its tile is kept for when it comes back. The `toggle_fullscreen` action makes any window cover its monitor.
 - **Stack containers** — group multiple windows into one tile. `Alt+G` is smart: with two tiles side-by-side it merges them into a stack on the first press; with a single tile it converts it to a 1-member stack so subsequent windows pile in. `Alt+[` / `Alt+]` cycle through. `Alt+Shift+G` pops the focused member back out into its own tile. The bar shows a `[2/3]` indicator next to the focused title when applicable.
 - **Floating window keyboard control** — `Alt+Shift+H/J/K/L` translates the focused float by 32 px; `Alt+Ctrl+H/J/K/L` resizes the matching edge by 32 px. Floats also stay wherever you drag them with the mouse, including onto another monitor.
 - **Window rules** — match by `exe` / `class` / `title` regex; actions are `ignore`, `float` (floats at the app's own size), `tile`, `manage` (tile windows DWMend normally skips, such as owned or tool windows), or `workspace = N` to pin matching apps to a specific workspace at launch (without stealing the user's focus). Rules also re-check apps that set their title a moment after opening.
@@ -167,6 +168,8 @@ The `toggle_layout` action (Dwindle ↔ Spiral on the focused workspace) ships u
 
 `send_to_workspace N` also ships unbound. It moves the focused window to workspace N without following it, so you stay where you are. For example, `"$mod+CTRL+1" = "send_to_workspace 1"`; it also works from scripts as `dwmendc cmd "send_to_workspace 3"`.
 
+`toggle_fullscreen` ships unbound too (`Alt+Shift+F` is a common app shortcut, such as Format Document in VS Code); bind it with, say, `"$mod+SHIFT+F" = "toggle_fullscreen"`. It makes the focused window cover its whole monitor, title bar and all, with the bar and border hidden there; again puts it back in its tile. A window the app itself made full screen has to leave it the app's way (F11, Esc), so `toggle_fullscreen` reports an error for it.
+
 If any binding fails to register (because another app already claimed it),
 **DWMend** shows a warning naming it, at startup and after a keybinding
 reload, and logs it. That binding does nothing until the other app lets go
@@ -193,6 +196,7 @@ Events are flat JSON objects tagged by `"event"`:
 {"event":"window_managed","hwnd":132456,"title":"...","class":"...","exe":"...","workspace":1,"mode":"tiled"}
 {"event":"window_unmanaged","hwnd":132456}
 {"event":"window_moved","hwnd":132456,"workspace":3,"previous":1}
+{"event":"fullscreen_changed","hwnd":132456,"fullscreen":true}
 {"event":"pause_changed","paused":true}
 {"event":"monitors_changed","monitors":[...]}
 {"event":"config_reloaded","warnings":[...]}
@@ -200,6 +204,7 @@ Events are flat JSON objects tagged by `"event"`:
 
 - **`focus_changed`** fires when the focused window, workspace or monitor changes. Its window fields are `null` when the focused workspace is empty.
 - **`title_changed`** is for the focused window only.
+- **`fullscreen_changed`** fires when a window goes full screen or leaves it, whether the app did it or `toggle_fullscreen`, and when a window that's already full screen is managed. `query state` also gives each window a `"fullscreen"` flag.
 - **`monitors_changed`** carries the same objects as `query monitors`.
 - **Coalescing:** events describe the net change since the last update, so a quick burst of changes may arrive as one event.
 - **Slow subscribers:** one that stops reading is disconnected once 256 events are waiting. Resubscribe, and use `query state` to catch up.

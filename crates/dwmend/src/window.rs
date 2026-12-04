@@ -33,6 +33,21 @@ pub struct ManagedWindow {
     pub admitted_at: Instant,
     /// A `[[rules]]` entry has already matched this window.
     pub rule_matched: bool,
+    /// Whether the window is full screen, and who made it so.
+    pub fullscreen: Fullscreen,
+}
+
+/// A full-screen window keeps its tile or float slot, but the layout doesn't
+/// position it, and the bar and focus border get out of its way.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Fullscreen {
+    #[default]
+    No,
+    /// The app made it full screen (F11, a video, a borderless game).
+    /// DWMend leaves its geometry alone until the app ends it.
+    App,
+    /// `toggle_fullscreen` made it cover its monitor.
+    Toggled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -155,6 +170,7 @@ mod tests {
             pending_echoes: VecDeque::new(),
             admitted_at: Instant::now(),
             rule_matched: false,
+            fullscreen: Fullscreen::No,
         }
     }
 

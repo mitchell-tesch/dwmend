@@ -378,6 +378,7 @@ pub fn parse_action(s: &str) -> Result<Command> {
         }
         "toggle_float" => Ok(Command::ToggleFloat),
         "toggle_monocle" => Ok(Command::ToggleMonocle),
+        "toggle_fullscreen" => Ok(Command::ToggleFullscreen),
         "toggle_stack" => Ok(Command::ToggleStack),
         "toggle_layout" => Ok(Command::ToggleLayoutMode),
         "stack_swallow" => {
@@ -565,6 +566,10 @@ mod tests {
         assert!(matches!(
             parse_action("toggle_monocle").unwrap(),
             Command::ToggleMonocle
+        ));
+        assert!(matches!(
+            parse_action("toggle_fullscreen").unwrap(),
+            Command::ToggleFullscreen
         ));
         assert!(matches!(
             parse_action("close").unwrap(),

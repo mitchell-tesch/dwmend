@@ -36,6 +36,10 @@ pub struct Workspace {
     /// can route the workspace back to its original monitor.
     pub last_seen_monitor: Option<String>,
     pub monocle: bool,
+    /// The window on this workspace that most recently had focus. A
+    /// full-screen window hides the bar only while it's this window, i.e.
+    /// while nothing else on the workspace has been brought above it.
+    pub last_focused: Option<WindowId>,
 }
 
 impl Workspace {
@@ -47,6 +51,7 @@ impl Workspace {
             active_monitor: None,
             last_seen_monitor: None,
             monocle: false,
+            last_focused: None,
         }
     }
 

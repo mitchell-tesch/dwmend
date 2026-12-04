@@ -351,12 +351,15 @@ pub fn run_daemon() -> Result<()> {
     // How far the hotkeys and window layout have caught up with pausing.
     let mut pause_sync = PauseSync::default();
     loop {
-        // Point the location-change filter at whatever is focused now, so
-        // the border follows it (none while paused: the border is hidden).
+        // Bring the bars and the location-change filter in line with
+        // whatever this iteration's event or command changed: the border
+        // follows the focused window, full-screen windows are watched for
+        // leaving full screen, and bars hide behind them.
         {
-            let wm = wm.lock();
-            let watched = wm.focused_window.filter(|_| !wm.paused);
-            dwmend_platform::winevent::watch_location(watched.map(|w| w.0));
+            let mut wm = wm.lock();
+            wm.note_focus();
+            ui::bar::set_fullscreen_monitors(wm.fullscreen_monitors());
+            dwmend_platform::winevent::watch_location(&wm.watched_windows());
         }
         // A command received this iteration, and the IPC client to answer.
         let mut pending: Option<(Command, Option<ipc::IpcCommand>)> = None;

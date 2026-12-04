@@ -155,6 +155,11 @@ highlight     = ""
 #   focus_monitor  <left|right|up|down>
 #   toggle_float
 #   toggle_monocle
+#   toggle_fullscreen        (focused window covers its whole monitor, with
+#                              the bar and border hidden there; again puts it
+#                              back. Unbound by default. Windows an app makes
+#                              full screen itself, e.g. with F11, are noticed
+#                              without it.)
 #   toggle_stack             (smart: merges focused tile with its BSP sibling
 #                              if the sibling is a Leaf or Stack; falls back
 #                              to a 1-member stack when the sibling is a

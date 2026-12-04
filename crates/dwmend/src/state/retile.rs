@@ -4,6 +4,7 @@
 
 use super::WindowManager;
 use crate::ids::{WindowId, WorkspaceId};
+use crate::window::Fullscreen;
 use color_eyre::Result;
 use dwmend_platform::defer_pos;
 use dwmend_platform::{HWND, Rect};
@@ -47,6 +48,22 @@ impl WindowManager {
             let Some(ws) = self.workspaces.get(&ws_id) else {
                 return Ok(());
             };
+            // Full-screen windows keep their slot but aren't moved into it:
+            // an app's full-screen window keeps the geometry the app gave
+            // it, and a toggled one covers its whole monitor.
+            let monitor_bounds = ws
+                .active_monitor
+                .as_ref()
+                .and_then(|mid| self.monitors.get(mid))
+                .map(|m| m.info.bounds);
+            let place = |id: WindowId, rect: Rect| -> Option<(HWND, Rect)> {
+                let hwnd = dwmend_platform::window::Window(id.0).hwnd();
+                match self.windows.get(&id).map(|mw| mw.fullscreen) {
+                    Some(Fullscreen::App) => None,
+                    Some(Fullscreen::Toggled) => monitor_bounds.map(|b| (hwnd, b)),
+                    _ => Some((hwnd, rect)),
+                }
+            };
             let (mut moves, mut visible_ids, hidden_in_stacks) = if ws.monocle {
                 // Monocle mode: every tiled window gets the full area. The
                 // focused window's Z-order keeps it visually on top; we do
@@ -54,14 +71,14 @@ impl WindowManager {
                 let tiled = ws.tree.windows();
                 let moves: Vec<(HWND, Rect)> = tiled
                     .iter()
-                    .map(|id| (dwmend_platform::window::Window(id.0).hwnd(), work_area))
+                    .filter_map(|id| place(*id, work_area))
                     .collect();
                 (moves, tiled, Vec::new())
             } else {
                 let positions = ws.tree.compute(work_area, self.gaps.inner);
                 let moves: Vec<(HWND, Rect)> = positions
                     .iter()
-                    .map(|(id, r)| (dwmend_platform::window::Window(id.0).hwnd(), *r))
+                    .filter_map(|(id, r)| place(*id, *r))
                     .collect();
                 let visible_ids: Vec<WindowId> = positions.iter().map(|(id, _)| *id).collect();
                 (moves, visible_ids, ws.tree.hidden_in_stacks())
@@ -72,10 +89,7 @@ impl WindowManager {
             // promote-orphan). Clamp each one into the current work area so a
             // re-homed window stays visible instead of stretching off-screen.
             for (id, rect) in &ws.floating {
-                moves.push((
-                    dwmend_platform::window::Window(id.0).hwnd(),
-                    rect.clamp_inside(work_area),
-                ));
+                moves.extend(place(*id, rect.clamp_inside(work_area)));
                 visible_ids.push(*id);
             }
             RetilePlan {
@@ -113,17 +127,14 @@ impl WindowManager {
         }
 
         // Refresh the focus overlay so the thick border follows the new
-        // geometry. We re-query the *visual* rect via
-        // DWMWA_EXTENDED_FRAME_BOUNDS rather than reusing the layout rect
-        // we just applied: `SetWindowPos` sizes the full HWND rect, but
-        // the visual frame the user sees is inset by the invisible DWM
-        // shadow / resize margins (~7 px on three sides).
+        // geometry (or stays hidden for a full-screen window).
         if let Some(focused) = self.focused_window
-            && let Some(mw) = self.windows.get(&focused)
-            && mw.workspace == ws_id
-            && let Ok(r) = dwmend_platform::window::Window(focused.0).visual_rect()
+            && self
+                .windows
+                .get(&focused)
+                .is_some_and(|mw| mw.workspace == ws_id)
         {
-            dwmend_platform::focus_border::show_around(r);
+            self.show_border_around(focused);
         }
         Ok(())
     }
