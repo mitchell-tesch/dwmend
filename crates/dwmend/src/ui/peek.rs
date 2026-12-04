@@ -140,16 +140,22 @@ pub struct PeekSource {
 #[derive(Debug, Clone, Copy)]
 pub struct PeekMonitor {
     pub bounds: PRect,
+    /// The monitor's DPI; the overlay is sized for it.
+    pub dpi: u32,
 }
 
 // ---- shared state ----------------------------------------------------------
 
+// Sizes at 100 % scaling, scaled for the monitor peek opens on.
 const HIGHLIGHT_THICKNESS: i32 = 3;
 const CELL_GAP: i32 = 12;
 const TITLE_BAND_H: i32 = 22;
 const FOOTER_BAND_H: i32 = 18;
 const OUTER_PAD: i32 = 16;
 const OVERLAY_RADIUS: i32 = 12;
+/// Space between a cell and its title, and below the footer.
+const BAND_SPACING: i32 = 4;
+const FONT_PX: i32 = 14;
 
 /// Custom thread message: open or update the peek session. The host
 /// pushes the new [`Session`] descriptor into [`PENDING`] and posts
@@ -173,9 +179,9 @@ static SESSION: Mutex<Option<Session>> = Mutex::new(None);
 /// Replaces any prior pending request on coalescing.
 static PENDING: Mutex<Option<PendingOpen>> = Mutex::new(None);
 
-/// Cached shared font for title rendering. Created lazily on first
-/// paint and freed in [`stop`]. `0` means "not yet loaded".
-static FONT_HANDLE: AtomicIsize = AtomicIsize::new(0);
+/// Cached fonts for title rendering, one per DPI in use. Created lazily
+/// on paint and freed when the thread exits.
+static FONTS: Mutex<Vec<(u32, isize)>> = Mutex::new(Vec::new());
 
 #[derive(Debug, Clone)]
 struct PendingOpen {
@@ -190,6 +196,8 @@ struct Session {
     cells: Vec<Cell>,
     /// 0..cells.len(); valid as long as cells is non-empty.
     highlight_idx: usize,
+    /// DPI of the monitor the overlay is on.
+    dpi: u32,
 }
 
 #[derive(Debug)]
@@ -479,10 +487,10 @@ fn run_peek_thread(init_tx: Sender<std::result::Result<isize, String>>) {
     handle_dismiss(hwnd);
     // SAFETY: hwnd from our own CreateWindow.
     let _ = unsafe { DestroyWindow(hwnd) };
-    let f = FONT_HANDLE.swap(0, Ordering::SeqCst);
-    if f != 0 {
+    let f = std::mem::take(&mut *FONTS.lock());
+    for (_, font) in f {
         // SAFETY: font handle from CreateFontW; not double-freed.
-        let _ = unsafe { DeleteObject(HGDIOBJ(f as *mut _)) };
+        let _ = unsafe { DeleteObject(HGDIOBJ(font as *mut _)) };
     }
     LISTENER_TID.store(0, Ordering::SeqCst);
     tracing::info!("peek thread exited");
@@ -500,40 +508,44 @@ fn handle_open(hwnd: HWND) {
     };
     let cfg = config_snapshot();
     let bounds = pending.monitor.bounds;
+    let dpi = pending.monitor.dpi;
+    let px = |v: i32| dwmend_platform::dpi::scale(v, dpi);
+    let (outer_pad, cell_gap) = (px(OUTER_PAD), px(CELL_GAP));
 
     // Compute overlay geometry: width_ratio of monitor width,
     // height that fits one row of cells + title band + footer + pad.
     let overlay_w = ((bounds.w as f32) * cfg.width_ratio.clamp(0.3, 1.0)).round() as i32;
     let n = pending.sources.len() as i32;
-    let usable_w = overlay_w - 2 * OUTER_PAD;
+    let usable_w = overlay_w - 2 * outer_pad;
+    let (cell_min_w, cell_max_w) = (px(cfg.cell_min_w), px(cfg.cell_max_w));
     // Ideal cell width: usable_w spread across N cells with gaps.
     let ideal_cell_w = if n == 0 {
-        cfg.cell_min_w
+        cell_min_w
     } else {
-        (usable_w - (n - 1) * CELL_GAP) / n
+        (usable_w - (n - 1) * cell_gap) / n
     };
-    let cell_w = ideal_cell_w.clamp(cfg.cell_min_w, cfg.cell_max_w);
+    let cell_w = ideal_cell_w.clamp(cell_min_w, cell_max_w);
     let cell_h = (cell_w as f32 / cfg.cell_aspect.max(0.5)).round() as i32;
-    let title_h = if cfg.show_titles { TITLE_BAND_H } else { 0 };
+    let title_h = if cfg.show_titles { px(TITLE_BAND_H) } else { 0 };
 
-    let overlay_h = OUTER_PAD + cell_h + title_h + FOOTER_BAND_H + OUTER_PAD;
+    let overlay_h = outer_pad + cell_h + title_h + px(FOOTER_BAND_H) + outer_pad;
     // Centre over monitor bounds.
     let overlay_x = bounds.x + (bounds.w - overlay_w) / 2;
     let overlay_y = bounds.y + (bounds.h - overlay_h) / 2;
 
-    // Lay out cells left-to-right starting at OUTER_PAD,OUTER_PAD.
+    // Lay out cells left-to-right starting at the outer padding.
     // If the row would overflow `usable_w`, it still gets laid out
     // sequentially — the user sees the first N that fit and can
     // cycle to the rest. Cycling re-paints the highlight; the cell
     // index stays in display order.
     let mut cells: Vec<Cell> = Vec::with_capacity(pending.sources.len());
-    let mut x = OUTER_PAD;
+    let mut x = outer_pad;
     for src in &pending.sources {
         let rect = RECT {
             left: x,
-            top: OUTER_PAD,
+            top: outer_pad,
             right: x + cell_w,
-            bottom: OUTER_PAD + cell_h,
+            bottom: outer_pad + cell_h,
         };
         let thumb = register_thumb(hwnd, src.source_hwnd, rect);
         cells.push(Cell {
@@ -542,7 +554,7 @@ fn handle_open(hwnd: HWND) {
             rect,
             thumb,
         });
-        x += cell_w + CELL_GAP;
+        x += cell_w + cell_gap;
     }
 
     // Initial highlight: prefer the caller-provided window; else 0.
@@ -554,6 +566,7 @@ fn handle_open(hwnd: HWND) {
     *SESSION.lock() = Some(Session {
         cells,
         highlight_idx,
+        dpi,
     });
 
     // Position + show.
@@ -677,18 +690,19 @@ unsafe fn handle_paint(hwnd: HWND) {
     }
 
     if let Some(s) = session.as_ref() {
+        let px = |v: i32| dwmend_platform::dpi::scale(v, s.dpi);
+        let font = font_for(s.dpi);
         // Highlight ring around the focused cell. Drawn before
         // titles so the title text overlays the ring (matters when
         // the title sits within the highlight band).
         if let Some(cell) = s.cells.get(s.highlight_idx) {
             unsafe {
-                draw_highlight_ring(hdc, cell.rect, cfg.highlight);
+                draw_highlight_ring(hdc, cell.rect, cfg.highlight, px(HIGHLIGHT_THICKNESS));
             }
         }
 
         // Titles below each cell.
         if cfg.show_titles {
-            let font = ensure_font();
             // SAFETY: font is alive (cache holds it); SelectObject
             // returns the previously-selected font for restoration.
             let old_font = unsafe { SelectObject(hdc, HGDIOBJ(font as *mut _)) };
@@ -699,9 +713,9 @@ unsafe fn handle_paint(hwnd: HWND) {
             for (i, cell) in s.cells.iter().enumerate() {
                 let title_rect = RECT {
                     left: cell.rect.left,
-                    top: cell.rect.bottom + 4,
+                    top: cell.rect.bottom + px(BAND_SPACING),
                     right: cell.rect.right,
-                    bottom: cell.rect.bottom + 4 + TITLE_BAND_H,
+                    bottom: cell.rect.bottom + px(BAND_SPACING) + px(TITLE_BAND_H),
                 };
                 let color = if i == s.highlight_idx {
                     cfg.highlight
@@ -726,7 +740,6 @@ unsafe fn handle_paint(hwnd: HWND) {
         }
 
         // Footer hint.
-        let font = ensure_font();
         // SAFETY: font alive.
         let old_font = unsafe { SelectObject(hdc, HGDIOBJ(font as *mut _)) };
         // SAFETY: hdc valid.
@@ -735,9 +748,9 @@ unsafe fn handle_paint(hwnd: HWND) {
         }
         let footer_rc = RECT {
             left: client_rc.left,
-            top: client_rc.bottom - FOOTER_BAND_H - 4,
+            top: client_rc.bottom - px(FOOTER_BAND_H) - px(BAND_SPACING),
             right: client_rc.right,
-            bottom: client_rc.bottom - 4,
+            bottom: client_rc.bottom - px(BAND_SPACING),
         };
         let footer = format!(
             "[{}/{}]  H/L cycle  Enter focus  Esc dismiss",
@@ -766,20 +779,20 @@ unsafe fn handle_paint(hwnd: HWND) {
     let _ = (hwnd, OVERLAY_RADIUS); // silence unused warning when radius is unused
 }
 
-unsafe fn draw_highlight_ring(hdc: HDC, target: RECT, color: u32) {
+unsafe fn draw_highlight_ring(hdc: HDC, target: RECT, color: u32, thickness: i32) {
     // Build a thick rectangle ring by drawing N concentric rects
     // (cheap, no need for a region or pen path). Width comes from
-    // HIGHLIGHT_THICKNESS so the ring sits flush against the
+    // `thickness` so the ring sits flush against the
     // thumbnail's edge.
     // SAFETY: pure GDI allocators.
-    let pen = unsafe { CreatePen(PS_SOLID, HIGHLIGHT_THICKNESS, COLORREF(color)) };
+    let pen = unsafe { CreatePen(PS_SOLID, thickness, COLORREF(color)) };
     let null_brush = unsafe { GetStockObject(NULL_BRUSH) };
     // SAFETY: hdc valid; pen + null_brush valid.
     let old_pen = unsafe { SelectObject(hdc, HGDIOBJ(pen.0)) };
     let old_brush = unsafe { SelectObject(hdc, null_brush) };
     // Inflate by half the pen width so the ring sits *outside* the
     // thumbnail rather than clipping into it.
-    let inset = HIGHLIGHT_THICKNESS / 2 + 1;
+    let inset = thickness / 2 + 1;
     // SAFETY: hdc valid; coordinates derived from caller's RECT.
     let _ = unsafe {
         Rectangle(
@@ -816,17 +829,18 @@ unsafe fn draw_text_centered(
     }
 }
 
-fn ensure_font() -> isize {
-    let cur = FONT_HANDLE.load(Ordering::SeqCst);
-    if cur != 0 {
-        return cur;
+/// The shared title font at `dpi`, created on first use on the peek thread.
+fn font_for(dpi: u32) -> isize {
+    let mut fonts = FONTS.lock();
+    if let Some(&(_, font)) = fonts.iter().find(|(d, _)| *d == dpi) {
+        return font;
     }
     let mut face = utf16(b"Segoe UI Variable\0");
     // SAFETY: CreateFontW is a pure GDI allocator; returns 0 on
     // failure which the caller treats as "use default font".
     let font = unsafe {
         CreateFontW(
-            14,
+            dwmend_platform::dpi::scale(FONT_PX, dpi),
             0,
             0,
             0,
@@ -843,16 +857,8 @@ fn ensure_font() -> isize {
         )
     };
     let raw = font.0 as isize;
-    if FONT_HANDLE
-        .compare_exchange(0, raw, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        // SAFETY: handle from CreateFontW above.
-        let _ = unsafe { DeleteObject(HGDIOBJ(font.0 as *mut _)) };
-        FONT_HANDLE.load(Ordering::SeqCst)
-    } else {
-        raw
-    }
+    fonts.push((dpi, raw));
+    raw
 }
 
 // ---- tests -----------------------------------------------------------------
@@ -887,6 +893,7 @@ mod tests {
                 },
             ],
             highlight_idx: 0,
+            dpi: 96,
         });
 
         cycle(1);
@@ -914,6 +921,7 @@ mod tests {
                 thumb: 0,
             }],
             highlight_idx: 0,
+            dpi: 96,
         });
         // confirm() posts a thread message then returns the pick;
         // when LISTENER_TID is 0 (no live thread in unit tests) the
@@ -932,6 +940,7 @@ mod tests {
         *SESSION.lock() = Some(Session {
             cells: vec![],
             highlight_idx: 0,
+            dpi: 96,
         });
         assert!(is_open());
         *SESSION.lock() = None;

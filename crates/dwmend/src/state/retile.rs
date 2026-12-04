@@ -13,13 +13,24 @@ impl WindowManager {
     /// The area a monitor's tiles go in: its work area (which the shell
     /// already shrinks for the bar, an app bar) minus the outer gaps, and
     /// minus the bar's height only if it couldn't register as an app bar.
+    /// Gaps are sizes at 100 % scaling, scaled for the monitor.
     pub(super) fn monitor_layout_area(&self, m: &crate::monitor::Monitor) -> Rect {
+        let px = |gap: i32| dwmend_platform::dpi::scale(gap, m.info.dpi);
         m.work_area_with_gap(
-            self.gaps.top + crate::ui::bar::layout_reserve(&m.id.0),
-            self.gaps.right,
-            self.gaps.bottom,
-            self.gaps.left,
+            px(self.gaps.top) + crate::ui::bar::layout_reserve(&m.id.0, m.info.dpi),
+            px(self.gaps.right),
+            px(self.gaps.bottom),
+            px(self.gaps.left),
         )
+    }
+
+    /// The inner gap in physical pixels on `ws_id`'s monitor.
+    fn inner_gap(&self, ws_id: WorkspaceId) -> i32 {
+        let dpi = self
+            .monitor_of_workspace(ws_id)
+            .and_then(|mid| self.monitors.get(&mid))
+            .map_or(dwmend_platform::dpi::BASE_DPI, |m| m.info.dpi);
+        dwmend_platform::dpi::scale(self.gaps.inner.max(0), dpi)
     }
 
     pub(super) fn workspace_work_area(&self, ws_id: WorkspaceId) -> Option<Rect> {
@@ -51,6 +62,7 @@ impl WindowManager {
             hidden_in_stacks: Vec<WindowId>,
         }
 
+        let gap = self.inner_gap(ws_id);
         let plan: RetilePlan = {
             let Some(ws) = self.workspaces.get(&ws_id) else {
                 return Ok(());
@@ -78,12 +90,12 @@ impl WindowManager {
                 // keeps it visually on top; we do not currently hide
                 // non-focused monocle members.
                 let tiled = ws.tree.windows();
-                let area = work_area.inset(self.gaps.inner.max(0));
+                let area = work_area.inset(gap);
                 let moves: Vec<(HWND, Rect)> =
                     tiled.iter().filter_map(|id| place(*id, area)).collect();
                 (moves, tiled, Vec::new())
             } else {
-                let positions = ws.tree.compute(work_area, self.gaps.inner);
+                let positions = ws.tree.compute(work_area, gap);
                 let moves: Vec<(HWND, Rect)> = positions
                     .iter()
                     .filter_map(|(id, r)| place(*id, *r))
@@ -193,5 +205,50 @@ impl WindowManager {
             .collect();
         ids.sort_unstable();
         ids
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ids::WorkspaceId;
+    use crate::state::{AlreadyVisibleBehaviour, Gaps, WindowManager};
+    use dwmend_platform::Rect;
+    use dwmend_platform::monitor::MonitorInfo;
+
+    #[test]
+    fn gaps_are_scaled_for_each_monitors_dpi() {
+        let monitor = |idx: i32, dpi: u32| MonitorInfo {
+            hmonitor: idx as isize,
+            stable_id: format!("M{idx}"),
+            friendly_name: String::new(),
+            bounds: Rect::new(idx * 3000, 0, 3000, 2000),
+            work_area: Rect::new(idx * 3000, 0, 3000, 1940),
+            dpi,
+            primary: idx == 0,
+        };
+        let gaps = Gaps {
+            inner: 8,
+            top: 4,
+            right: 0,
+            bottom: 2,
+            left: 0,
+        };
+        let wm = WindowManager::new(
+            vec![monitor(0, 96), monitor(1, 144)],
+            2,
+            gaps,
+            AlreadyVisibleBehaviour::Swap,
+        )
+        .unwrap();
+        assert_eq!(wm.inner_gap(WorkspaceId(1)), 8);
+        assert_eq!(wm.inner_gap(WorkspaceId(2)), 12);
+        assert_eq!(
+            wm.workspace_work_area(WorkspaceId(1)),
+            Some(Rect::new(0, 4, 3000, 1934))
+        );
+        assert_eq!(
+            wm.workspace_work_area(WorkspaceId(2)),
+            Some(Rect::new(3000, 6, 3000, 1931))
+        );
     }
 }

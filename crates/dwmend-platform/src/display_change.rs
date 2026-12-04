@@ -68,6 +68,14 @@ pub fn is_alive() -> bool {
     LISTENER_ALIVE.load(Ordering::SeqCst)
 }
 
+/// Report a display change seen elsewhere, e.g. a DPI change on a monitor
+/// this listener's own window isn't on, so the daemon re-reads monitors.
+pub fn notify_changed() {
+    if let Some(tx) = EVENT_TX.get() {
+        let _ = tx.try_send(DisplayEvent::TopologyChanged);
+    }
+}
+
 /// Respawn the listener thread on the existing channel. Intended for the
 /// daemon's watchdog after observing [`is_alive`] return `false`.
 pub fn restart() -> Result<()> {

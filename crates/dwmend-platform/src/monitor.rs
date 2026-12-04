@@ -126,9 +126,17 @@ fn query_one(hmonitor: HMONITOR) -> Result<MonitorInfo> {
     })
 }
 
-/// The `(bounds, work_area)` of the monitor `rect` mostly lies on (the
-/// nearest one if it's on none). `None` if the monitor can't be queried.
-pub fn rects_for(rect: Rect) -> Option<(Rect, Rect)> {
+/// The monitor a rect mostly lies on, as [`at`] reports it.
+#[derive(Debug, Clone, Copy)]
+pub struct MonitorAt {
+    pub bounds: Rect,
+    pub work_area: Rect,
+    pub dpi: u32,
+}
+
+/// The monitor `rect` mostly lies on (the nearest one if it's on none).
+/// `None` if the monitor can't be queried.
+pub fn at(rect: Rect) -> Option<MonitorAt> {
     let r = RECT {
         left: rect.left(),
         top: rect.top(),
@@ -143,7 +151,14 @@ pub fn rects_for(rect: Rect) -> Option<(Rect, Rect)> {
     };
     // SAFETY: `info` has cbSize set; a stale HMONITOR makes the call fail.
     unsafe { GetMonitorInfoW(hmonitor, &mut info) }.ok().ok()?;
-    Some((info.rcMonitor.to_rect(), info.rcWork.to_rect()))
+    let (mut dpi_x, mut dpi_y) = (crate::dpi::BASE_DPI, crate::dpi::BASE_DPI);
+    // SAFETY: both pointers are valid mutable u32s.
+    let _ = unsafe { GetDpiForMonitor(hmonitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) };
+    Some(MonitorAt {
+        bounds: info.rcMonitor.to_rect(),
+        work_area: info.rcWork.to_rect(),
+        dpi: dpi_x,
+    })
 }
 
 /// `(friendly_name, pnp_id)` for the GDI device name, both best-effort.

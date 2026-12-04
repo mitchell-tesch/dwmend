@@ -519,6 +519,7 @@ impl WindowManager {
         crate::ui::peek::open(
             crate::ui::peek::PeekMonitor {
                 bounds: monitor.info.bounds,
+                dpi: monitor.info.dpi,
             },
             sources,
             self.focused_window,

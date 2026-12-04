@@ -29,6 +29,7 @@ A lightweight (and opinionated) tiling window manager for Windows 11, inspired b
 - **TOML config + hot reload** — gaps, colours, rules, **keybindings**, bar theme/segments/height (and turning the bar on or off), **notification colours/TTL**, **peek theme** all update on save. If the config has an error when DWMend starts, it runs on the built-in defaults and shows the error; saving a fixed config applies it. Mistakes DWMend can work around, such as misspelt keys, bindings that don't parse or bad colours, are shown in a warning toast and the log whenever the config loads.
 - **IPC** — named-pipe server at `\\.\pipe\DwmendDaemon-v1`. Use `dwmendc cmd "focus left"` from PowerShell, or `dwmend cmd "focus left"` from AutoHotKey / StreamDeck (no console window flashes up), to drive the daemon; `dwmendc query state` introspects it. Commands report whether they worked, and `dwmendc subscribe` streams focus, workspace and window events for scripts and third-party bars (see [IPC](#ipc)).
 - **Crash recovery** — if the daemon crashes or is force-killed, starting it again makes the windows it had hidden visible again; `dwmendc restore` does the same on demand.
+- **High-DPI aware** — the bar, toasts, peek, focus border and gaps are sized for each monitor's scaling, and follow a scaling change. Pixel sizes in the config are at 100 % scaling (so `gap = 8` is 12 px on a 150 % monitor).
 
 ## Install
 

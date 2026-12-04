@@ -148,10 +148,13 @@ impl Default for ToastConfig {
 pub struct ToastSpec {
     pub monitor_id: String,
     pub work_area: Rect,
+    /// The monitor's DPI: toasts are sized for it.
+    pub dpi: u32,
 }
 
 // ---- shared state ----------------------------------------------------------
 
+// Sizes at 100 % scaling; see [`Metrics`].
 const TOAST_W: i32 = 320;
 /// Height of a one-line toast, and the minimum for any toast.
 const TOAST_H: i32 = 40;
@@ -165,6 +168,45 @@ const TOAST_PAD_Y: i32 = 9;
 /// The message text's column: after the severity glyph, up to a margin.
 const TEXT_LEFT: i32 = 42;
 const TEXT_RIGHT: i32 = TOAST_W - 12;
+/// The severity glyph's column.
+const GLYPH_LEFT: i32 = 12;
+const GLYPH_RIGHT: i32 = 36;
+const FONT_PX: i32 = 16;
+
+/// A toast's sizes in physical pixels, for the DPI of its monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Metrics {
+    dpi: u32,
+    w: i32,
+    min_h: i32,
+    margin: i32,
+    gap: i32,
+    radius: i32,
+    pad_y: i32,
+    text_left: i32,
+    text_right: i32,
+    glyph_left: i32,
+    glyph_right: i32,
+}
+
+impl Metrics {
+    fn for_dpi(dpi: u32) -> Self {
+        let px = |v: i32| dwmend_platform::dpi::scale(v, dpi);
+        Self {
+            dpi,
+            w: px(TOAST_W),
+            min_h: px(TOAST_H),
+            margin: px(TOAST_MARGIN),
+            gap: px(TOAST_GAP),
+            radius: px(TOAST_RADIUS),
+            pad_y: px(TOAST_PAD_Y),
+            text_left: px(TEXT_LEFT),
+            text_right: px(TEXT_RIGHT),
+            glyph_left: px(GLYPH_LEFT),
+            glyph_right: px(GLYPH_RIGHT),
+        }
+    }
+}
 
 const FADE_IN_MS: u32 = 150;
 const FADE_OUT_MS: u32 = 200;
@@ -213,11 +255,11 @@ static MONITORS: Mutex<Vec<ToastSpec>> = Mutex::new(Vec::new());
 /// monitor changes (typically right before `publish_bar_state`).
 static DEFAULT_MONITOR: Mutex<Option<String>> = Mutex::new(None);
 
-/// Cached GDI font shared across every toast paint. The handle is
-/// allocated lazily on the first paint and freed in [`stop`]. Stored
-/// as `isize` so the static is `Send + Sync`; the cast back to
-/// `HFONT` happens at the use site.
-static FONT_HANDLE: AtomicIsize = AtomicIsize::new(0);
+/// Cached GDI fonts shared across every toast paint, one per DPI in use.
+/// Each is allocated lazily and freed when the thread exits. Stored as
+/// `isize` so the static is `Send + Sync`; the cast back to `HFONT`
+/// happens at the use site.
+static FONTS: Mutex<Vec<(u32, isize)>> = Mutex::new(Vec::new());
 
 /// Per-toast state held under the global [`TOASTS`] lock.
 struct ToastWindow {
@@ -225,6 +267,8 @@ struct ToastWindow {
     monitor_id: String,
     level: ToastLevel,
     text: String,
+    /// Sizes for the monitor the toast was shown on.
+    metrics: Metrics,
     /// How many lines `text` wraps onto, and their height in pixels.
     lines: i32,
     line_h: i32,
@@ -461,10 +505,9 @@ fn run_toast_thread(init_tx: Sender<std::result::Result<(), String>>) {
     }
     TOASTS.lock().clear();
 
-    // Drop the cached font.
-    let font = FONT_HANDLE.swap(0, Ordering::SeqCst);
-    if font != 0 {
-        // SAFETY: font was created via CreateFontW below.
+    // Drop the cached fonts.
+    for (_, font) in std::mem::take(&mut *FONTS.lock()) {
+        // SAFETY: font was created via CreateFontW in `font_for`.
         let _ = unsafe { DeleteObject(HGDIOBJ(font as *mut _)) };
     }
 
@@ -518,13 +561,13 @@ fn spawn_toast(hinst: HINSTANCE, class_name_ptr: *const u16, req: ShowRequest) {
     // Resolve the target monitor's work area; bail if we don't know
     // about it (e.g. the host queued a toast for a monitor that
     // unplugged before the bar thread woke up).
-    let work_area = match MONITORS
+    let (work_area, metrics) = match MONITORS
         .lock()
         .iter()
         .find(|s| s.monitor_id == req.monitor_id)
-        .map(|s| s.work_area)
+        .map(|s| (s.work_area, Metrics::for_dpi(s.dpi)))
     {
-        Some(wa) => wa,
+        Some(found) => found,
         None => {
             tracing::debug!(monitor = %req.monitor_id, "toast: target monitor unknown; dropping");
             return;
@@ -555,8 +598,8 @@ fn spawn_toast(hinst: HINSTANCE, class_name_ptr: *const u16, req: ShowRequest) {
         }
     }
 
-    let (text, lines, line_h) = fit_text(&req.text);
-    let height = toast_height(lines, line_h);
+    let (text, lines, line_h) = fit_text(&req.text, &metrics);
+    let height = toast_height(lines, line_h, &metrics);
 
     // SAFETY: parameters are valid; class atom registered earlier.
     let hwnd = unsafe {
@@ -574,7 +617,7 @@ fn spawn_toast(hinst: HINSTANCE, class_name_ptr: *const u16, req: ShowRequest) {
             // Initial position is overwritten by `reflow_stack` below.
             work_area.x,
             work_area.y,
-            TOAST_W,
+            metrics.w,
             height,
             None,
             None,
@@ -602,8 +645,8 @@ fn spawn_toast(hinst: HINSTANCE, class_name_ptr: *const u16, req: ShowRequest) {
     // assumes ownership of the HRGN on success, so we do NOT
     // DeleteObject the handle ourselves. bRedraw=TRUE forces an
     // immediate repaint with the new shape.
-    let rgn =
-        unsafe { CreateRoundRectRgn(0, 0, TOAST_W, height, TOAST_RADIUS * 2, TOAST_RADIUS * 2) };
+    let r = metrics.radius;
+    let rgn = unsafe { CreateRoundRectRgn(0, 0, metrics.w, height, r * 2, r * 2) };
     if !rgn.is_invalid() {
         // SAFETY: hwnd from our own CreateWindow; rgn just allocated.
         let _ = unsafe { SetWindowRgn(hwnd, Some(rgn), true) };
@@ -621,6 +664,7 @@ fn spawn_toast(hinst: HINSTANCE, class_name_ptr: *const u16, req: ShowRequest) {
             monitor_id: req.monitor_id.clone(),
             level: req.level,
             text,
+            metrics,
             lines,
             line_h,
             height,
@@ -654,13 +698,13 @@ fn config_snapshot() -> ToastConfig {
 /// `born` (oldest first) and laid out top-down at the configured
 /// anchor.
 fn reflow_stack(monitor_id: &str) {
-    let work_area = match MONITORS
+    let (work_area, metrics) = match MONITORS
         .lock()
         .iter()
         .find(|s| s.monitor_id == monitor_id)
-        .map(|s| s.work_area)
+        .map(|s| (s.work_area, Metrics::for_dpi(s.dpi)))
     {
-        Some(wa) => wa,
+        Some(found) => found,
         None => return,
     };
     let cfg = config_snapshot();
@@ -669,36 +713,36 @@ fn reflow_stack(monitor_id: &str) {
     // before issuing SetWindowPos so the wnd_proc can lock for paint
     // without deadlocking us. Order: oldest first so the stack visually
     // grows downward.
-    let stack: Vec<(isize, i32)> = {
+    let stack: Vec<(isize, i32, i32)> = {
         let toasts = TOASTS.lock();
-        let mut filtered: Vec<(Instant, isize, i32)> = toasts
+        let mut filtered: Vec<(Instant, isize, i32, i32)> = toasts
             .iter()
             .filter(|t| t.monitor_id == monitor_id)
-            .map(|t| (t.born, t.hwnd, t.height))
+            .map(|t| (t.born, t.hwnd, t.metrics.w, t.height))
             .collect();
-        filtered.sort_by_key(|(born, _, _)| *born);
+        filtered.sort_by_key(|(born, ..)| *born);
         filtered
             .into_iter()
-            .map(|(_, h, height)| (h, height))
+            .map(|(_, h, w, height)| (h, w, height))
             .collect()
     };
 
     let (mut x, mut y) = match cfg.anchor {
         ToastAnchor::TopRight => (
-            work_area.x + work_area.w - TOAST_W - TOAST_MARGIN,
-            work_area.y + TOAST_MARGIN,
+            work_area.x + work_area.w - metrics.margin,
+            work_area.y + metrics.margin,
         ),
     };
-    for (hwnd, height) in stack {
+    for (hwnd, w, height) in stack {
         // SAFETY: hwnd from our own CreateWindow; HWND_TOPMOST keeps
         // toasts above app windows; SWP_NOACTIVATE preserves focus.
         let _ = unsafe {
             SetWindowPos(
                 HWND(hwnd as *mut _),
                 Some(HWND_TOPMOST),
-                x,
+                x - w,
                 y,
-                TOAST_W,
+                w,
                 height,
                 SET_WINDOW_POS_FLAGS(SWP_NOACTIVATE.0),
             )
@@ -706,7 +750,7 @@ fn reflow_stack(monitor_id: &str) {
         match cfg.anchor {
             ToastAnchor::TopRight => {
                 let _ = &mut x; // kept for symmetry with future anchors
-                y += height + TOAST_GAP;
+                y += height + metrics.gap;
             }
         }
     }
@@ -870,20 +914,21 @@ unsafe fn handle_paint(hwnd: HWND) {
     // Snapshot what we need under the lock, then release it for the
     // GDI work below.
     let key = hwnd.0 as isize;
-    let snap: Option<(ToastLevel, String, ToastColors, i32, i32, i32)> = {
+    let snap: Option<(ToastLevel, String, ToastColors, Metrics, i32, i32, i32)> = {
         let toasts = TOASTS.lock();
         toasts.iter().find(|t| t.hwnd == key).map(|t| {
             (
                 t.level,
                 t.text.clone(),
                 t.colors,
+                t.metrics,
                 t.lines,
                 t.line_h,
                 t.height,
             )
         })
     };
-    let Some((level, text, colors, lines, line_h, height)) = snap else {
+    let Some((level, text, colors, m, lines, line_h, height)) = snap else {
         // SAFETY: hwnd valid; ps from BeginPaint.
         unsafe {
             let _ = EndPaint(hwnd, &ps);
@@ -904,7 +949,7 @@ unsafe fn handle_paint(hwnd: HWND) {
     let client_rect = RECT {
         left: 0,
         top: 0,
-        right: TOAST_W,
+        right: m.w,
         bottom: height,
     };
     // SAFETY: CreateSolidBrush is a pure GDI allocator; we DeleteObject
@@ -916,7 +961,7 @@ unsafe fn handle_paint(hwnd: HWND) {
     }
 
     // Select the cached font.
-    let font = ensure_font();
+    let font = font_for(m.dpi);
     let old_font = unsafe { SelectObject(hdc, HGDIOBJ(font as *mut _)) };
     unsafe {
         SetBkMode(hdc, TRANSPARENT);
@@ -931,14 +976,14 @@ unsafe fn handle_paint(hwnd: HWND) {
     // One line is centred in the toast. Wrapped text starts at the top
     // padding, with the glyph centred on its first line.
     let (glyph_top, glyph_bottom) = if lines > 1 {
-        (TOAST_PAD_Y, TOAST_PAD_Y + line_h)
+        (m.pad_y, m.pad_y + line_h)
     } else {
         (0, height)
     };
     let glyph_rect = RECT {
-        left: 12,
+        left: m.glyph_left,
         top: glyph_top,
-        right: 36,
+        right: m.glyph_right,
         bottom: glyph_bottom,
     };
     unsafe {
@@ -955,19 +1000,19 @@ unsafe fn handle_paint(hwnd: HWND) {
     let (text_rect, flags) = if lines > 1 {
         (
             RECT {
-                left: TEXT_LEFT,
-                top: TOAST_PAD_Y,
-                right: TEXT_RIGHT,
-                bottom: height - TOAST_PAD_Y,
+                left: m.text_left,
+                top: m.pad_y,
+                right: m.text_right,
+                bottom: height - m.pad_y,
             },
             DT_WORDBREAK | DT_NOPREFIX | DT_LEFT,
         )
     } else {
         (
             RECT {
-                left: TEXT_LEFT,
+                left: m.text_left,
                 top: 0,
-                right: TEXT_RIGHT,
+                right: m.text_right,
                 bottom: height,
             },
             DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
@@ -982,12 +1027,12 @@ unsafe fn handle_paint(hwnd: HWND) {
     let _ = unsafe { EndPaint(hwnd, &ps) };
 }
 
-/// Lazily allocate the shared font handle. Reused across every toast
-/// paint to avoid `CreateFontW` churn.
-fn ensure_font() -> isize {
-    let cur = FONT_HANDLE.load(Ordering::SeqCst);
-    if cur != 0 {
-        return cur;
+/// The shared font for toasts at `dpi`, created on first use. Only the
+/// toast thread creates fonts.
+fn font_for(dpi: u32) -> isize {
+    let mut fonts = FONTS.lock();
+    if let Some(&(_, font)) = fonts.iter().find(|(d, _)| *d == dpi) {
+        return font;
     }
     let mut face = utf16(b"Segoe UI Variable\0");
     // SAFETY: CreateFontW is a pure GDI allocator; null return is
@@ -995,8 +1040,8 @@ fn ensure_font() -> isize {
     // GUI font when SelectObject(NULL) is a no-op.
     let font = unsafe {
         CreateFontW(
-            16, // height
-            0,  // width (auto)
+            dwmend_platform::dpi::scale(FONT_PX, dpi), // height
+            0,                                         // width (auto)
             0,
             0,
             FW_NORMAL.0 as i32, // weight
@@ -1012,19 +1057,8 @@ fn ensure_font() -> isize {
         )
     };
     let raw = font.0 as isize;
-    // Try to publish; if another thread beat us, free our handle and
-    // use theirs. This is a tight race; in practice the toast thread
-    // is the only writer.
-    if FONT_HANDLE
-        .compare_exchange(0, raw, Ordering::SeqCst, Ordering::SeqCst)
-        .is_err()
-    {
-        // SAFETY: handle came from CreateFontW above.
-        let _ = unsafe { DeleteObject(HGDIOBJ(font.0 as *mut _)) };
-        FONT_HANDLE.load(Ordering::SeqCst)
-    } else {
-        raw
-    }
+    fonts.push((dpi, raw));
+    raw
 }
 
 unsafe fn draw_text(
@@ -1047,15 +1081,16 @@ unsafe fn draw_text(
 // ---- helpers ---------------------------------------------------------------
 
 /// Height of a toast whose text takes `lines` lines of `line_h` pixels.
-fn toast_height(lines: i32, line_h: i32) -> i32 {
-    TOAST_H.max(lines.clamp(1, TOAST_MAX_LINES) * line_h + 2 * TOAST_PAD_Y)
+fn toast_height(lines: i32, line_h: i32, m: &Metrics) -> i32 {
+    m.min_h
+        .max(lines.clamp(1, TOAST_MAX_LINES) * line_h + 2 * m.pad_y)
 }
 
 /// Wrap `text` to the toast's text column, cutting it short with "…" if
 /// it needs more than [`TOAST_MAX_LINES`] lines. Returns the text to draw,
 /// its line count and the line height. Runs on the toast thread, which
-/// owns the font.
-fn fit_text(text: &str) -> (String, i32, i32) {
+/// owns the fonts.
+fn fit_text(text: &str, m: &Metrics) -> (String, i32, i32) {
     // SAFETY: a memory DC compatible with the screen is enough to measure
     // text; it's deleted below.
     let hdc = unsafe { CreateCompatibleDC(None) };
@@ -1063,13 +1098,13 @@ fn fit_text(text: &str) -> (String, i32, i32) {
         return (text.to_string(), 1, 0);
     }
     // SAFETY: hdc is valid; the font handle is ours.
-    let old_font = unsafe { SelectObject(hdc, HGDIOBJ(ensure_font() as *mut _)) };
+    let old_font = unsafe { SelectObject(hdc, HGDIOBJ(font_for(m.dpi) as *mut _)) };
     let measure = |s: &str| -> i32 {
         let mut wide: Vec<u16> = s.encode_utf16().collect();
         let mut rc = RECT {
-            left: TEXT_LEFT,
+            left: m.text_left,
             top: 0,
-            right: TEXT_RIGHT,
+            right: m.text_right,
             bottom: 0,
         };
         // SAFETY: hdc valid; DT_CALCRECT only measures into rc.
@@ -1138,6 +1173,7 @@ mod tests {
             monitor_id: monitor_id.to_string(),
             level: ToastLevel::Info,
             text: String::new(),
+            metrics: Metrics::for_dpi(96),
             lines: 1,
             line_h: 21,
             height: TOAST_H,
@@ -1184,16 +1220,31 @@ mod tests {
 
     #[test]
     fn long_text_wraps_onto_three_lines_then_is_cut_short() {
-        let (text, lines, line_h) = fit_text("Config reloaded");
+        let m = Metrics::for_dpi(96);
+        let (text, lines, line_h) = fit_text("Config reloaded", &m);
         assert_eq!((text.as_str(), lines), ("Config reloaded", 1));
-        assert_eq!(toast_height(lines, line_h), TOAST_H);
+        assert_eq!(toast_height(lines, line_h, &m), TOAST_H);
 
         let long = "unknown key general.gapp; ".repeat(20);
-        let (text, lines, line_h) = fit_text(&long);
+        let (text, lines, line_h) = fit_text(&long, &m);
         assert_eq!(lines, TOAST_MAX_LINES);
         assert!(text.ends_with('\u{2026}'), "{text}");
         assert!(text.len() < long.len());
-        assert!(toast_height(lines, line_h) > TOAST_H);
+        assert!(toast_height(lines, line_h, &m) > TOAST_H);
+    }
+
+    #[test]
+    fn toasts_are_scaled_for_their_monitor() {
+        let m = Metrics::for_dpi(144);
+        assert_eq!((m.w, m.min_h, m.margin, m.radius), (480, 60, 18, 12));
+        // The text column and font grow together, so a message wraps the
+        // same way at either scale.
+        let long = "unknown key general.gapp; ".repeat(4);
+        let (_, lines_100, line_h_100) = fit_text(&long, &Metrics::for_dpi(96));
+        let (_, lines_150, line_h_150) = fit_text(&long, &m);
+        assert_eq!(lines_150, lines_100);
+        assert!(line_h_150 > line_h_100);
+        assert!(toast_height(1, line_h_150, &m) >= 60);
     }
 
     #[test]

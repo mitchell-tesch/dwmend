@@ -114,13 +114,17 @@ pub fn start(width: i32, color: u32, radius: i32) -> Result<()> {
 }
 
 /// Reposition and show the border around `target`. `target` is in screen
-/// coordinates — typically the focused window's visual rect.
+/// coordinates — typically the focused window's visual rect. The width and
+/// corner radius are sizes at 100 % scaling, scaled for the target's
+/// monitor (Windows 11's own corner rounding scales the same way).
 pub fn show_around(target: Rect) {
     let Some(&h) = OVERLAY.get() else { return };
     let hwnd = HWND(h as *mut _);
-    let w = WIDTH.load(Ordering::SeqCst).max(1);
-    let r = RADIUS.load(Ordering::SeqCst).max(0);
-    let work_area = crate::monitor::rects_for(target).map(|(_, work)| work);
+    let monitor = crate::monitor::at(target);
+    let dpi = monitor.map_or(crate::dpi::BASE_DPI, |m| m.dpi);
+    let w = crate::dpi::scale(WIDTH.load(Ordering::SeqCst), dpi).max(1);
+    let r = crate::dpi::scale(RADIUS.load(Ordering::SeqCst), dpi).max(0);
+    let work_area = monitor.map(|m| m.work_area);
     place_overlay(hwnd, ring_bounds(target, w, work_area), w, r);
     if !VISIBLE.swap(true, Ordering::SeqCst) {
         // Coming back from hidden — make sure SW_SHOWNOACTIVATE goes through.

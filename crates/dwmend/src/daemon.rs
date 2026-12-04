@@ -1075,7 +1075,7 @@ fn build_toast_specs(infos: &[dwmend_platform::monitor::MonitorInfo]) -> Vec<ui:
         .iter()
         .map(|m| {
             let mut wa = m.work_area;
-            let reserve = ui::bar::layout_reserve(&m.stable_id);
+            let reserve = ui::bar::layout_reserve(&m.stable_id, m.dpi);
             if reserve > 0 && wa.h > reserve {
                 wa.y += reserve;
                 wa.h -= reserve;
@@ -1083,6 +1083,7 @@ fn build_toast_specs(infos: &[dwmend_platform::monitor::MonitorInfo]) -> Vec<ui:
             ui::toast::ToastSpec {
                 monitor_id: m.stable_id.clone(),
                 work_area: wa,
+                dpi: m.dpi,
             }
         })
         .collect()

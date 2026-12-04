@@ -302,10 +302,10 @@ impl Window {
         let Ok(rect) = self.rect() else {
             return false;
         };
-        let Some((monitor, _)) = crate::monitor::rects_for(rect) else {
+        let Some(monitor) = crate::monitor::at(rect) else {
             return false;
         };
-        is_fullscreen_shape(self.style().0, rect, monitor)
+        is_fullscreen_shape(self.style().0, rect, monitor.bounds)
     }
 
     /// Cloaked for any reason; see [`dwm::is_cloaked`].

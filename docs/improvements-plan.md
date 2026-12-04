@@ -175,6 +175,14 @@ Items #11 to #26 keep their numbers from the original review. N1 was found durin
 - Scale per monitor: the bar's height and font, toast size, peek thumbnails, border width and gaps.
 - Re-scale on `WM_DPICHANGED` and on display topology changes.
 - Files: [ui/bar.rs](../crates/dwmend/src/ui/bar.rs), [ui/toast.rs](../crates/dwmend/src/ui/toast.rs), [ui/peek.rs](../crates/dwmend/src/ui/peek.rs), [focus_border.rs](../crates/dwmend-platform/src/focus_border.rs), [monitor.rs](../crates/dwmend/src/monitor.rs).
+- **Done** (batch 3). **As built:**
+  - `dpi::scale(px, dpi)` (round to nearest) in [dpi.rs](../crates/dwmend-platform/src/dpi.rs), unit-tested. Configured sizes mean px at 100 % (decided) and are scaled for the monitor they're shown on.
+  - **Gaps:** inner and outer, by the workspace's monitor (`monitor_layout_area`, `inner_gap`; unit test with a 96 and a 144 dpi monitor).
+  - **Bar:** height = scale(bar.height) per bar (`place_bar`, `layout_reserve(monitor, dpi)`, the app-bar rect). The font follows the physical height; paddings are scaled with `GetDpiForWindow`; the GDI cache holds an entry per (height, dpi, colours). `WM_DPICHANGED` re-places the bar and calls `display_change::notify_changed()` so the daemon re-reads monitors.
+  - **Toasts:** a `Metrics::for_dpi` replaces the consts; `ToastSpec.dpi`; one font per DPI. Unit test: at 150 % a toast is 480×60 and wraps the same as at 100 %.
+  - **Peek:** padding, gap, bands, highlight and font, plus `cell_min_w`/`cell_max_w`, by `PeekMonitor.dpi`.
+  - **Focus border:** width and corner radius by the target's monitor, via the new `monitor::at(rect)` (bounds, work area, dpi), which replaced `rects_for`.
+  - **Not scaled:** the bar icon is loaded once with `LR_SHARED` and stretched by `DrawIconEx`, so it may look soft at 150 %+.
 
 **#12 Even gaps (M). Done.** Two problems:
 - **Invisible border:** windows are positioned with a rectangle that includes Windows 11's invisible resize border of about 7 px, so visible gaps vary by up to about 14 px and the focus border isn't centred.
@@ -220,7 +228,7 @@ Fix:
   - No config option (decided): a `tile` rule or `toggle_float` overrides it.
   - `dryrun` tags such windows `(floats: can't be resized)`. On machine B none of the open apps (Revu, VS Code, Explorer, Vivaldi) were flagged.
 
-**#15 Register the bar as a Windows app bar (M).** Maximised windows DWMend doesn't manage (such as Spotify, which the default rules ignore) slide under the bar.
+**#15 Register the bar as a Windows app bar (M). Done.** Maximised windows DWMend doesn't manage (such as Spotify, which the default rules ignore) slide under the bar.
 - Register each bar with `SHAppBarMessage` (`ABM_NEW`, `ABM_SETPOS`), and unregister it when the bar hides or DWMend exits.
 - The OS work area then already excludes the bar, so stop reserving the bar's height in `compose_gaps` ([daemon.rs](../crates/dwmend/src/daemon.rs)). Otherwise it's counted twice.
 - **Done** (batch 3). **As built:**

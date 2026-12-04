@@ -57,3 +57,47 @@ pub fn set_per_monitor_v2() -> Result<()> {
         Err(e) => Err(eyre!("SetProcessDpiAwarenessContext failed: {e}")),
     }
 }
+
+/// The DPI of 100 % scaling.
+pub const BASE_DPI: u32 = 96;
+
+/// `px` (a size at 100 % scaling) in physical pixels at `dpi`, rounded to
+/// the nearest pixel. Every size in the config, and DWMend's own UI
+/// metrics, go through this for the monitor they're shown on.
+pub fn scale(px: i32, dpi: u32) -> i32 {
+    let dpi = if dpi == 0 { BASE_DPI } else { dpi };
+    let scaled = i64::from(px) * i64::from(dpi);
+    let half = i64::from(BASE_DPI / 2) * scaled.signum();
+    ((scaled + half) / i64::from(BASE_DPI)) as i32
+}
+
+/// The DPI of the monitor `hwnd` is on (96 if it can't be read).
+pub fn for_window(hwnd: windows::Win32::Foundation::HWND) -> u32 {
+    // SAFETY: GetDpiForWindow accepts any HWND and returns 0 on failure.
+    match unsafe { windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd) } {
+        0 => BASE_DPI,
+        dpi => dpi,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn scales_to_the_nearest_pixel() {
+        assert_eq!(scale(8, 96), 8);
+        assert_eq!(scale(8, 144), 12);
+        assert_eq!(scale(28, 144), 42);
+        assert_eq!(scale(3, 144), 5); // 4.5 rounds up
+        assert_eq!(scale(320, 192), 640);
+        assert_eq!(scale(7, 120), 9); // 125 %: 8.75
+        assert_eq!(scale(-3, 144), -5);
+        assert_eq!(scale(0, 144), 0);
+    }
+
+    #[test]
+    fn an_unknown_dpi_means_100_percent() {
+        assert_eq!(scale(28, 0), 28);
+    }
+}

@@ -65,8 +65,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     LR_DEFAULTCOLOR, LR_SHARED, LoadCursorW, LoadImageW, MSG, MSGFLT_ALLOW, PostMessageW,
     PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW, SET_WINDOW_POS_FLAGS, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_PAINT,
-    WM_QUIT, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP,
+    WM_PAINT, WM_QUIT, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_NOACTIVATE,
     WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
@@ -269,9 +269,9 @@ static CMD_TX: Mutex<Option<Sender<Command>>> = Mutex::new(None);
 /// paint per second from the clock tick plus extra paints on every event,
 /// that's significant pointless GDI churn.
 ///
-/// The cache is invalidated automatically when `(height, colors)` differ
-/// from what produced the cached handles; on miss the old handles are
-/// `DeleteObject`ed and fresh ones installed.
+/// There's one entry per `(height, dpi, colors)` in use, so bars on monitors
+/// with different scaling don't evict each other. Changing the colours or
+/// height clears it.
 ///
 /// Resources are `isize` because GDI handles are `*mut c_void` (not `Send`)
 /// but the values are pointer-sized integers we cast back at the use site.
@@ -281,10 +281,14 @@ struct BarResources {
     active_brush: isize, // HBRUSH for the active workspace pill fill
     visible_pen: isize,  // HPEN for the "visible on other monitor" outline
     key_height: i32,
+    key_dpi: u32,
     key_colors: BarColors,
 }
 
-static RESOURCES: Mutex<Option<BarResources>> = Mutex::new(None);
+/// Most cache entries kept: one per monitor scaling in use, realistically.
+const MAX_CACHED_RESOURCES: usize = 4;
+
+static RESOURCES: Mutex<Vec<BarResources>> = Mutex::new(Vec::new());
 
 /// Snapshot of the cached resource handles returned to `draw_bar` so it can
 /// release the global cache lock before doing any GDI work. The handles
@@ -298,15 +302,13 @@ struct CachedHandles {
     visible_pen: isize,
 }
 
-/// Return cached GDI handles for `(height, colors)`, creating them lazily.
-/// On a key mismatch the previous handles are freed before reallocation —
-/// the cache is single-slot so a config-reload that changes colors flushes
-/// the entire cache.
-fn get_or_create_resources(height: i32, colors: &BarColors) -> CachedHandles {
+/// Return cached GDI handles for `(height, dpi, colors)`, creating them
+/// lazily. `height` is the bar's height in physical pixels.
+fn get_or_create_resources(height: i32, dpi: u32, colors: &BarColors) -> CachedHandles {
     let mut guard = RESOURCES.lock();
-    if let Some(r) = guard.as_ref()
-        && r.key_height == height
-        && r.key_colors == *colors
+    if let Some(r) = guard
+        .iter()
+        .find(|r| r.key_height == height && r.key_dpi == dpi && r.key_colors == *colors)
     {
         return CachedHandles {
             font: r.font,
@@ -315,33 +317,24 @@ fn get_or_create_resources(height: i32, colors: &BarColors) -> CachedHandles {
             visible_pen: r.visible_pen,
         };
     }
-
-    // Free the stale entry, if any. Safe: handles came from this same
-    // CreateFontW / CreateSolidBrush / CreatePen path on a previous call.
-    if let Some(r) = guard.take() {
-        // SAFETY: all handles were produced by the GDI creator functions
-        // below; DeleteObject is idempotent on a null pointer.
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(r.font as *mut _));
-            let _ = DeleteObject(HGDIOBJ(r.bg_brush as *mut _));
-            let _ = DeleteObject(HGDIOBJ(r.active_brush as *mut _));
-            let _ = DeleteObject(HGDIOBJ(r.visible_pen as *mut _));
-        }
+    if guard.len() >= MAX_CACHED_RESOURCES {
+        delete_resources(guard.remove(0));
     }
 
+    let px = |v: i32| dwmend_platform::dpi::scale(v, dpi);
     let mut face = utf16(b"Segoe UI Variable\0");
     // SAFETY: CreateFontW is a pure GDI allocator; null return is handled
     // implicitly because every consumer treats a null handle as a no-op.
     let font = unsafe {
         CreateFontW(
-            (height - 10).max(12), // height
-            0,                     // width (0 = auto)
-            0,                     // escapement
-            0,                     // orientation
-            FW_NORMAL.0 as i32,    // weight (FW_NORMAL = 400)
-            0,                     // italic
-            0,                     // underline
-            0,                     // strikeout
+            (height - px(10)).max(px(12)), // height
+            0,                             // width (0 = auto)
+            0,                             // escapement
+            0,                             // orientation
+            FW_NORMAL.0 as i32,            // weight (FW_NORMAL = 400)
+            0,                             // italic
+            0,                             // underline
+            0,                             // strikeout
             // windows-rs 0.62 made these typed newtypes; passing 0 means
             // "system default" for charset / out-precision / clip-precision
             // exactly as before.
@@ -356,7 +349,7 @@ fn get_or_create_resources(height: i32, colors: &BarColors) -> CachedHandles {
     // SAFETY: CreateSolidBrush and CreatePen are pure GDI allocators.
     let bg_brush = unsafe { CreateSolidBrush(COLORREF(colors.background)) };
     let active_brush = unsafe { CreateSolidBrush(COLORREF(colors.active_bg)) };
-    let visible_pen = unsafe { CreatePen(PS_SOLID, 1, COLORREF(colors.visible_outline)) };
+    let visible_pen = unsafe { CreatePen(PS_SOLID, px(1), COLORREF(colors.visible_outline)) };
 
     let handles = CachedHandles {
         font: font.0 as isize,
@@ -364,12 +357,13 @@ fn get_or_create_resources(height: i32, colors: &BarColors) -> CachedHandles {
         active_brush: active_brush.0 as isize,
         visible_pen: visible_pen.0 as isize,
     };
-    *guard = Some(BarResources {
+    guard.push(BarResources {
         font: handles.font,
         bg_brush: handles.bg_brush,
         active_brush: handles.active_brush,
         visible_pen: handles.visible_pen,
         key_height: height,
+        key_dpi: dpi,
         key_colors: *colors,
     });
     handles
@@ -380,15 +374,19 @@ fn get_or_create_resources(height: i32, colors: &BarColors) -> CachedHandles {
 /// process exit anyway, but explicit cleanup makes Application Verifier
 /// happy and keeps the test harness leak-free).
 fn drop_cached_resources() {
-    let mut guard = RESOURCES.lock();
-    if let Some(r) = guard.take() {
-        // SAFETY: handles were produced by GDI creators above.
-        unsafe {
-            let _ = DeleteObject(HGDIOBJ(r.font as *mut _));
-            let _ = DeleteObject(HGDIOBJ(r.bg_brush as *mut _));
-            let _ = DeleteObject(HGDIOBJ(r.active_brush as *mut _));
-            let _ = DeleteObject(HGDIOBJ(r.visible_pen as *mut _));
-        }
+    for r in std::mem::take(&mut *RESOURCES.lock()) {
+        delete_resources(r);
+    }
+}
+
+fn delete_resources(r: BarResources) {
+    // SAFETY: handles were produced by the GDI creators above and are
+    // removed from the cache, so nothing uses them again.
+    unsafe {
+        let _ = DeleteObject(HGDIOBJ(r.font as *mut _));
+        let _ = DeleteObject(HGDIOBJ(r.bg_brush as *mut _));
+        let _ = DeleteObject(HGDIOBJ(r.active_brush as *mut _));
+        let _ = DeleteObject(HGDIOBJ(r.visible_pen as *mut _));
     }
 }
 
@@ -744,7 +742,12 @@ fn run_bar_thread(specs: Vec<BarSpec>, init_tx: Sender<std::result::Result<(), S
     }
     // Registering an app bar waits on Explorer: do it with the map unlocked.
     for (hwnd, monitor) in created {
-        place_bar(hwnd, monitor, height);
+        place_bar(
+            hwnd,
+            monitor,
+            height,
+            dwmend_platform::dpi::for_window(hwnd),
+        );
     }
 
     let _ = init_tx.send(Ok(()));
@@ -880,9 +883,11 @@ fn create_bar_hwnd(
     Some((hwnd, spec.bounds))
 }
 
-/// Put a bar at the top of `monitor`: registered as an app bar while bars
-/// are switched on, otherwise just moved there (it's hidden anyway).
-fn place_bar(hwnd: HWND, monitor: Rect, height: i32) {
+/// Put a bar at the top of `monitor`, `height` (at 100 % scaling) scaled
+/// for `dpi`: registered as an app bar while bars are switched on,
+/// otherwise just moved there (it's hidden anyway).
+fn place_bar(hwnd: HWND, monitor: Rect, height: i32, dpi: u32) {
+    let height = dwmend_platform::dpi::scale(height, dpi);
     if VISIBLE.load(Ordering::SeqCst) {
         appbar::place(hwnd, monitor, height);
         return;
@@ -919,7 +924,7 @@ fn bar_hwnds() -> Vec<HWND> {
 /// already keeps the bar out of the work area (it's an app bar), and the
 /// bar's height otherwise: registering failed (Explorer not running), or
 /// the monitor's bar hasn't been created yet (just plugged in).
-pub fn layout_reserve(monitor_id: &str) -> i32 {
+pub fn layout_reserve(monitor_id: &str, dpi: u32) -> i32 {
     if !is_running() || !VISIBLE.load(Ordering::SeqCst) {
         return 0;
     }
@@ -929,7 +934,7 @@ pub fn layout_reserve(monitor_id: &str) -> i32 {
     if hwnd.is_some_and(appbar::reserves) {
         0
     } else {
-        HEIGHT.load(Ordering::SeqCst) as i32
+        dwmend_platform::dpi::scale(HEIGHT.load(Ordering::SeqCst) as i32, dpi)
     }
 }
 
@@ -990,7 +995,12 @@ fn sync_bars_on_thread(
         tracing::info!(monitor = %mid, "bar HWND destroyed (monitor removed)");
     }
     for (hwnd, monitor) in to_place {
-        place_bar(hwnd, monitor, height);
+        place_bar(
+            hwnd,
+            monitor,
+            height,
+            dwmend_platform::dpi::for_window(hwnd),
+        );
     }
     // The OS sometimes hides top-most windows during a topology change;
     // show each bar again unless it's meant to be hidden.
@@ -1008,7 +1018,12 @@ fn resize_bars_on_thread(height: i32) {
         .map(|h| (HWND(h.hwnd as *mut _), h.monitor))
         .collect();
     for (hwnd, monitor) in targets {
-        place_bar(hwnd, monitor, height);
+        place_bar(
+            hwnd,
+            monitor,
+            height,
+            dwmend_platform::dpi::for_window(hwnd),
+        );
         // Force a repaint so the new height is filled even if the OS
         // didn't deliver an automatic WM_PAINT for the resize (it
         // sometimes elides them when only one dimension changes).
@@ -1038,7 +1053,12 @@ fn apply_visibility_on_thread() {
         if !on {
             appbar::remove(hwnd);
         } else if !appbar::reserves(hwnd.0 as isize) {
-            appbar::place(hwnd, monitor, height);
+            place_bar(
+                hwnd,
+                monitor,
+                height,
+                dwmend_platform::dpi::for_window(hwnd),
+            );
         }
         let cmd = if shown { SW_SHOWNOACTIVATE } else { SW_HIDE };
         // SAFETY: hwnd is from our own CreateWindow.
@@ -1085,6 +1105,29 @@ unsafe extern "system" fn wnd_proc(
             appbar::notify(hwnd, false);
             // SAFETY: DefWindowProcW is the documented fallback handler.
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_DPICHANGED => {
+            // The monitor's scaling changed: resize the bar for it (ignoring
+            // the rect Windows suggests; the bar's place is the shell's
+            // call) and have the daemon re-read the monitors, so gaps and
+            // toasts follow.
+            let dpi = (wparam.0 & 0xFFFF) as u32;
+            let monitor = BARS.get().and_then(|bars| {
+                bars.lock()
+                    .values()
+                    .find(|h| h.hwnd == hwnd.0 as isize)
+                    .map(|h| h.monitor)
+            });
+            if let Some(monitor) = monitor {
+                tracing::info!(dpi, "bar monitor scaling changed");
+                place_bar(hwnd, monitor, HEIGHT.load(Ordering::SeqCst) as i32, dpi);
+                // SAFETY: HWND from our own CreateWindow.
+                unsafe {
+                    let _ = InvalidateRect(Some(hwnd), None, false);
+                }
+            }
+            dwmend_platform::display_change::notify_changed();
+            LRESULT(0)
         }
         WM_WTM_BAR_REFRESH => {
             // bErase=FALSE — our WM_PAINT handler fills every pixel via the
@@ -1175,6 +1218,7 @@ unsafe fn handle_paint(hwnd: HWND) {
     // Read snapshot for this bar.
     let snapshot = lookup_snapshot(hwnd);
     let colors = COLORS.get().map(|m| *m.lock()).unwrap_or_default();
+    let dpi = dwmend_platform::dpi::for_window(hwnd);
 
     // Collected by `draw_bar` and stashed back into the BarHandle so
     // `WM_LBUTTONUP` can hit-test against it. Stays empty in the rare
@@ -1208,7 +1252,7 @@ unsafe fn handle_paint(hwnd: HWND) {
             // invalidate the whole bar, ps.rcPaint = mem_rc = bar client
             // rect, so these coords are already client-space — no
             // translation needed before storing.
-            pill_hits = unsafe { draw_bar(mem_dc, mem_rc, &snapshot, &colors) };
+            pill_hits = unsafe { draw_bar(mem_dc, mem_rc, &snapshot, &colors, dpi) };
             // Atomically copy the finished bar onto the screen.
             // SAFETY: both DCs valid; src/dst rects match.
             let _ = unsafe {
@@ -1237,7 +1281,7 @@ unsafe fn handle_paint(hwnd: HWND) {
             // SAFETY: hdc valid; geometry comes from the PAINTSTRUCT clip.
             // ps.rcPaint is bar-client space; rects returned here are
             // already in client coords for the WM_LBUTTONUP hit test.
-            pill_hits = unsafe { draw_bar(hdc, ps.rcPaint, &snapshot, &colors) };
+            pill_hits = unsafe { draw_bar(hdc, ps.rcPaint, &snapshot, &colors, dpi) };
             // Clean up whichever handle was created.
             if !mem_dc.is_invalid() {
                 // SAFETY: mem_dc was created by CreateCompatibleDC.
@@ -1322,12 +1366,20 @@ fn handle_pill_click(hwnd: HWND, x: i32, y: i32) {
     }
 }
 
-unsafe fn draw_bar(hdc: HDC, rc: RECT, snap: &BarSnapshot, colors: &BarColors) -> Vec<(u32, RECT)> {
-    // Resolve cached GDI handles for the current (height, colors). On the
-    // first paint after startup (or after a config reload that changed
-    // colors) this allocates; thereafter it's a pure HashMap-style lookup.
-    let bar_height = HEIGHT.load(Ordering::SeqCst) as i32;
-    let res = get_or_create_resources(bar_height, colors);
+unsafe fn draw_bar(
+    hdc: HDC,
+    rc: RECT,
+    snap: &BarSnapshot,
+    colors: &BarColors,
+    dpi: u32,
+) -> Vec<(u32, RECT)> {
+    // Paddings are sizes at 100 % scaling; the bar's height is already in
+    // physical pixels for its monitor.
+    let px = |v: i32| dwmend_platform::dpi::scale(v, dpi);
+    // Resolve cached GDI handles for the current (height, dpi, colors). On
+    // the first paint after startup (or after a config reload that changed
+    // colors) this allocates; thereafter it's a lookup.
+    let res = get_or_create_resources(rc.bottom - rc.top, dpi, colors);
 
     // Snapshot segment toggles once for the whole paint so a concurrent
     // `set_segments` mid-frame can't make the layout inconsistent (e.g.
@@ -1360,10 +1412,10 @@ unsafe fn draw_bar(hdc: HDC, rc: RECT, snap: &BarSnapshot, colors: &BarColors) -
     // tracks the bar height so a taller bar gets a proportionally larger
     // logo. We load (with `LR_SHARED`) on the first paint and cache the
     // handle for the rest of the session.
-    let icon_pad_left = 6;
-    let icon_pad_right = 6;
+    let icon_pad_left = px(6);
+    let icon_pad_right = px(6);
     let bar_inner_h = rc.bottom - rc.top;
-    let icon_size = (bar_inner_h - 8).clamp(16, 32);
+    let icon_size = (bar_inner_h - px(8)).clamp(px(16), px(32));
     let icon_zone_left = rc.left + icon_pad_left;
     let icon_zone_right = if !segments.icon {
         // Segment off — pills start flush left so disabling the icon
@@ -1397,7 +1449,7 @@ unsafe fn draw_bar(hdc: HDC, rc: RECT, snap: &BarSnapshot, colors: &BarColors) -
     // ---- workspace pills (left side) ----
     // Pill spans the full bar height — no top/bottom inset — with a small
     // horizontal padding so adjacent pills don't touch.
-    let pill_w = (rc.bottom - rc.top) - 6;
+    let pill_w = (rc.bottom - rc.top) - px(6);
     let mut x = icon_zone_right;
     // Hit-test cache built up alongside the visual paint so the wnd_proc
     // can route `WM_LBUTTONUP` to the correct workspace without re-running
@@ -1447,7 +1499,7 @@ unsafe fn draw_bar(hdc: HDC, rc: RECT, snap: &BarSnapshot, colors: &BarColors) -
             // SAFETY: hdc valid and font is selected for the whole draw_bar call.
             unsafe { draw_centered_text(hdc, pill, &label, text_color, DRAW_TEXT_FORMAT(0)) };
 
-            x += pill_w + 4;
+            x += pill_w + px(4);
         }
     }
     let pill_zone_right = x;
@@ -1470,11 +1522,11 @@ unsafe fn draw_bar(hdc: HDC, rc: RECT, snap: &BarSnapshot, colors: &BarColors) -
         };
         let s = format!("{}:{:02} {}", h12, now.wMinute, suffix);
         let w = measure_text(hdc, &s);
-        let right = rc.right - 10;
+        let right = rc.right - px(10);
         let left = right - w;
         (Some(s), left, right)
     } else {
-        let edge = rc.right - 10;
+        let edge = rc.right - px(10);
         (None, edge, edge)
     };
 
@@ -1489,7 +1541,7 @@ unsafe fn draw_bar(hdc: HDC, rc: RECT, snap: &BarSnapshot, colors: &BarColors) -
     };
     let (battery_zone_left, battery_zone_right) = if let Some(ref s) = battery_str {
         let w = measure_text(hdc, s);
-        let right = clock_left - 12;
+        let right = clock_left - px(12);
         let left = right - w;
         (Some(left), Some(right))
     } else {
@@ -1508,7 +1560,7 @@ unsafe fn draw_bar(hdc: HDC, rc: RECT, snap: &BarSnapshot, colors: &BarColors) -
     };
     let (network_zone_left, network_zone_right) = if let Some(ref s) = network_str {
         let w = measure_text(hdc, s);
-        let right = network_anchor_right - 10;
+        let right = network_anchor_right - px(10);
         let left = right - w;
         (Some(left), Some(right))
     } else {
@@ -1524,7 +1576,7 @@ unsafe fn draw_bar(hdc: HDC, rc: RECT, snap: &BarSnapshot, colors: &BarColors) -
     let label_box = if segments.pause_indicator {
         snap.right_label.as_ref().map(|label| {
             let w = measure_text(hdc, label);
-            let right = right_anchor_left - 10;
+            let right = right_anchor_left - px(10);
             let left = right - w;
             right_zone_left = left;
             (left, right)
@@ -1534,8 +1586,8 @@ unsafe fn draw_bar(hdc: HDC, rc: RECT, snap: &BarSnapshot, colors: &BarColors) -
     };
 
     // ---- focused title (centred between pills and right zone) ----
-    let safe_left = pill_zone_right + 10;
-    let safe_right = right_zone_left - 10;
+    let safe_left = pill_zone_right + px(10);
+    let safe_right = right_zone_left - px(10);
     let safe_w = safe_right - safe_left;
     if segments.focused_title && safe_w > 0 && !snap.focused_title.is_empty() {
         let title_w = measure_text(hdc, &snap.focused_title);
