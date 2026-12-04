@@ -44,13 +44,18 @@ impl WindowManager {
 
         if let Some((mid, _)) = best {
             self.focused_monitor = Some(mid.clone());
-            // Adopt the focused window of the new monitor's workspace.
-            if let Some(m) = self.monitors.get(&mid)
-                && let Some(ws) = self.workspaces.get(&m.current_workspace)
-                && let Some(w) = ws.tree.focused()
-            {
-                self.apply_focus_borders(Some(w));
-                self.focused_window = Some(w);
+            // Adopt the focused window of the new monitor's workspace. If
+            // that workspace is empty, nothing is focused any more, as when
+            // switching to an empty workspace: the window left on the other
+            // monitor mustn't keep keyboard focus (or be what `close` hits).
+            let target = self
+                .monitors
+                .get(&mid)
+                .and_then(|m| self.workspaces.get(&m.current_workspace))
+                .and_then(|ws| ws.tree.focused());
+            self.apply_focus_borders(target);
+            self.focused_window = target;
+            if let Some(w) = target {
                 let _ = dwmend_platform::window::Window(w.0).focus();
             }
         }
@@ -354,5 +359,40 @@ impl WindowManager {
         crate::ui::bar::sync_monitors(specs);
 
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ids::{MonitorId, WindowId, WorkspaceId};
+    use crate::state::{AlreadyVisibleBehaviour, Gaps, WindowManager};
+    use dwmend_platform::monitor::MonitorInfo;
+    use dwmend_platform::{Direction, Rect};
+
+    #[test]
+    fn focusing_a_monitor_with_an_empty_workspace_clears_window_focus() {
+        let monitor = |idx: i32| MonitorInfo {
+            hmonitor: idx as isize,
+            stable_id: format!("M{idx}"),
+            friendly_name: String::new(),
+            bounds: Rect::new(idx * 1920, 0, 1920, 1080),
+            work_area: Rect::new(idx * 1920, 0, 1920, 1080),
+            dpi: 96,
+            primary: idx == 0,
+        };
+        let mut wm = WindowManager::new(
+            vec![monitor(0), monitor(1)],
+            2,
+            Gaps::default(),
+            AlreadyVisibleBehaviour::Swap,
+        )
+        .unwrap();
+        let ws1 = wm.workspaces.get_mut(&WorkspaceId(1)).unwrap();
+        ws1.tree.insert(WindowId(7), Rect::new(0, 0, 1920, 1080));
+        wm.focused_window = Some(WindowId(7));
+
+        wm.focus_monitor_direction(Direction::Right).unwrap();
+        assert_eq!(wm.focused_monitor, Some(MonitorId("M1".into())));
+        assert_eq!(wm.focused_window, None);
     }
 }

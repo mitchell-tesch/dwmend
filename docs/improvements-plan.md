@@ -171,7 +171,7 @@ Items #11 to #26 keep their numbers from the original review. N1 was found durin
 
 ### A. Look and feel
 
-**#11 High-DPI scaling (M).** The bar, toasts (fixed at 320×40), peek, gaps and border width are all raw pixels, so the bar is tiny on a 150 to 200 % display. DWMend already reads each monitor's DPI (it appears in `query state`) but doesn't use it.
+**#11 High-DPI scaling (M). Done.** The bar, toasts (fixed at 320×40), peek, gaps and border width are all raw pixels, so the bar is tiny on a 150 to 200 % display. DWMend already reads each monitor's DPI (it appears in `query state`) but doesn't use it.
 - Scale per monitor: the bar's height and font, toast size, peek thumbnails, border width and gaps.
 - Re-scale on `WM_DPICHANGED` and on display topology changes.
 - Files: [ui/bar.rs](../crates/dwmend/src/ui/bar.rs), [ui/toast.rs](../crates/dwmend/src/ui/toast.rs), [ui/peek.rs](../crates/dwmend/src/ui/peek.rs), [focus_border.rs](../crates/dwmend-platform/src/focus_border.rs), [monitor.rs](../crates/dwmend/src/monitor.rs).
@@ -309,7 +309,7 @@ Fix:
 - At an edge, continue onto the neighbouring monitor: focus its nearest tile, or move the window onto its workspace.
 - Files: `focus_direction` and `move_focused_direction` in [state/commands.rs](../crates/dwmend/src/state/commands.rs), and `focus_monitor_direction` in [state/monitors.rs](../crates/dwmend/src/state/monitors.rs).
 - Needs a second monitor to test. Machine B has two.
-- **Found 2026-12-04 (pre-existing): focus is left behind on an empty monitor.** When `focus_monitor` lands on a monitor whose workspace is empty, `focus_monitor_direction` changes `focused_monitor` but keeps `focused_window`, and keyboard focus, on the window on the other monitor. So `close` would close that window, and `query focused` / `focus_changed` name a window that isn't on the focused workspace. Fix: in that case clear the focus like switching to an empty workspace does, with `apply_focus_borders(None)` and `focused_window = None` (the focus sink takes keyboard focus).
+- **Found 2026-12-04 (pre-existing): focus is left behind on an empty monitor.** When `focus_monitor` lands on a monitor whose workspace is empty, `focus_monitor_direction` changes `focused_monitor` but keeps `focused_window`, and keyboard focus, on the window on the other monitor. So `close` would close that window, and `query focused` / `focus_changed` name a window that isn't on the focused workspace. Fix: in that case clear the focus like switching to an empty workspace does, with `apply_focus_borders(None)` and `focused_window = None` (the focus sink takes keyboard focus). **Fixed in batch 3**, with a unit test.
 - **Seen 2026-12-04: focus flicker.** Switching the other monitor to a workspace with a window produced `focus_changed` events Notepad → the terminal on the first monitor → Notepad within 50 ms. Something briefly takes the foreground back mid-switch. Check whether it's DWMend's own activation order.
 
 **#21 Hyprland-style layout controls (M–L).**
