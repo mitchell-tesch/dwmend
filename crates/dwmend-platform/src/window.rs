@@ -23,11 +23,12 @@ use windows::Win32::System::Threading::{
     PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GA_ROOTOWNER, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor, GetClassNameW,
-    GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowRect, GetWindowTextW,
-    GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SW_HIDE,
-    SW_RESTORE, SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindowAsync, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE, WS_CAPTION,
+    GA_ROOT, GA_ROOTOWNER, GCLP_HICON, GCLP_HICONSM, GW_OWNER, GWL_EXSTYLE, GWL_STYLE, GetAncestor,
+    GetClassLongPtrW, GetClassNameW, GetForegroundWindow, GetWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, ICON_BIG, ICON_SMALL, ICON_SMALL2,
+    IsIconic, IsWindow, IsWindowVisible, IsZoomed, PostMessageW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SendMessageTimeoutW, SetForegroundWindow,
+    ShowWindowAsync, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_GETICON, WS_CAPTION,
 };
 use windows::core::PWSTR;
 
@@ -332,6 +333,38 @@ impl Window {
                 .ok()
                 .map_err(|e| eyre!("SetForegroundWindow failed: {e}"))
         }
+    }
+
+    /// The window's icon (an `HICON`, owned by its process; don't destroy
+    /// it), or `None` if it has none. Asks the window first, giving up after
+    /// 50 ms or at once if it's hung, then falls back to its class icon.
+    pub fn icon(self) -> Option<isize> {
+        for kind in [ICON_BIG, ICON_SMALL2, ICON_SMALL] {
+            let mut icon = 0usize;
+            // SAFETY: WM_GETICON takes no pointers; `icon` is a valid out-param.
+            let sent = unsafe {
+                SendMessageTimeoutW(
+                    self.hwnd(),
+                    WM_GETICON,
+                    WPARAM(kind as usize),
+                    LPARAM(0),
+                    SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                    50,
+                    Some(&mut icon),
+                )
+            };
+            if sent.0 == 0 {
+                break; // hung or gone: don't wait on it again
+            }
+            if icon != 0 {
+                return Some(icon as isize);
+            }
+        }
+        [GCLP_HICON, GCLP_HICONSM].into_iter().find_map(|index| {
+            // SAFETY: GetClassLongPtrW is safe with any HWND.
+            let icon = unsafe { GetClassLongPtrW(self.hwnd(), index) };
+            (icon != 0).then_some(icon as isize)
+        })
     }
 
     /// Politely ask the window to close (sends `WM_CLOSE`).

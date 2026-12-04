@@ -4,7 +4,7 @@
 //! * Parsing "SUPER+SHIFT+H" → `(Mods, VK)` plus "focus left" → `Command`.
 //! * Building the `HotkeyTable` consumed by `dwmend_platform::keyboard::start`.
 
-use crate::commands::{Command, WorkspaceTarget};
+use crate::commands::{Command, PeekScope, WorkspaceTarget};
 use crate::ids::WorkspaceId;
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
@@ -161,6 +161,43 @@ impl HotkeyRouter {
             .map(|(combo, id)| (*combo, *id))
             .collect()
     }
+}
+
+// ---- peek keys -------------------------------------------------------------
+
+/// Ids for [`peek_keys`], well clear of the router's (which count from 1).
+const PEEK_KEY_ID_BASE: u32 = 0xF000_0000;
+
+/// The plain keys peek takes while it's open, and what each one does.
+fn peek_key_commands() -> [(Combo, Command); 8] {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        VK_DOWN, VK_ESCAPE, VK_LEFT, VK_RETURN, VK_RIGHT, VK_TAB, VK_UP,
+    };
+    let none = Mods::empty();
+    [
+        ((none, VK_ESCAPE.0), Command::PeekDismiss),
+        ((none, VK_RETURN.0), Command::PeekConfirm),
+        ((none, VK_LEFT.0), Command::PeekNavigate(Direction::Left)),
+        ((none, VK_RIGHT.0), Command::PeekNavigate(Direction::Right)),
+        ((none, VK_UP.0), Command::PeekNavigate(Direction::Up)),
+        ((none, VK_DOWN.0), Command::PeekNavigate(Direction::Down)),
+        ((none, VK_TAB.0), Command::PeekCycle(1)),
+        ((Mods::SHIFT, VK_TAB.0), Command::PeekCycle(-1)),
+    ]
+}
+
+/// The hotkeys to register while peek is open.
+pub fn peek_keys() -> Vec<(Combo, HotkeyId)> {
+    (PEEK_KEY_ID_BASE..)
+        .zip(peek_key_commands())
+        .map(|(id, (combo, _))| (combo, HotkeyId(id)))
+        .collect()
+}
+
+/// The command for one of [`peek_keys`], or `None` for any other id.
+pub fn peek_key_command(id: HotkeyId) -> Option<Command> {
+    let i = id.0.checked_sub(PEEK_KEY_ID_BASE)? as usize;
+    peek_key_commands().into_iter().nth(i).map(|(_, cmd)| cmd)
 }
 
 // ---- combo parser ----------------------------------------------------------
@@ -383,7 +420,13 @@ pub fn parse_action(s: &str) -> Result<Command> {
         "toggle_pause" => Ok(Command::TogglePause),
         "reload_config" => Ok(Command::ReloadConfig),
         "quit" => Ok(Command::Quit),
-        "peek_toggle" => Ok(Command::PeekToggle),
+        "peek_toggle" => match parts.next() {
+            None => Ok(Command::PeekToggle(PeekScope::Workspace)),
+            Some("all") => Ok(Command::PeekToggle(PeekScope::All)),
+            Some(other) => Err(eyre!(
+                "peek_toggle: expected `all` or nothing, got `{other}`"
+            )),
+        },
         "peek_confirm" => Ok(Command::PeekConfirm),
         "notify" => {
             // Grammar: `notify <level> <text...>`. The level is one
@@ -685,12 +728,35 @@ mod tests {
     fn parse_peek_actions() {
         assert!(matches!(
             parse_action("peek_toggle").unwrap(),
-            Command::PeekToggle
+            Command::PeekToggle(PeekScope::Workspace)
         ));
+        assert!(matches!(
+            parse_action("peek_toggle all").unwrap(),
+            Command::PeekToggle(PeekScope::All)
+        ));
+        assert!(parse_action("peek_toggle everything").is_err());
         assert!(matches!(
             parse_action("peek_confirm").unwrap(),
             Command::PeekConfirm
         ));
+    }
+
+    #[test]
+    fn peek_keys_map_back_to_their_commands() {
+        let keys = peek_keys();
+        let command = |vk: u16, mods: Mods| {
+            let (_, id) = keys.iter().find(|(c, _)| *c == (mods, vk)).unwrap();
+            peek_key_command(*id).unwrap()
+        };
+        assert!(matches!(command(0x1B, Mods::empty()), Command::PeekDismiss));
+        assert!(matches!(
+            command(0x26, Mods::empty()),
+            Command::PeekNavigate(Direction::Up)
+        ));
+        assert!(matches!(command(0x09, Mods::SHIFT), Command::PeekCycle(-1)));
+        // Router ids aren't peek keys.
+        assert!(peek_key_command(HotkeyId(1)).is_none());
+        assert!(peek_key_command(HotkeyId(PEEK_KEY_ID_BASE + 8)).is_none());
     }
 
     #[test]

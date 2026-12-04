@@ -171,6 +171,7 @@ pub fn run_daemon() -> Result<()> {
     // Done before bar startup so the very first click after the bar is
     // shown is dispatched correctly.
     ui::bar::set_command_tx(cmd_tx.clone());
+    ui::peek::set_command_tx(cmd_tx.clone());
     reaper::start(cmd_tx.clone(), Duration::from_secs(5));
     let _watcher = watcher::start(&config_path, cmd_tx.clone())?;
     {
@@ -445,7 +446,9 @@ pub fn run_daemon() -> Result<()> {
             recv(key_rx) -> hk => {
                 let Ok(hk) = hk else { break };
                 event_count += 1;
-                let Some(cmd) = router.command_for(hk.id) else {
+                let Some(cmd) = hotkey::peek_key_command(hk.id)
+                    .or_else(|| router.command_for(hk.id))
+                else {
                     tracing::debug!(?hk, "hotkey id with no mapped command (config reload race?)");
                     continue;
                 };

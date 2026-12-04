@@ -54,6 +54,10 @@ static WIDTH: AtomicI32 = AtomicI32::new(4);
 static RADIUS: AtomicI32 = AtomicI32::new(DEFAULT_RADIUS);
 static LISTENER_TID: AtomicIsize = AtomicIsize::new(0);
 static VISIBLE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// While set, the border stays hidden (an overlay such as peek is up).
+static SUPPRESSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// Where the border should be, so lifting the suppression can put it back.
+static TARGET: Mutex<Option<Rect>> = Mutex::new(None);
 
 // Cached geometry of the most recently installed `SetWindowRgn` ring.
 // Initialised to -1 so the first `place_overlay` call always rebuilds.
@@ -118,6 +122,10 @@ pub fn start(width: i32, color: u32, radius: i32) -> Result<()> {
 /// corner radius are sizes at 100 % scaling, scaled for the target's
 /// monitor (Windows 11's own corner rounding scales the same way).
 pub fn show_around(target: Rect) {
+    *TARGET.lock() = Some(target);
+    if SUPPRESSED.load(Ordering::SeqCst) {
+        return;
+    }
     let Some(&h) = OVERLAY.get() else { return };
     let hwnd = HWND(h as *mut _);
     let monitor = crate::monitor::at(target);
@@ -135,6 +143,30 @@ pub fn show_around(target: Rect) {
 
 /// Hide the border entirely (no focused window, or paused).
 pub fn hide() {
+    *TARGET.lock() = None;
+    hide_window();
+}
+
+/// Keep the border hidden while `on`, e.g. while peek's overlay is up
+/// (both are top-most, so the border could land on top of it). Calls to
+/// [`show_around`] meanwhile only record where it belongs; turning this
+/// off shows it there again.
+pub fn set_suppressed(on: bool) {
+    if SUPPRESSED.swap(on, Ordering::SeqCst) == on {
+        return;
+    }
+    if on {
+        hide_window();
+    } else {
+        // Copied out first: `show_around` takes the lock again.
+        let target = *TARGET.lock();
+        if let Some(target) = target {
+            show_around(target);
+        }
+    }
+}
+
+fn hide_window() {
     if !VISIBLE.swap(false, Ordering::SeqCst) {
         return;
     }
@@ -423,6 +455,19 @@ mod tests {
     use super::*;
 
     const AREA: Rect = Rect::new(0, 0, 1920, 1040);
+
+    // No border window exists in tests, so this only exercises the
+    // bookkeeping. It used to deadlock lifting the suppression.
+    #[test]
+    fn suppression_remembers_the_target_and_can_be_lifted() {
+        show_around(AREA);
+        set_suppressed(true);
+        show_around(Rect::new(8, 8, 100, 100));
+        set_suppressed(false);
+        assert_eq!(*TARGET.lock(), Some(Rect::new(8, 8, 100, 100)));
+        hide();
+        assert_eq!(*TARGET.lock(), None);
+    }
 
     #[test]
     fn ring_surrounds_a_window_clear_of_the_edges() {

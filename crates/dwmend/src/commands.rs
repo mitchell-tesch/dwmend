@@ -66,14 +66,21 @@ pub enum Command {
     Notify(crate::ui::toast::ToastLevel, String),
 
     // ---- window peek -----------
-    /// Open the workspace picker overlay (sticky mode), or close
-    /// it if it's already open. While the overlay is up, the
-    /// existing `focus left/right/up/down` bindings cycle the
-    /// highlight instead of moving WM focus.
-    PeekToggle,
+    /// Open the window picker overlay (sticky mode) for the focused
+    /// workspace or every workspace, or close it if it's already open.
+    /// While the overlay is up, the existing `focus left/right/up/down`
+    /// bindings move the highlight instead of moving WM focus.
+    PeekToggle(PeekScope),
     /// Commit the current peek selection: focus the highlighted
     /// window and dismiss. No-op when peek isn't open.
     PeekConfirm,
+    /// Close peek without picking (Esc while it's open).
+    PeekDismiss,
+    /// Move peek's highlight on its grid (the arrow keys while it's open).
+    PeekNavigate(Direction),
+    /// Move peek's highlight forward or back in reading order (Tab and
+    /// Shift+Tab while it's open).
+    PeekCycle(i32),
 
     Reap,
     Quit,
@@ -95,6 +102,15 @@ pub enum WorkspaceTarget {
     Prev,
     /// The workspace the monitor showed before its current one.
     BackAndForth,
+}
+
+/// Which windows peek shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeekScope {
+    /// The focused workspace's.
+    Workspace,
+    /// Every workspace's, grouped by workspace.
+    All,
 }
 
 impl Command {
@@ -123,8 +139,11 @@ pub fn dispatch(wm: &mut WindowManager, cmd: Command) -> Result<()> {
     // workspace, the picker just gets out of the way first).
     //
     // FocusDirection is intercepted INSIDE `wm.focus_direction` to
-    // cycle the highlight, so we don't dismiss for it here.
-    let preserves_peek = matches!(cmd, FocusDirection(_) | PeekToggle | PeekConfirm);
+    // move the highlight, so we don't dismiss for it here.
+    let preserves_peek = matches!(
+        cmd,
+        FocusDirection(_) | PeekToggle(_) | PeekConfirm | PeekNavigate(_) | PeekCycle(_)
+    );
     if !preserves_peek && crate::ui::peek::is_open() {
         crate::ui::peek::dismiss();
     }
@@ -166,8 +185,20 @@ pub fn dispatch(wm: &mut WindowManager, cmd: Command) -> Result<()> {
         FocusMonitor(d) => wm.focus_monitor_direction(d),
         MoveToMonitor(d) => wm.move_focused_to_monitor(d),
 
-        PeekToggle => wm.peek_toggle(),
+        PeekToggle(scope) => wm.peek_toggle(scope),
         PeekConfirm => wm.peek_confirm(),
+        PeekDismiss => {
+            crate::ui::peek::dismiss();
+            Ok(())
+        }
+        PeekNavigate(dir) => {
+            crate::ui::peek::navigate(dir);
+            Ok(())
+        }
+        PeekCycle(delta) => {
+            crate::ui::peek::cycle(delta);
+            Ok(())
+        }
 
         TogglePause => {
             wm.paused = !wm.paused;

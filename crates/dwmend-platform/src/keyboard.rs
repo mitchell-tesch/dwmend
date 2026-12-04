@@ -29,6 +29,8 @@
 //!
 //! [`restart`] swaps in a different table (config reload, pause / resume) by
 //! stopping that thread, which releases its hotkeys, and starting a new one.
+//! [`set_extra`] adds a few combos on top without a restart, e.g. Esc and
+//! the arrow keys while the peek overlay is open.
 
 use crate::Result;
 use color_eyre::eyre::eyre;
@@ -50,8 +52,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, HWND_MESSAGE,
-    MSG, PostThreadMessageW, RegisterClassExW, TranslateMessage, WINDOW_EX_STYLE, WM_DESTROY,
-    WM_HOTKEY, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPED,
+    MSG, PostThreadMessageW, RegisterClassExW, TranslateMessage, WINDOW_EX_STYLE, WM_APP,
+    WM_DESTROY, WM_HOTKEY, WM_QUIT, WNDCLASSEXW, WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 
@@ -125,6 +127,20 @@ struct Listener {
 /// supervisor tick to detect silent thread death.
 static LISTENER_ALIVE: AtomicBool = AtomicBool::new(false);
 
+/// Extra hotkeys registered on top of the table, e.g. Esc and the arrow keys
+/// while an overlay is open. Kept here so a restarted listener registers
+/// them too.
+static EXTRA: Mutex<Vec<(Combo, HotkeyId)>> = Mutex::new(Vec::new());
+
+/// Thread message asking the listener to re-read [`EXTRA`].
+const WM_SYNC_EXTRA: u32 = WM_APP + 1;
+
+/// Win32 ids for the extra hotkeys start here, clear of the table's.
+const EXTRA_WIN_ID_BASE: i32 = 0x8000;
+
+/// How many times a listener has changed its extras; tests wait on it.
+static EXTRA_SYNCS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 /// How long to wait for a listener thread to register its hotkeys, or to
 /// exit and release them.
 const THREAD_TIMEOUT: Duration = Duration::from_millis(500);
@@ -187,8 +203,31 @@ pub fn restart(table: HotkeyTable) -> Result<Vec<Combo>> {
     spawn_listener(table)
 }
 
+/// Register `keys` in addition to the table, replacing any earlier extras;
+/// an empty list releases them. Combos already in the table keep their
+/// table binding. Returns at once: the listener thread registers them
+/// shortly after, and failures are only logged.
+pub fn set_extra(keys: Vec<(Combo, HotkeyId)>) {
+    *lock_extra() = keys;
+    if let Some(listener) = lock_listener().as_ref() {
+        post_sync_extra(listener.tid);
+    }
+}
+
 fn lock_listener() -> MutexGuard<'static, Option<Listener>> {
     LISTENER.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock_extra() -> MutexGuard<'static, Vec<(Combo, HotkeyId)>> {
+    EXTRA.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn post_sync_extra(tid: u32) {
+    // SAFETY: posting to a thread id is always safe; it fails harmlessly if
+    // the thread has already exited.
+    unsafe {
+        let _ = PostThreadMessageW(tid, WM_SYNC_EXTRA, WPARAM(0), LPARAM(0));
+    }
 }
 
 fn post_quit(tid: u32) {
@@ -241,6 +280,8 @@ fn spawn_listener(table: HotkeyTable) -> Result<Vec<Combo>> {
     let ready = ready_rx.recv_timeout(THREAD_TIMEOUT);
     // Tracked even if it failed to start, so the next restart joins it.
     *lock_listener() = Some(Listener { handle, tid });
+    // Extras set while the thread was starting may have missed it.
+    post_sync_extra(tid);
     match ready {
         Ok(failed) => Ok(failed),
         Err(RecvTimeoutError::Disconnected) => {
@@ -299,6 +340,10 @@ fn run_listener_thread(table: HotkeyTable, ready: Sender<Vec<Combo>>) {
     );
     let _ = ready.send(conflicts);
 
+    let mut extra_keys: Vec<(Combo, HotkeyId)> = Vec::new();
+    let mut extra_index: HashMap<i32, (HotkeyId, Mods, u16)> = HashMap::new();
+    sync_extra(hwnd, &table, &mut extra_keys, &mut extra_index);
+
     // Message pump. WM_HOTKEY arrives here for each registered combo. No
     // window filter: `WM_QUIT` is a thread message, which GetMessage only
     // returns when it isn't restricted to one window.
@@ -310,9 +355,14 @@ fn run_listener_thread(table: HotkeyTable, ready: Sender<Vec<Combo>>) {
             // WM_QUIT (0) or error (-1).
             break;
         }
+        if msg.message == WM_SYNC_EXTRA {
+            sync_extra(hwnd, &table, &mut extra_keys, &mut extra_index);
+            continue;
+        }
         if msg.message == WM_HOTKEY {
             let win_id = msg.wParam.0 as i32;
-            if let Some(&(our_id, mods, vk)) = index.get(&win_id)
+            if let Some(&(our_id, mods, vk)) =
+                index.get(&win_id).or_else(|| extra_index.get(&win_id))
                 && let Some(tx) = EVENT_TX.get()
             {
                 let _ = tx.try_send(HotkeyMatch {
@@ -331,13 +381,47 @@ fn run_listener_thread(table: HotkeyTable, ready: Sender<Vec<Combo>>) {
     }
 
     // Cleanup.
-    for &win_id in index.keys() {
+    for &win_id in index.keys().chain(extra_index.keys()) {
         // SAFETY: hwnd valid; win_id was successfully registered above.
         let _ = unsafe { UnregisterHotKey(Some(hwnd), win_id) };
     }
     // SAFETY: hwnd valid.
     let _ = unsafe { DestroyWindow(hwnd) };
     tracing::info!("hotkey listener exited");
+}
+
+/// Bring the registered extras in line with [`EXTRA`]. Runs on the listener
+/// thread, which owns the registrations.
+fn sync_extra(
+    hwnd: HWND,
+    table: &HotkeyTable,
+    current: &mut Vec<(Combo, HotkeyId)>,
+    index: &mut HashMap<i32, (HotkeyId, Mods, u16)>,
+) {
+    let wanted = lock_extra().clone();
+    if wanted == *current {
+        return;
+    }
+    for &win_id in index.keys() {
+        // SAFETY: hwnd valid; win_id was registered by this thread.
+        let _ = unsafe { UnregisterHotKey(Some(hwnd), win_id) };
+    }
+    index.clear();
+    for (win_id, &((mods, vk), our_id)) in (EXTRA_WIN_ID_BASE..).zip(wanted.iter()) {
+        if table.contains_key(&(mods, vk)) {
+            continue;
+        }
+        // SAFETY: as for the table's hotkeys.
+        match unsafe { RegisterHotKey(Some(hwnd), win_id, mods.to_win32(), vk as u32) } {
+            Ok(()) => {
+                index.insert(win_id, (our_id, mods, vk));
+            }
+            Err(e) => tracing::warn!("extra hotkey {mods:?}+{vk:#x} failed to register: {e}"),
+        }
+    }
+    tracing::debug!(registered = index.len(), "extra hotkeys updated");
+    *current = wanted;
+    EXTRA_SYNCS.fetch_add(1, Ordering::SeqCst);
 }
 
 fn create_message_window() -> Option<HWND> {
@@ -416,7 +500,7 @@ fn utf16(bytes: &[u8]) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use windows::Win32::UI::Input::KeyboardAndMouse::VK_F24;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{VK_F23, VK_F24};
 
     // The only test that may call `start` (it works once per process). An
     // empty table registers no hotkeys, so it doesn't clash with a running
@@ -443,6 +527,36 @@ mod tests {
             // SAFETY: registered above on this thread.
             let _ = unsafe { UnregisterHotKey(None, 1) };
         }
+
+        // Extras: taken while set (also after a restart), free once cleared.
+        // Probing registers the combo for a moment, so wait for the
+        // listener to finish each change before probing, once.
+        let extra = (Mods::all(), VK_F23.0);
+        let taken = || {
+            // SAFETY: no window; released straight away if it succeeds.
+            let ok = unsafe { RegisterHotKey(None, 2, extra.0.to_win32(), extra.1 as u32) }.is_ok();
+            if ok {
+                // SAFETY: registered just above on this thread.
+                let _ = unsafe { UnregisterHotKey(None, 2) };
+            }
+            !ok
+        };
+        let synced_after = |action: &dyn Fn()| {
+            let before = EXTRA_SYNCS.load(Ordering::SeqCst);
+            action();
+            let deadline = Instant::now() + THREAD_TIMEOUT;
+            while EXTRA_SYNCS.load(Ordering::SeqCst) == before && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        synced_after(&|| set_extra(vec![(extra, HotkeyId(99))]));
+        assert!(taken(), "extra hotkey registered");
+        synced_after(&|| {
+            restart(HotkeyTable::new()).expect("restart");
+        });
+        assert!(taken(), "extra hotkey kept across a restart");
+        synced_after(&|| set_extra(Vec::new()));
+        assert!(!taken(), "extra hotkey released");
 
         stop_listener().expect("stop");
         assert!(!is_alive());

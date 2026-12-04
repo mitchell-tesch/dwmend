@@ -2,6 +2,7 @@
 //! monocle and stack toggles, float toggle, and close.
 
 use super::{FALLBACK_FLOAT_RECT, WindowManager};
+use crate::commands::PeekScope;
 use crate::ids::{WindowId, WorkspaceId};
 use crate::window::WindowMode;
 use color_eyre::Result;
@@ -12,16 +13,10 @@ use dwmend_platform::{Direction, Rect};
 impl WindowManager {
     pub fn focus_direction(&mut self, dir: Direction) -> Result<()> {
         // Peek interception: while the picker is open, directional
-        // focus keys cycle the highlight instead of moving WM focus.
-        // Left/Up step backward; Right/Down step forward — matches
-        // the single-row layout of the picker (and the natural
-        // semantics of "previous"/"next" in a horizontal list).
+        // focus keys move the highlight on its grid instead of moving
+        // WM focus.
         if crate::ui::peek::is_open() {
-            let delta = match dir {
-                Direction::Left | Direction::Up => -1,
-                Direction::Right | Direction::Down => 1,
-            };
-            crate::ui::peek::cycle(delta);
+            crate::ui::peek::navigate(dir);
             return Ok(());
         }
         let ws_id = self
@@ -587,90 +582,114 @@ impl WindowManager {
     }
 
     /// Open the peek picker if closed; dismiss it if open. The
-    /// picker shows every managed window on the focused workspace
-    /// (tiled + floating, including stack members other than the
-    /// active one). The currently-focused window starts highlighted
-    /// so a quick toggle-then-confirm is a no-op.
+    /// picker shows every managed window (tiled + floating, including
+    /// stack members other than the active one) on the focused
+    /// workspace, or with [`PeekScope::All`] on every workspace, a
+    /// labelled group each. The currently-focused window starts
+    /// highlighted so a quick toggle-then-confirm is a no-op.
     ///
-    /// No-op when there is no focused workspace, or when the
-    /// workspace is empty.
-    pub fn peek_toggle(&mut self) -> Result<()> {
+    /// No-op when there is no focused monitor, or no windows to show.
+    pub fn peek_toggle(&mut self, scope: PeekScope) -> Result<()> {
         if crate::ui::peek::is_open() {
             crate::ui::peek::dismiss();
             return Ok(());
         }
-        let Some(ws_id) = self.focused_workspace_id() else {
-            return Ok(());
-        };
         let Some(focused_mid) = self.focused_monitor.clone() else {
             return Ok(());
         };
         let Some(monitor) = self.monitors.get(&focused_mid) else {
             return Ok(());
         };
-        let Some(workspace) = self.workspaces.get(&ws_id) else {
-            return Ok(());
-        };
+        let focused_ws = self.focused_workspace_id();
 
-        // Build the source list. Use `all_windows` so stack members
-        // and floating windows are both pickable — the user can
-        // peek any window they couldn't otherwise reach with
-        // direction keys.
-        let mut sources: Vec<crate::ui::peek::PeekSource> = Vec::new();
-        for wid in workspace.all_windows() {
-            // Resolve title via the cached `ManagedWindow` rather
-            // than going back to Win32, which can fail for windows
-            // that died mid-pick. An empty title still renders
-            // (just shows blank text).
-            let title = self
-                .windows
-                .get(&wid)
-                .map(|mw| mw.title.clone())
-                .unwrap_or_default();
-            sources.push(crate::ui::peek::PeekSource {
-                window_id: wid,
-                source_hwnd: wid.0,
-                title,
-            });
-        }
-        if sources.is_empty() {
-            return Ok(());
-        }
+        let groups = self
+            .workspaces
+            .iter()
+            .filter(|(id, _)| scope == PeekScope::All || Some(**id) == focused_ws)
+            .map(|(id, ws)| crate::ui::peek::PeekGroup {
+                label: (scope == PeekScope::All).then(|| match &ws.name {
+                    Some(name) => format!("{} {name}", id.0),
+                    None => id.0.to_string(),
+                }),
+                // Titles come from the cached `ManagedWindow`s, which
+                // can't fail for a window that died mid-pick. Minimised
+                // windows have left the layout but not the workspace;
+                // they follow the laid-out ones.
+                sources: {
+                    let mut ids = ws.all_windows();
+                    let mut away: Vec<WindowId> = self
+                        .windows
+                        .iter()
+                        .filter(|(w, mw)| mw.workspace == *id && !ids.contains(w))
+                        .map(|(w, _)| *w)
+                        .collect();
+                    away.sort_by_key(|w| w.0);
+                    ids.extend(away);
+                    ids
+                }
+                .into_iter()
+                .map(|wid| crate::ui::peek::PeekSource {
+                    window_id: wid,
+                    source_hwnd: wid.0,
+                    title: self
+                        .windows
+                        .get(&wid)
+                        .map(|mw| mw.title.clone())
+                        .unwrap_or_default(),
+                })
+                .collect(),
+            })
+            .collect();
 
         crate::ui::peek::open(
             crate::ui::peek::PeekMonitor {
                 bounds: monitor.info.bounds,
                 dpi: monitor.info.dpi,
             },
-            sources,
+            groups,
             self.focused_window,
         );
         Ok(())
     }
 
     /// Commit the current peek selection: focus the highlighted
-    /// window and close the picker. No-op when peek isn't open.
+    /// window and close the picker. A window on a hidden workspace
+    /// brings its workspace to the focused monitor; a minimised one is
+    /// restored. No-op when peek isn't open.
     pub fn peek_confirm(&mut self) -> Result<()> {
         let Some(target) = crate::ui::peek::confirm() else {
             return Ok(());
         };
+        let result = self.focus_peeked(target);
+        // Peek kept the border hidden until the pick had focus.
+        dwmend_platform::focus_border::set_suppressed(false);
+        result
+    }
+
+    fn focus_peeked(&mut self, target: WindowId) -> Result<()> {
         // The window may have died between the picker opening and
-        // the user confirming (rare but possible). `windows.get`
-        // returning None means we silently skip the focus call.
-        if !self.windows.contains_key(&target) {
+        // the user confirming (rare but possible).
+        let Some(ws_id) = self.workspace_of_window(target) else {
             return Ok(());
+        };
+        let visible = self.workspaces.get_mut(&ws_id).is_some_and(|ws| {
+            ws.tree.focus(target);
+            ws.is_visible()
+        });
+        if !visible {
+            self.switch_workspace(ws_id)?;
+        } else if self.windows.get(&target).is_some_and(|mw| mw.hidden_by_us) {
+            // A stack member behind another: retiling with it focused
+            // shows it.
+            self.retile_workspace(ws_id)?;
         }
-        // Set WM focus pointers, then SetForegroundWindow so the
-        // user's keystrokes route to the picked window.
-        self.apply_focus_borders(Some(target));
-        self.focused_window = Some(target);
-        if let Err(e) = dwmend_platform::window::Window(target.0).focus() {
-            tracing::warn!(
-                error = %e,
-                hwnd = format!("{:#x}", target.0),
-                "peek_confirm: SetForegroundWindow failed"
-            );
+        let win = dwmend_platform::window::Window(target.0);
+        if win.is_minimized()
+            && let Err(e) = win.restore()
+        {
+            tracing::warn!(error = %e, hwnd = format!("{:#x}", target.0), "peek_confirm: restore failed");
         }
+        self.focus_window(target);
         Ok(())
     }
 }
