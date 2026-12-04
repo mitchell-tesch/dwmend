@@ -49,6 +49,9 @@ on_hidden_window_activated = "switch"
 # The modifier `$mod` stands for in [keybindings] below. Change it to move
 # every default binding at once, e.g. "SUPER" or "ALT+SHIFT".
 mod = "ALT"
+# Names shown on the bar's workspace pills after the number, keyed by
+# workspace number, e.g. { 1 = "web", 2 = "code", 5 = "chat" }.
+workspace_names = {}
 
 [bar]
 # Bar height in pixels. The bar registers with Windows as an app bar, so
@@ -63,6 +66,9 @@ show_clock           = true
 show_battery         = true
 show_network         = true
 show_pause_indicator = true
+# The layout of the bar's workspace after the pills, dwm-style:
+# [\] dwindle, [@] spiral, [M] monocle.
+show_layout          = true
 
 [bar.colors]
 # Bar theme. Each value is a "#RRGGBB" string; bad colors fall back to
@@ -156,6 +162,17 @@ highlight     = ""
 #   workspace <N>            (switch to workspace N)
 #   move_to_workspace <N>    (move focused window to workspace N and follow it)
 #   send_to_workspace <N>    (move focused window to workspace N; you stay put)
+#                            Instead of N, all three also take:
+#                              next / prev     the next or previous workspace
+#                                              with windows, wrapping round,
+#                                              skipping any shown on another
+#                                              monitor (scrolling over the bar
+#                                              does the same)
+#                              back_and_forth  the workspace this monitor
+#                                              showed before
+#                            These ship unbound; e.g. "$mod+`" = "workspace
+#                            back_and_forth", "$mod+COMMA" = "workspace prev",
+#                            "$mod+PERIOD" = "workspace next".
 #   focus_monitor  <left|right|up|down>
 #   toggle_float
 #   toggle_monocle

@@ -17,8 +17,8 @@ A lightweight (and opinionated) tiling window manager for Windows 11, inspired b
 - **Lightweight** — single daemon binary.
 - **No elevation, no console window** — runs as a normal user, invisibly in the background: `dwmend.exe` has no console window, and `dwmendc.exe` is its console twin for terminals and scripts. `dwmend autostart enable` writes an HKCU `Run` entry so the daemon launches on next sign-in. `dwmend autostart disable` removes it. Windows of apps running as administrator are left alone, because Windows doesn't let a non-elevated process move or hide them.
 - **Dynamic tiling** — Binary Space Partition (BSP) approach. Two layout modes: **dwindle** (aspect-ratio splits, default) and **spiral** (alternating axis splits). Switch globally via `[general] layout = "spiral"` in config or per-workspace via the `toggle_layout` action. Tiles are exactly `gap` pixels apart and from the screen edges, measured between the windows' visible frames (Windows 11's invisible resize borders are allowed for).
-- **Global workspace pool** — 10 named workspaces; `Alt+#` (where # is the workspace number) brings a workspace to the focused monitor (swapping it from whichever monitor was showing it). `Alt+Shift+N` moves the focused window *and* follows focus to the target workspace. When an app brings forward a window on another workspace (you click a link and your browser lives on workspace 3, or you restore a minimised window from the taskbar), DWMend switches you to it, or moves it to you with `[general] on_hidden_window_activated = "move_here"`.
-- **Status bar** — thin GDI bar on each monitor showing workspace pills (active / visible-elsewhere / occupied / empty), the focused window title centred on the bar and a clock / battery / network indicators on the right. **Click a pill to switch that monitor's workspace.** Colours, height, and per-segment toggles are configurable under `[bar]`. The bar registers with Windows as an app bar, like the taskbar, so maximised windows DWMend doesn't manage (such as Spotify) stop below it instead of sliding under it.
+- **Global workspace pool** — 10 named workspaces; `Alt+#` (where # is the workspace number) brings a workspace to the focused monitor (swapping it from whichever monitor was showing it). `Alt+Shift+N` moves the focused window *and* follows focus to the target workspace. `workspace back_and_forth` returns to the workspace the monitor showed before, and `workspace next` / `prev` step through the workspaces that have windows. When an app brings forward a window on another workspace (you click a link and your browser lives on workspace 3, or you restore a minimised window from the taskbar), DWMend switches you to it, or moves it to you with `[general] on_hidden_window_activated = "move_here"`.
+- **Status bar** — thin GDI bar on each monitor showing workspace pills (active / visible-elsewhere / occupied / empty), a dwm-style layout tag (`[\]` dwindle, `[@]` spiral, `[M]` monocle), the focused window title centred on the bar and a clock / battery / network indicators on the right. **Click a pill to switch that monitor's workspace**, or scroll over the bar to step through its workspaces with windows. Name workspaces with `[general] workspace_names = { 1 = "web" }` and their pills read `1 web`. Colours, height, and per-segment toggles are configurable under `[bar]`. The bar registers with Windows as an app bar, like the taskbar, so maximised windows DWMend doesn't manage (such as Spotify) stop below it instead of sliding under it.
 - **Active tile focus border** — thick configurable-colour overlay frame around the focused window. It follows the window when it's maximised, snapped (Win+Arrow), dragged, or resizes itself, and stays on the window's monitor.
 - **Full-screen aware** — when an app goes full screen (an F11 browser, a full-screen video, a borderless game), DWMend leaves its size alone, and the bar and focus border get out of the way on that monitor until it leaves full screen or you focus another window there. Its tile is kept for when it comes back. The `toggle_fullscreen` action makes any window cover its monitor.
 - **Stack containers** — group multiple windows into one tile. `Alt+G` is smart: with two tiles side-by-side it merges them into a stack on the first press; with a single tile it converts it to a 1-member stack so subsequent windows pile in. `Alt+[` / `Alt+]` cycle through. `Alt+Shift+G` pops the focused member back out into its own tile. The bar shows a `[2/3]` indicator next to the focused title when applicable.
@@ -153,6 +153,7 @@ These use `Alt`, the default `$mod`. Set `[general] mod = "SUPER"` (or any modif
 | `Alt+E` | open / dismiss the window-peek picker |
 | `Alt+Enter` | confirm the peek selection (focus highlighted window) |
 | Bar pill click | switch the clicked bar's monitor to that workspace |
+| Scroll over a bar | next / previous workspace with windows on that bar's monitor (down / up) |
 
 Your `[keybindings]` table is layered over these defaults rather than replacing them:
 
@@ -169,6 +170,12 @@ The `toggle_layout` action (Dwindle ↔ Spiral on the focused workspace) ships u
 
 `send_to_workspace N` also ships unbound. It moves the focused window to workspace N without following it, so you stay where you are. For example, `"$mod+CTRL+1" = "send_to_workspace 1"`; it also works from scripts as `dwmendc cmd "send_to_workspace 3"`.
 
+`workspace`, `move_to_workspace` and `send_to_workspace` also take `next`, `prev` or `back_and_forth` in place of a number, unbound by default:
+- `next` / `prev` go to the next or previous workspace that has windows, in number order and wrapping round, skipping any shown on another monitor. With nowhere to go they do nothing. Scrolling over the bar does the same for that bar's monitor (if it doesn't, check that *Settings → Bluetooth & devices → Mouse → Scroll inactive windows when hovering over them* is on).
+- `back_and_forth` goes back to the workspace the focused monitor showed before, however it changed; pressed again, it returns.
+
+For example ``"$mod+`" = "workspace back_and_forth"``, `"$mod+COMMA" = "workspace prev"` and `"$mod+PERIOD" = "workspace next"`.
+
 `toggle_fullscreen` ships unbound too (`Alt+Shift+F` is a common app shortcut, such as Format Document in VS Code); bind it with, say, `"$mod+SHIFT+F" = "toggle_fullscreen"`. It makes the focused window cover its whole monitor, title bar and all, with the bar and border hidden there; again puts it back in its tile. A window the app itself made full screen has to leave it the app's way (F11, Esc), so `toggle_fullscreen` reports an error for it.
 
 If any binding fails to register (because another app already claimed it),
@@ -176,7 +183,7 @@ If any binding fails to register (because another app already claimed it),
 reload, and logs it. That binding does nothing until the other app lets go
 of it or you pick a different combo.
 
-> **Existing configs**: DWMend only writes the default config on first run. New options (the `[bar]` section, `[notifications]`, `[peek]`, `general.layout`, `general.on_hidden_window_activated`, `general.mod`, the `workspace = N` and `manage` rule actions) won't be present in your existing `%APPDATA%\dwmend\config.toml` — add them manually. The defaults match the previous hard-coded values, so omitting them keeps the old behaviour. New default keybindings need no edits, since your table is layered over the defaults. Keybinding edits ARE picked up by `Alt+Shift+R` (the listener thread is torn down and respawned with the new table).
+> **Existing configs**: DWMend only writes the default config on first run. New options (the `[bar]` section, `[notifications]`, `[peek]`, `general.layout`, `general.on_hidden_window_activated`, `general.mod`, `general.workspace_names`, `bar.show_layout`, the `workspace = N` and `manage` rule actions) won't be present in your existing `%APPDATA%\dwmend\config.toml` — add them manually. The defaults match the previous hard-coded values, so omitting them keeps the old behaviour. New default keybindings need no edits, since your table is layered over the defaults. Keybinding edits ARE picked up by `Alt+Shift+R` (the listener thread is torn down and respawned with the new table).
 
 ## IPC
 
@@ -207,6 +214,7 @@ Events are flat JSON objects tagged by `"event"`:
 - **`title_changed`** is for the focused window only.
 - **`fullscreen_changed`** fires when a window goes full screen or leaves it, whether the app did it or `toggle_fullscreen`, and when a window that's already full screen is managed. `query state` also gives each window a `"fullscreen"` flag.
 - **`monitors_changed`** carries the same objects as `query monitors`.
+- **Workspaces** in `query state` and `query workspaces` have a `"name"` (`null` when unnamed) and a `"layout"`: `"dwindle"`, `"spiral"` or `"monocle"`.
 - **Coalescing:** events describe the net change since the last update, so a quick burst of changes may arrive as one event.
 - **Slow subscribers:** one that stops reading is disconnected once 256 events are waiting. Resubscribe, and use `query state` to catch up.
 - **Connections:** up to 16 can be open at once.

@@ -279,20 +279,26 @@ impl WindowManager {
         for monitor in self.monitors.values() {
             let mut ws_states: Vec<crate::ui::bar::WorkspaceState> = self
                 .workspaces
-                .keys()
-                .map(|ws_id| crate::ui::bar::WorkspaceState {
+                .iter()
+                .map(|(ws_id, ws)| crate::ui::bar::WorkspaceState {
                     id: ws_id.0,
+                    name: ws.name.clone(),
                     is_active: monitor.current_workspace == *ws_id,
                     is_visible: visible_anywhere.contains(ws_id),
                     has_windows: has_windows.contains(ws_id),
                 })
                 .collect();
             ws_states.sort_by_key(|w| w.id);
+            let layout = self
+                .workspaces
+                .get(&monitor.current_workspace)
+                .map_or(crate::workspace::WorkspaceLayout::Dwindle, |ws| ws.layout());
 
             crate::ui::bar::update(
                 &monitor.id.0,
                 crate::ui::bar::BarSnapshot {
                     workspaces: ws_states,
+                    layout,
                     focused_title: focused_title.clone(),
                     right_label: right_label.clone(),
                 },

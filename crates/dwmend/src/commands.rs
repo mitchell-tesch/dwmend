@@ -37,15 +37,15 @@ pub enum Command {
     CloseFocused,
 
     // ---- workspaces ------------
-    SwitchWorkspace(WorkspaceId),
+    SwitchWorkspace(WorkspaceTarget),
     /// Switch the workspace shown on a SPECIFIC monitor (rather than the
-    /// focused one). Used by bar-pill clicks: clicking pill 3 on
-    /// monitor B should bring workspace 3 to monitor B even when the
-    /// user's focus is currently on monitor A.
-    SwitchWorkspaceOnMonitor(WorkspaceId, MonitorId),
-    MoveFocusedToWorkspace(WorkspaceId),
+    /// focused one). Used by bar-pill clicks and the mouse wheel over a
+    /// bar: clicking pill 3 on monitor B should bring workspace 3 to
+    /// monitor B even when the user's focus is currently on monitor A.
+    SwitchWorkspaceOnMonitor(WorkspaceTarget, MonitorId),
+    MoveFocusedToWorkspace(WorkspaceTarget),
     /// Move the focused window to a workspace without following it.
-    SendFocusedToWorkspace(WorkspaceId),
+    SendFocusedToWorkspace(WorkspaceTarget),
 
     // ---- monitors --------------
     FocusMonitor(Direction),
@@ -76,6 +76,20 @@ pub enum Command {
     // ---- internal --------------
     /// Sent by the file watcher when the config changes — handled by the host.
     ConfigChanged,
+}
+
+/// The workspace a workspace command is about, relative to a monitor (the
+/// focused one, or the bar's for clicks and scrolling).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceTarget {
+    Number(WorkspaceId),
+    /// The next workspace with windows, in number order and wrapping
+    /// round, that isn't shown on another monitor.
+    Next,
+    /// Like `Next`, going down.
+    Prev,
+    /// The workspace the monitor showed before its current one.
+    BackAndForth,
 }
 
 impl Command {
@@ -125,10 +139,22 @@ pub fn dispatch(wm: &mut WindowManager, cmd: Command) -> Result<()> {
         FocusStackPrev => wm.focus_stack_prev(),
         CloseFocused => wm.close_focused(),
 
-        SwitchWorkspace(ws) => wm.switch_workspace(ws),
-        SwitchWorkspaceOnMonitor(ws, mid) => wm.switch_workspace_on_monitor(ws, mid),
-        MoveFocusedToWorkspace(ws) => wm.move_focused_to_workspace(ws),
-        SendFocusedToWorkspace(ws) => wm.send_focused_to_workspace(ws),
+        SwitchWorkspace(t) => {
+            let ws = wm.resolve_workspace(t, None)?;
+            wm.switch_workspace(ws)
+        }
+        SwitchWorkspaceOnMonitor(t, mid) => {
+            let ws = wm.resolve_workspace(t, Some(&mid))?;
+            wm.switch_workspace_on_monitor(ws, mid)
+        }
+        MoveFocusedToWorkspace(t) => {
+            let ws = wm.resolve_workspace(t, None)?;
+            wm.move_focused_to_workspace(ws)
+        }
+        SendFocusedToWorkspace(t) => {
+            let ws = wm.resolve_workspace(t, None)?;
+            wm.send_focused_to_workspace(ws)
+        }
 
         FocusMonitor(d) => wm.focus_monitor_direction(d),
 

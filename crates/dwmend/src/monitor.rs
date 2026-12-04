@@ -10,6 +10,11 @@ pub struct Monitor {
     pub info: MonitorInfo,
     /// The workspace currently visible on this monitor.
     pub current_workspace: WorkspaceId,
+    /// The workspace it showed before `current_workspace`, for
+    /// `workspace back_and_forth`.
+    pub previous_workspace: Option<WorkspaceId>,
+    /// `current_workspace` as of the last `WindowManager::note_workspaces`.
+    pub(crate) noted_workspace: WorkspaceId,
 }
 
 impl Monitor {
@@ -19,6 +24,8 @@ impl Monitor {
             id,
             info,
             current_workspace,
+            previous_workspace: None,
+            noted_workspace: current_workspace,
         }
     }
 

@@ -20,7 +20,7 @@
 //! windows snap back to where they were before the unplug.
 
 use crate::ids::{MonitorId, WindowId, WorkspaceId};
-use dwmend_layout::bsp::BspTree;
+use dwmend_layout::bsp::{BspTree, LayoutMode};
 use dwmend_platform::Rect;
 
 #[derive(Debug)]
@@ -40,6 +40,26 @@ pub struct Workspace {
     /// full-screen window hides the bar only while it's this window, i.e.
     /// while nothing else on the workspace has been brought above it.
     pub last_focused: Option<WindowId>,
+    /// Shown next to the number on the bar (`[general] workspace_names`).
+    pub name: Option<String>,
+}
+
+/// How a workspace arranges its tiles, as the bar and IPC show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceLayout {
+    Dwindle,
+    Spiral,
+    Monocle,
+}
+
+impl WorkspaceLayout {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Dwindle => "dwindle",
+            Self::Spiral => "spiral",
+            Self::Monocle => "monocle",
+        }
+    }
 }
 
 impl Workspace {
@@ -52,6 +72,18 @@ impl Workspace {
             last_seen_monitor: None,
             monocle: false,
             last_focused: None,
+            name: None,
+        }
+    }
+
+    /// Monocle wins over the split mode it would return to.
+    pub fn layout(&self) -> WorkspaceLayout {
+        if self.monocle {
+            return WorkspaceLayout::Monocle;
+        }
+        match self.tree.layout_mode() {
+            LayoutMode::Dwindle => WorkspaceLayout::Dwindle,
+            LayoutMode::Spiral => WorkspaceLayout::Spiral,
         }
     }
 

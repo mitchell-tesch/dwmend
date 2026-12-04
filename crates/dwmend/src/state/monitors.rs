@@ -253,6 +253,7 @@ impl WindowManager {
             }
             let mut m = m;
             m.current_workspace = ws_id;
+            m.noted_workspace = ws_id;
             self.monitors.insert(m.id.clone(), m);
             to_retile.push(ws_id);
         }

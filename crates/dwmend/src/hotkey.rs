@@ -4,7 +4,7 @@
 //! * Parsing "SUPER+SHIFT+H" → `(Mods, VK)` plus "focus left" → `Command`.
 //! * Building the `HotkeyTable` consumed by `dwmend_platform::keyboard::start`.
 
-use crate::commands::Command;
+use crate::commands::{Command, WorkspaceTarget};
 use crate::ids::WorkspaceId;
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
@@ -348,30 +348,18 @@ pub fn parse_action(s: &str) -> Result<Command> {
                 .map_err(|e| eyre!("resize: bad delta: {e}"))?;
             Ok(Command::Resize { dir, delta_px: n })
         }
-        "workspace" => {
-            let n: u32 = parts
-                .next()
-                .ok_or_else(|| eyre!("workspace: missing N"))?
-                .parse()
-                .map_err(|e| eyre!("workspace: bad N: {e}"))?;
-            Ok(Command::SwitchWorkspace(WorkspaceId(n)))
-        }
-        "move_to_workspace" => {
-            let n: u32 = parts
-                .next()
-                .ok_or_else(|| eyre!("move_to_workspace: missing N"))?
-                .parse()
-                .map_err(|e| eyre!("move_to_workspace: bad N: {e}"))?;
-            Ok(Command::MoveFocusedToWorkspace(WorkspaceId(n)))
-        }
-        "send_to_workspace" => {
-            let n: u32 = parts
-                .next()
-                .ok_or_else(|| eyre!("send_to_workspace: missing N"))?
-                .parse()
-                .map_err(|e| eyre!("send_to_workspace: bad N: {e}"))?;
-            Ok(Command::SendFocusedToWorkspace(WorkspaceId(n)))
-        }
+        "workspace" => Ok(Command::SwitchWorkspace(parse_workspace_target(
+            verb,
+            parts.next(),
+        )?)),
+        "move_to_workspace" => Ok(Command::MoveFocusedToWorkspace(parse_workspace_target(
+            verb,
+            parts.next(),
+        )?)),
+        "send_to_workspace" => Ok(Command::SendFocusedToWorkspace(parse_workspace_target(
+            verb,
+            parts.next(),
+        )?)),
         "focus_monitor" => {
             let dir = parse_dir(parts.next())?;
             Ok(Command::FocusMonitor(dir))
@@ -432,6 +420,19 @@ pub fn parse_action(s: &str) -> Result<Command> {
         }
         other => Err(eyre!("unknown action `{other}`")),
     }
+}
+
+/// A workspace verb's argument: a number, `next`, `prev` or `back_and_forth`.
+fn parse_workspace_target(verb: &str, tok: Option<&str>) -> Result<WorkspaceTarget> {
+    let tok = tok.ok_or_else(|| eyre!("{verb}: missing N, next, prev or back_and_forth"))?;
+    Ok(match tok.to_ascii_lowercase().as_str() {
+        "next" => WorkspaceTarget::Next,
+        "prev" => WorkspaceTarget::Prev,
+        "back_and_forth" => WorkspaceTarget::BackAndForth,
+        _ => WorkspaceTarget::Number(WorkspaceId(
+            tok.parse().map_err(|e| eyre!("{verb}: bad N: {e}"))?,
+        )),
+    })
 }
 
 fn parse_dir(tok: Option<&str>) -> Result<Direction> {
@@ -515,7 +516,7 @@ mod tests {
     #[test]
     fn parse_workspace_action() {
         match parse_action("workspace 3").unwrap() {
-            Command::SwitchWorkspace(WorkspaceId(3)) => {}
+            Command::SwitchWorkspace(WorkspaceTarget::Number(WorkspaceId(3))) => {}
             other => panic!("got {other:?}"),
         }
     }
@@ -523,7 +524,7 @@ mod tests {
     #[test]
     fn parse_move_to_workspace_action() {
         match parse_action("move_to_workspace 10").unwrap() {
-            Command::MoveFocusedToWorkspace(WorkspaceId(10)) => {}
+            Command::MoveFocusedToWorkspace(WorkspaceTarget::Number(WorkspaceId(10))) => {}
             other => panic!("got {other:?}"),
         }
     }
@@ -531,11 +532,28 @@ mod tests {
     #[test]
     fn parse_send_to_workspace_action() {
         match parse_action("send_to_workspace 3").unwrap() {
-            Command::SendFocusedToWorkspace(WorkspaceId(3)) => {}
+            Command::SendFocusedToWorkspace(WorkspaceTarget::Number(WorkspaceId(3))) => {}
             other => panic!("got {other:?}"),
         }
         assert!(parse_action("send_to_workspace").is_err());
         assert!(parse_action("send_to_workspace three").is_err());
+    }
+
+    #[test]
+    fn parse_relative_workspace_targets() {
+        match parse_action("workspace back_and_forth").unwrap() {
+            Command::SwitchWorkspace(WorkspaceTarget::BackAndForth) => {}
+            other => panic!("got {other:?}"),
+        }
+        match parse_action("move_to_workspace NEXT").unwrap() {
+            Command::MoveFocusedToWorkspace(WorkspaceTarget::Next) => {}
+            other => panic!("got {other:?}"),
+        }
+        match parse_action("send_to_workspace prev").unwrap() {
+            Command::SendFocusedToWorkspace(WorkspaceTarget::Prev) => {}
+            other => panic!("got {other:?}"),
+        }
+        assert!(parse_action("workspace previous").is_err());
     }
 
     #[test]

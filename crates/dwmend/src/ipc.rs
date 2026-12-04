@@ -122,8 +122,11 @@ pub struct MonitorView {
 #[derive(Debug, Serialize)]
 struct WorkspaceView {
     id: u32,
+    name: Option<String>,
     monitor_id: Option<String>,
     monocle: bool,
+    /// `dwindle`, `spiral` or `monocle`.
+    layout: &'static str,
     window_count: usize,
     windows: Vec<WindowView>,
 }
@@ -322,8 +325,10 @@ fn workspaces_view(g: &WindowManager) -> Vec<WorkspaceView> {
             let windows = by_ws.remove(&ws.id.0).unwrap_or_default();
             WorkspaceView {
                 id: ws.id.0,
+                name: ws.name.clone(),
                 monitor_id: ws.active_monitor.as_ref().map(|m| m.0.clone()),
                 monocle: ws.monocle,
+                layout: ws.layout().as_str(),
                 window_count: windows.len(),
                 windows,
             }

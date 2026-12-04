@@ -3,12 +3,95 @@
 //! to another workspace.
 
 use super::{AlreadyVisibleBehaviour, FALLBACK_FLOAT_RECT, WindowManager};
+use crate::commands::WorkspaceTarget;
 use crate::ids::{MonitorId, WindowId, WorkspaceId};
+use crate::monitor::Monitor;
 use crate::window::WindowMode;
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
+use std::collections::{BTreeMap, HashSet};
 
 impl WindowManager {
+    /// The workspace `target` means on `monitor` (the focused monitor if
+    /// `None`). `next` and `prev` stay put when there's nowhere to go.
+    pub fn resolve_workspace(
+        &self,
+        target: WorkspaceTarget,
+        monitor: Option<&MonitorId>,
+    ) -> Result<WorkspaceId> {
+        if let WorkspaceTarget::Number(ws) = target {
+            return Ok(ws);
+        }
+        let m = monitor
+            .or(self.focused_monitor.as_ref())
+            .and_then(|mid| self.monitors.get(mid))
+            .ok_or_else(|| eyre!("no focused monitor"))?;
+        match target {
+            WorkspaceTarget::Number(ws) => Ok(ws),
+            WorkspaceTarget::BackAndForth => m
+                .previous_workspace
+                .ok_or_else(|| eyre!("no previous workspace on this monitor")),
+            WorkspaceTarget::Next => Ok(self.cycle_workspace(m, true)),
+            WorkspaceTarget::Prev => Ok(self.cycle_workspace(m, false)),
+        }
+    }
+
+    /// The nearest workspace after (or before) `m`'s, wrapping round, that
+    /// has windows and isn't shown on another monitor.
+    fn cycle_workspace(&self, m: &Monitor, forward: bool) -> WorkspaceId {
+        let ids: Vec<WorkspaceId> = self.workspaces.keys().copied().collect();
+        let Some(pos) = ids.iter().position(|id| *id == m.current_workspace) else {
+            return m.current_workspace;
+        };
+        let occupied: HashSet<WorkspaceId> = self.windows.values().map(|mw| mw.workspace).collect();
+        let n = ids.len();
+        (1..n)
+            .map(|step| {
+                if forward {
+                    ids[(pos + step) % n]
+                } else {
+                    ids[(pos + n - step) % n]
+                }
+            })
+            .find(|id| {
+                occupied.contains(id)
+                    && self
+                        .workspaces
+                        .get(id)
+                        .is_some_and(|ws| ws.active_monitor.as_ref().is_none_or(|a| *a == m.id))
+            })
+            .unwrap_or(m.current_workspace)
+    }
+
+    /// Record which workspace each monitor showed before its current one,
+    /// for `back_and_forth`. Called once per main-loop iteration, so every
+    /// way a monitor's workspace changes counts.
+    pub fn note_workspaces(&mut self) {
+        for m in self.monitors.values_mut() {
+            if m.current_workspace != m.noted_workspace {
+                m.previous_workspace = Some(m.noted_workspace);
+                m.noted_workspace = m.current_workspace;
+            }
+        }
+    }
+
+    /// Apply `[general] workspace_names`: keys are workspace numbers. Keys
+    /// that aren't are reported by `Config::problems`.
+    pub fn set_workspace_names(&mut self, names: &BTreeMap<String, String>) {
+        for ws in self.workspaces.values_mut() {
+            ws.name = None;
+        }
+        for (key, name) in names {
+            let name = name.trim();
+            if let Ok(n) = key.trim().parse::<u32>()
+                && !name.is_empty()
+                && let Some(ws) = self.workspaces.get_mut(&WorkspaceId(n))
+            {
+                ws.name = Some(name.to_string());
+            }
+        }
+    }
+
     /// Hyprland-style workspace command: bring `target` to the focused
     /// monitor. If `target` is already visible elsewhere, defer to
     /// `on_already_visible` (focus other monitor, or swap).
@@ -341,5 +424,135 @@ impl WindowManager {
         if let Some(w) = next {
             let _ = dwmend_platform::window::Window(w.0).focus();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::state::Gaps;
+    use crate::window::{Fullscreen, ManagedWindow};
+    use dwmend_platform::Rect;
+    use dwmend_platform::monitor::MonitorInfo;
+    use std::collections::VecDeque;
+    use std::time::Instant;
+
+    fn monitor(idx: i32) -> MonitorInfo {
+        let bounds = Rect::new(idx * 1920, 0, 1920, 1080);
+        MonitorInfo {
+            hmonitor: idx as isize,
+            stable_id: format!("M{idx}"),
+            friendly_name: String::new(),
+            bounds,
+            work_area: bounds,
+            dpi: 96,
+            primary: idx == 0,
+        }
+    }
+
+    /// Monitors M0 and M1 showing workspaces 1 and 2 of 5, with windows on
+    /// workspaces 1, 2, 3 and 5.
+    fn wm() -> WindowManager {
+        let mut wm = WindowManager::new(
+            vec![monitor(0), monitor(1)],
+            5,
+            Gaps::default(),
+            AlreadyVisibleBehaviour::Swap,
+        )
+        .unwrap();
+        for ws in [1, 2, 3, 5] {
+            let id = WindowId(ws as isize);
+            wm.windows.insert(
+                id,
+                ManagedWindow {
+                    id,
+                    workspace: WorkspaceId(ws),
+                    mode: WindowMode::Tiled,
+                    title: String::new(),
+                    class: String::new(),
+                    exe_name: String::new(),
+                    hidden_by_us: false,
+                    pending_echoes: VecDeque::new(),
+                    admitted_at: Instant::now(),
+                    rule_matched: false,
+                    fullscreen: Fullscreen::No,
+                },
+            );
+        }
+        wm
+    }
+
+    fn resolve(wm: &WindowManager, target: WorkspaceTarget, monitor: &str) -> Result<u32> {
+        let mid = MonitorId(monitor.into());
+        wm.resolve_workspace(target, Some(&mid)).map(|ws| ws.0)
+    }
+
+    #[test]
+    fn next_and_prev_visit_workspaces_with_windows_not_shown_elsewhere() {
+        let wm = wm();
+        // From 1: 2 is on M1, so 3; going down wraps round to 5.
+        assert_eq!(resolve(&wm, WorkspaceTarget::Next, "M0").unwrap(), 3);
+        assert_eq!(resolve(&wm, WorkspaceTarget::Prev, "M0").unwrap(), 5);
+        // From 2: 1 is on M0, so 5, wrapping.
+        assert_eq!(resolve(&wm, WorkspaceTarget::Prev, "M1").unwrap(), 5);
+        // The focused monitor when none is given.
+        assert_eq!(
+            wm.resolve_workspace(WorkspaceTarget::Next, None).unwrap(),
+            WorkspaceId(3)
+        );
+    }
+
+    #[test]
+    fn next_stays_put_with_nowhere_to_go() {
+        let mut wm = wm();
+        wm.windows.retain(|id, _| id.0 <= 2);
+        assert_eq!(resolve(&wm, WorkspaceTarget::Next, "M0").unwrap(), 1);
+        assert_eq!(resolve(&wm, WorkspaceTarget::Prev, "M1").unwrap(), 2);
+    }
+
+    #[test]
+    fn back_and_forth_returns_to_the_monitors_previous_workspace() {
+        let mut wm = wm();
+        assert!(resolve(&wm, WorkspaceTarget::BackAndForth, "M0").is_err());
+        let m0 = MonitorId("M0".into());
+        wm.monitors.get_mut(&m0).unwrap().current_workspace = WorkspaceId(3);
+        wm.note_workspaces();
+        assert_eq!(
+            resolve(&wm, WorkspaceTarget::BackAndForth, "M0").unwrap(),
+            1
+        );
+        // M1 didn't change, so it has nowhere to go back to.
+        assert!(resolve(&wm, WorkspaceTarget::BackAndForth, "M1").is_err());
+        // Noting again without a change keeps it; going back flips it.
+        wm.note_workspaces();
+        wm.monitors.get_mut(&m0).unwrap().current_workspace = WorkspaceId(1);
+        wm.note_workspaces();
+        assert_eq!(
+            resolve(&wm, WorkspaceTarget::BackAndForth, "M0").unwrap(),
+            3
+        );
+    }
+
+    #[test]
+    fn workspace_names_apply_by_number() {
+        let mut wm = wm();
+        let names: BTreeMap<String, String> = [
+            ("1", "web"),
+            (" 3 ", " chat "),
+            ("4", ""),
+            ("9", "nowhere"),
+            ("x", "bad"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        wm.set_workspace_names(&names);
+        let name = |n| wm.workspaces[&WorkspaceId(n)].name.clone();
+        assert_eq!(name(1).as_deref(), Some("web"));
+        assert_eq!(name(3).as_deref(), Some("chat"));
+        assert_eq!(name(4), None);
+        // A reload without names clears them.
+        wm.set_workspace_names(&BTreeMap::new());
+        assert_eq!(wm.workspaces[&WorkspaceId(1)].name, None);
     }
 }

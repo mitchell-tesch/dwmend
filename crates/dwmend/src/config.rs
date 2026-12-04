@@ -13,7 +13,7 @@ use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use regex::Regex;
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::Path;
 
 #[derive(Debug, Deserialize, Default)]
@@ -78,6 +78,9 @@ pub struct General {
     /// `"SUPER+SHIFT"`. Modifiers only.
     #[serde(rename = "mod")]
     pub modifier: String,
+    /// Workspace number → name shown next to the number on the bar, e.g.
+    /// `{ 1 = "web" }`.
+    pub workspace_names: BTreeMap<String, String>,
 }
 
 /// TOML-facing choice for [`General::on_hidden_window_activated`].
@@ -130,6 +133,7 @@ impl Default for General {
             layout: LayoutKind::Dwindle,
             on_hidden_window_activated: HiddenWindowActivation::Switch,
             modifier: "ALT".to_string(),
+            workspace_names: BTreeMap::new(),
         }
     }
 }
@@ -158,6 +162,9 @@ pub struct Bar {
     pub show_network: bool,
     /// Show the "PAUSED" right-edge indicator while DWMend is paused.
     pub show_pause_indicator: bool,
+    /// Show the layout of the bar's workspace (dwindle, spiral, monocle)
+    /// after the workspace pills.
+    pub show_layout: bool,
     /// Theme colours.
     pub colors: BarColorsConfig,
 }
@@ -178,6 +185,7 @@ impl Default for Bar {
             show_battery: true,
             show_network: true,
             show_pause_indicator: true,
+            show_layout: true,
             colors: BarColorsConfig::default(),
         }
     }
@@ -510,6 +518,18 @@ impl Config {
                 .into_iter()
                 .map(|e| format!("keybindings: {e}")),
         );
+        let count = self.general.workspace_count;
+        for key in self.general.workspace_names.keys() {
+            if !key
+                .trim()
+                .parse::<u32>()
+                .is_ok_and(|n| (1..=count).contains(&n))
+            {
+                problems.push(format!(
+                    "general.workspace_names: `{key}` isn't a workspace number (1 to {count})"
+                ));
+            }
+        }
 
         let bar = &self.bar.colors;
         let toast = &self.notifications.colors;
@@ -872,6 +892,25 @@ mod tests {
     #[test]
     fn the_shipped_config_has_no_problems() {
         assert_eq!(Config::builtin_default().problems(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn workspace_names_must_name_a_workspace() {
+        let cfg = Config::parse(
+            r#"
+            [general]
+            workspace_count = 4
+            workspace_names = { 1 = "web", 4 = "chat", 5 = "five", web = "x" }
+            "#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.problems(),
+            [
+                "general.workspace_names: `5` isn't a workspace number (1 to 4)",
+                "general.workspace_names: `web` isn't a workspace number (1 to 4)",
+            ]
+        );
     }
 
     #[test]

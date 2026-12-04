@@ -346,10 +346,18 @@ Fix:
 - `toggle_layout` only affects windows inserted afterwards (`set_layout_mode`). Make it re-arrange the existing tiles.
 - Dragging a tiled window with the mouse snaps it back. Make a drop onto another tile swap the two, and an edge drag adjust the split ratio (`MoveSizeEnd` in [events.rs](../crates/dwmend/src/events.rs)).
 
-**#22 Workspace conveniences (M).**
+**#22 Workspace conveniences (M). Done.**
 - New actions: `back_and_forth` and next/previous workspace. (`send_to_workspace` was done in Q8.)
 - Bar: optional workspace names, mouse-wheel cycling over the bar, and a monocle/layout indicator.
 - Files: `parse_action` in [hotkey.rs](../crates/dwmend/src/hotkey.rs), `Command` in [commands.rs](../crates/dwmend/src/commands.rs), [state/workspaces.rs](../crates/dwmend/src/state/workspaces.rs), [ui/bar.rs](../crates/dwmend/src/ui/bar.rs).
+- **As built** (batch 4, design agreed 2026-12-04):
+  - **Targets:** `workspace`, `move_to_workspace` and `send_to_workspace` take `next`, `prev` or `back_and_forth` in place of N (i3's grammar; decided over new verbs). Commands carry a `WorkspaceTarget`, which `WindowManager::resolve_workspace` turns into a number for the focused monitor (or the bar's), then the existing code runs, so `on_workspace_already_visible` applies as for `workspace N`. All unbound (decided); the README and shipped config suggest ``$mod+` ``, `$mod+COMMA` and `$mod+PERIOD`.
+  - **next / prev:** workspaces with windows (any managed window, including minimised ones, like the bar's "occupied"), in number order, wrapping, skipping any shown on another monitor (decided). With nowhere to go they stay put (`ok`).
+  - **back_and_forth:** per monitor (decided). `Monitor.previous_workspace` is updated by `note_workspaces`, called next to `note_focus` at the top of each loop iteration, so every way a monitor's workspace changes counts (keys, pills, scroll, swaps, an app bringing a window forward). With none it fails with "no previous workspace on this monitor".
+  - **Scroll:** `WM_MOUSEWHEEL` on a bar sends `SwitchWorkspaceOnMonitor(Next/Prev, bar's monitor)` per notch (down = next, as in i3bar); partial touchpad deltas are carried over (`wheel_steps`). It relies on Windows' "scroll inactive windows" setting (on by default), since the bar never takes focus.
+  - **Names:** `[general] workspace_names = { 1 = "web" }` (a table keyed by number, `BTreeMap<String, String>`), hot-reloaded into `Workspace.name`. Keys that aren't a workspace number are config problems; empty names are ignored. Named pills read `1 web` (decided) and widen to fit.
+  - **Layout tag:** `[bar] show_layout = true` (new segment) draws `[\]`, `[@]` or `[M]` after the pills for the workspace on that bar's monitor (`Workspace::layout`; monocle wins).
+  - **IPC:** workspace views in `query state` / `workspaces` gain `name` and `layout` (decided); no new events.
 
 **#23 Peek improvements (M–L).**
 - **All-workspaces mode:** windows on hidden workspaces vanish from Alt+Tab and the taskbar, so peek is the natural way to find them. Check first whether DWM thumbnails render for hidden (`SW_HIDE`) windows. If they don't, show an icon and title for those windows.

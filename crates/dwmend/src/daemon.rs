@@ -269,6 +269,7 @@ pub fn run_daemon() -> Result<()> {
         cfg.general.on_workspace_already_visible.into(),
     )?;
     wm.on_hidden_activation = cfg.general.on_hidden_window_activated.into();
+    wm.set_workspace_names(&cfg.general.workspace_names);
     // Apply the configured layout to every workspace before the initial
     // top-level scan so admitted windows split using the right mode from
     // their very first insert.
@@ -380,6 +381,7 @@ pub fn run_daemon() -> Result<()> {
         {
             let mut wm = wm.lock();
             wm.note_focus();
+            wm.note_workspaces();
             ui::bar::set_fullscreen_monitors(wm.fullscreen_monitors());
             dwmend_platform::winevent::watch_location(&wm.watched_windows());
         }
@@ -662,6 +664,7 @@ pub fn run_daemon() -> Result<()> {
                                     new_cfg.general.on_workspace_already_visible.into();
                                 wm.on_hidden_activation =
                                     new_cfg.general.on_hidden_window_activated.into();
+                                wm.set_workspace_names(&new_cfg.general.workspace_names);
                                 let _ = wm.retile_all();
                                 wm.publish_bar_state();
                                 tracing::info!("config reloaded");
@@ -995,6 +998,7 @@ fn bar_segments_from_cfg(cfg: &config::Bar) -> ui::bar::BarSegments {
         battery: cfg.show_battery,
         network: cfg.show_network,
         pause_indicator: cfg.show_pause_indicator,
+        layout: cfg.show_layout,
     }
 }
 

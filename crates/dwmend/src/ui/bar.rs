@@ -66,14 +66,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW, SET_WINDOW_POS_FLAGS, SW_HIDE,
     SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
     WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP,
-    WM_PAINT, WM_QUIT, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
-use crate::commands::Command;
+use crate::commands::{Command, WorkspaceTarget};
 use crate::ids::{MonitorId, WorkspaceId};
 use crate::ui::appbar;
+use crate::workspace::WorkspaceLayout;
 
 /// Default bar height in pixels.
 pub const DEFAULT_HEIGHT: i32 = 28;
@@ -123,14 +124,18 @@ const TIMER_ID_CLOCK: usize = 1;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BarSnapshot {
     pub workspaces: Vec<WorkspaceState>,
+    /// Layout of the workspace shown on the bar's monitor.
+    pub layout: WorkspaceLayout,
     pub focused_title: String,
     /// Optional indicator text shown right-aligned (e.g. " PAUSED ").
     pub right_label: Option<String>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkspaceState {
     pub id: u32,
+    /// From `[general] workspace_names`, shown after the number.
+    pub name: Option<String>,
     /// This is the workspace currently shown on the bar's monitor.
     pub is_active: bool,
     /// This workspace is visible on *some* monitor (could be this one).
@@ -186,6 +191,7 @@ pub struct BarSegments {
     pub battery: bool,
     pub network: bool,
     pub pause_indicator: bool,
+    pub layout: bool,
 }
 
 impl Default for BarSegments {
@@ -198,6 +204,7 @@ impl Default for BarSegments {
             battery: true,
             network: true,
             pause_indicator: true,
+            layout: true,
         }
     }
 }
@@ -240,6 +247,7 @@ static SEGMENTS: Mutex<BarSegments> = Mutex::new(BarSegments {
     battery: true,
     network: true,
     pause_indicator: true,
+    layout: true,
 });
 static HEIGHT: AtomicIsize = AtomicIsize::new(DEFAULT_HEIGHT as isize);
 static LISTENER_TID: AtomicIsize = AtomicIsize::new(0);
@@ -872,11 +880,7 @@ fn create_bar_hwnd(
             None,
         )
     };
-    let snapshot = Arc::new(Mutex::new(BarSnapshot {
-        workspaces: Vec::new(),
-        focused_title: String::new(),
-        right_label: None,
-    }));
+    let snapshot = Arc::new(Mutex::new(empty_snapshot()));
     bars.insert(
         spec.monitor_id.clone(),
         BarHandle {
@@ -1215,6 +1219,12 @@ unsafe extern "system" fn wnd_proc(
             handle_pill_click(hwnd, x, y);
             LRESULT(0)
         }
+        WM_MOUSEWHEEL => {
+            // The high word of wParam is the signed wheel delta.
+            let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
+            handle_wheel(hwnd, delta);
+            LRESULT(0)
+        }
         WM_DESTROY => LRESULT(0),
         // SAFETY: DefWindowProcW is the documented fallback handler.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
@@ -1338,6 +1348,7 @@ fn lookup_snapshot(hwnd: HWND) -> BarSnapshot {
 fn empty_snapshot() -> BarSnapshot {
     BarSnapshot {
         workspaces: Vec::new(),
+        layout: WorkspaceLayout::Dwindle,
         focused_title: String::new(),
         right_label: None,
     }
@@ -1371,12 +1382,78 @@ fn handle_pill_click(hwnd: HWND, x: i32, y: i32) {
     let Some((ws_id, monitor_id)) = click else {
         return;
     };
+    send_command(Command::SwitchWorkspaceOnMonitor(
+        WorkspaceTarget::Number(WorkspaceId(ws_id)),
+        MonitorId(monitor_id),
+    ));
+}
+
+/// Hand a bar click or scroll to the daemon. A no-op until the daemon has
+/// published its command channel.
+fn send_command(cmd: Command) {
     let tx = CMD_TX.lock().clone();
-    if let Some(tx) = tx {
-        let cmd = Command::SwitchWorkspaceOnMonitor(WorkspaceId(ws_id), MonitorId(monitor_id));
-        if let Err(e) = tx.try_send(cmd) {
-            tracing::warn!(error = %e, ws = ws_id, "bar pill click: cmd_tx send failed");
-        }
+    if let Some(tx) = tx
+        && let Err(e) = tx.try_send(cmd)
+    {
+        tracing::warn!(error = %e, "bar: cmd_tx send failed");
+    }
+}
+
+/// Wheel movement not yet turned into a workspace step: touchpads send
+/// fractions of a notch.
+static WHEEL_REMAINDER: AtomicI32 = AtomicI32::new(0);
+
+/// Scrolling over a bar cycles the workspaces on that bar's monitor, one
+/// per notch: down for the next, up for the previous (as in i3bar).
+fn handle_wheel(hwnd: HWND, delta: i32) {
+    let (remainder, steps) = wheel_steps(WHEEL_REMAINDER.load(Ordering::Relaxed), delta);
+    WHEEL_REMAINDER.store(remainder, Ordering::Relaxed);
+    if steps == 0 {
+        return;
+    }
+    let key = hwnd.0 as isize;
+    let monitor_id = BARS.get().and_then(|bars| {
+        bars.lock()
+            .iter()
+            .find(|(_, h)| h.hwnd == key)
+            .map(|(mid, _)| mid.clone())
+    });
+    let Some(monitor_id) = monitor_id else { return };
+    let target = if steps > 0 {
+        WorkspaceTarget::Prev
+    } else {
+        WorkspaceTarget::Next
+    };
+    for _ in 0..steps.unsigned_abs() {
+        send_command(Command::SwitchWorkspaceOnMonitor(
+            target,
+            MonitorId(monitor_id.clone()),
+        ));
+    }
+}
+
+/// Add `delta` (`WM_MOUSEWHEEL` units, positive away from the user) to the
+/// carried-over `remainder`: whole notches to act on, and what's left.
+fn wheel_steps(remainder: i32, delta: i32) -> (i32, i32) {
+    const NOTCH: i32 = 120; // WHEEL_DELTA
+    let total = remainder + delta;
+    (total % NOTCH, total / NOTCH)
+}
+
+/// A pill's text: the workspace number, and its name if it has one.
+fn pill_label(ws: &WorkspaceState) -> String {
+    match &ws.name {
+        Some(name) => format!("{} {name}", ws.id),
+        None => ws.id.to_string(),
+    }
+}
+
+/// dwm-style layout symbol shown after the pills.
+fn layout_tag(layout: WorkspaceLayout) -> &'static str {
+    match layout {
+        WorkspaceLayout::Dwindle => "[\\]",
+        WorkspaceLayout::Spiral => "[@]",
+        WorkspaceLayout::Monocle => "[M]",
     }
 }
 
@@ -1472,10 +1549,17 @@ unsafe fn draw_bar(
     let mut pill_hits: Vec<(u32, RECT)> = Vec::with_capacity(snap.workspaces.len());
     if segments.workspaces {
         for ws in &snap.workspaces {
+            let label = pill_label(ws);
+            // Named pills widen to fit; numbers alone stay square.
+            let width = if ws.name.is_some() {
+                pill_w.max(measure_text(hdc, &label) + px(16))
+            } else {
+                pill_w
+            };
             let pill = RECT {
                 left: x,
                 top: rc.top,
-                right: x + pill_w,
+                right: x + width,
                 bottom: rc.bottom,
             };
             pill_hits.push((ws.id, pill));
@@ -1509,12 +1593,24 @@ unsafe fn draw_bar(
                 colors.dim_fg
             };
 
-            let label = format!("{}", ws.id);
             // SAFETY: hdc valid and font is selected for the whole draw_bar call.
             unsafe { draw_centered_text(hdc, pill, &label, text_color, DRAW_TEXT_FORMAT(0)) };
 
-            x += pill_w + px(4);
+            x += width + px(4);
         }
+    }
+    // ---- layout tag (after the pills) ----
+    if segments.layout {
+        let tag = layout_tag(snap.layout);
+        let rect = RECT {
+            left: x + px(2),
+            top: rc.top,
+            right: x + px(2) + measure_text(hdc, tag),
+            bottom: rc.bottom,
+        };
+        // SAFETY: hdc valid and font is selected for the whole draw_bar call.
+        unsafe { draw_centered_text(hdc, rect, tag, colors.foreground, DRAW_TEXT_FORMAT(0)) };
+        x = rect.right + px(4);
     }
     let pill_zone_right = x;
 
@@ -1928,4 +2024,35 @@ fn utf16(bytes: &[u8]) -> Vec<u16> {
 /// "highlight not centred on the number" look.
 fn utf16_owned(s: &str) -> Vec<u16> {
     s.encode_utf16().collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wheel_notches_add_up_and_turn_into_steps() {
+        // One mouse notch down is one step to the next workspace.
+        assert_eq!(wheel_steps(0, -120), (0, -1));
+        assert_eq!(wheel_steps(0, 240), (0, 2));
+        // A touchpad's small deltas carry over until they make a notch.
+        let (rest, steps) = wheel_steps(0, 50);
+        assert_eq!((rest, steps), (50, 0));
+        assert_eq!(wheel_steps(rest, 80), (10, 1));
+        // Turning back eats into what's carried.
+        assert_eq!(wheel_steps(50, -80), (-30, 0));
+    }
+
+    #[test]
+    fn named_pills_show_the_number_then_the_name() {
+        let ws = |name: Option<&str>| WorkspaceState {
+            id: 3,
+            name: name.map(str::to_string),
+            is_active: false,
+            is_visible: false,
+            has_windows: false,
+        };
+        assert_eq!(pill_label(&ws(None)), "3");
+        assert_eq!(pill_label(&ws(Some("chat"))), "3 chat");
+    }
 }
