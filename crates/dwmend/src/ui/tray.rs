@@ -33,6 +33,7 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
@@ -128,8 +129,9 @@ pub fn set_paused(p: bool) {
     PAUSED.store(p, Ordering::SeqCst);
 }
 
-/// Cooperative shutdown — post WM_QUIT to the tray thread so it cleans up
-/// the notify icon before exit. Idempotent.
+/// Cooperative shutdown: post WM_QUIT to the tray thread and wait up to 1 s
+/// for it to remove the notify icon. Without the wait the process could end
+/// first, leaving a ghost icon until the mouse passes over it. Idempotent.
 pub fn stop() {
     let tid = LISTENER_TID.load(Ordering::SeqCst) as u32;
     if tid == 0 {
@@ -139,6 +141,10 @@ pub fn stop() {
     // exited the post fails silently which is fine.
     unsafe {
         let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while LISTENER_TID.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -194,8 +200,8 @@ fn run_tray_thread() {
     let _ = unregister_icon(hwnd);
     // SAFETY: hwnd valid.
     let _ = unsafe { DestroyWindow(hwnd) };
-    LISTENER_TID.store(0, Ordering::SeqCst);
     tracing::info!("tray thread exited");
+    LISTENER_TID.store(0, Ordering::SeqCst);
 }
 
 fn register_icon(hwnd: HWND, hinst: HINSTANCE) -> std::result::Result<(), String> {
