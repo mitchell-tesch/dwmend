@@ -501,7 +501,9 @@ impl WindowManager {
             self.retile_workspace(ws_id)?;
             return Ok(false);
         };
-        match classify_drag(tile, now) {
+        let drag = classify_drag(tile, now);
+        tracing::debug!(hwnd = format!("{:#x}", id.0), ?drag, "tiled window dropped");
+        match drag {
             Drag::Moved => {
                 if let Some((x, y)) = dwmend_platform::window::cursor_pos() {
                     return self.drop_tile_at(id, ws_id, x, y);
