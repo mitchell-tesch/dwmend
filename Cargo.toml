@@ -24,7 +24,7 @@ dwmend-platform = { path = "crates/dwmend-platform" }
 dwmend-layout = { path = "crates/dwmend-layout" }
 
 # Win32 / WinRT — single, well-known stable line
-windows = "0.62"
+windows = "0.101"
 
 # Concurrency / sync
 parking_lot = "0.12"
