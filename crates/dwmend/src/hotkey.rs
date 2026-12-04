@@ -24,33 +24,86 @@ pub struct HotkeyRouter {
     combo_names: HashMap<Combo, String>,
 }
 
-impl HotkeyRouter {
-    /// Build a router from the raw key→action strings. Returns the router
-    /// alongside any parse errors (each error is a single binding that was
-    /// skipped — the rest still register).
-    pub fn build(bindings: &HashMap<String, String>) -> (Self, Vec<String>) {
-        let mut table = HotkeyTable::new();
-        let mut id_to_command: HashMap<HotkeyId, Command> = HashMap::new();
-        let mut combo_names = HashMap::new();
-        let mut errors = Vec::new();
-        let mut next_id: u32 = 1;
+/// Action string that removes a binding, e.g. `"ALT+F" = "none"`.
+pub const UNBIND: &str = "none";
 
-        for (combo, action) in bindings {
-            let parsed = (|| {
-                let (mods, vk) = parse_combo(combo)?;
-                let cmd = parse_action(action)?;
-                Ok::<_, color_eyre::Report>((mods, vk, cmd))
-            })();
-            match parsed {
-                Ok((mods, vk, cmd)) => {
-                    let id = HotkeyId(next_id);
-                    next_id += 1;
-                    table.insert((mods, vk), id);
-                    id_to_command.insert(id, cmd);
-                    combo_names.insert((mods, vk), combo.clone());
+impl HotkeyRouter {
+    /// Build the router for a config: its `[keybindings]` layered over the
+    /// built-in defaults, with `$mod` expanded to `[general] mod`. Returns
+    /// the router alongside every binding problem (each one is skipped; the
+    /// rest still register).
+    pub fn for_config(cfg: &crate::config::Config) -> (Self, Vec<String>) {
+        Self::from_layers(
+            crate::config::default_keybindings(),
+            &cfg.keybindings,
+            &cfg.general.modifier,
+        )
+    }
+
+    /// Build a router from a base table and a user table layered over it.
+    /// Entries are matched by the key combo they resolve to, so `ALT+H`
+    /// overrides `$mod+H` when `modifier` is `ALT`. A user action of
+    /// [`UNBIND`] removes the combo.
+    pub fn from_layers(
+        defaults: &HashMap<String, String>,
+        user: &HashMap<String, String>,
+        modifier: &str,
+    ) -> (Self, Vec<String>) {
+        let mut errors = Vec::new();
+        // Combo -> (name as written with `$mod` expanded, command).
+        let mut resolved: HashMap<Combo, (String, Command)> = HashMap::new();
+
+        // Sorted so problems are reported, and duplicates resolved, the same
+        // way every time.
+        let mut base: Vec<_> = defaults.iter().collect();
+        base.sort();
+        for (combo, action) in base {
+            match parse_binding(combo, action, modifier) {
+                Ok((key, name, cmd)) => {
+                    resolved.insert(key, (name, cmd));
                 }
-                Err(e) => errors.push(format!("{combo} = {action} → {e}")),
+                Err(e) => errors.push(e),
             }
+        }
+
+        let mut overrides: Vec<_> = user.iter().collect();
+        overrides.sort();
+        let mut seen: HashMap<Combo, &str> = HashMap::new();
+        for (combo, action) in overrides {
+            let key = match parse_combo_with_mod(combo, modifier) {
+                Ok((key, _)) => key,
+                Err(e) => {
+                    errors.push(format!("{combo} = {action} → {e}"));
+                    continue;
+                }
+            };
+            if let Some(first) = seen.get(&key) {
+                errors.push(format!(
+                    "{combo} = {action} → same key combo as `{first}`, which is used instead"
+                ));
+                continue;
+            }
+            seen.insert(key, combo);
+            if action.trim().eq_ignore_ascii_case(UNBIND) {
+                resolved.remove(&key);
+                continue;
+            }
+            match parse_binding(combo, action, modifier) {
+                Ok((key, name, cmd)) => {
+                    resolved.insert(key, (name, cmd));
+                }
+                Err(e) => errors.push(e),
+            }
+        }
+
+        let mut table = HotkeyTable::new();
+        let mut id_to_command = HashMap::new();
+        let mut combo_names = HashMap::new();
+        for (next_id, (key, (name, cmd))) in (1..).zip(resolved) {
+            let id = HotkeyId(next_id);
+            table.insert(key, id);
+            id_to_command.insert(id, cmd);
+            combo_names.insert(key, name);
         }
 
         (
@@ -135,6 +188,53 @@ pub fn parse_combo(s: &str) -> Result<Combo> {
     }
     let vk = vk.ok_or_else(|| eyre!("no key found in `{s}`"))?;
     Ok((mods, vk))
+}
+
+/// Parse a modifier-only string such as `"ALT"` or `"SUPER+SHIFT"`: the
+/// value of `[general] mod`.
+pub fn parse_modifiers(s: &str) -> Result<Mods> {
+    let mut mods = Mods::empty();
+    for part in s.split('+').map(str::trim) {
+        mods |= match part.to_ascii_uppercase().as_str() {
+            "SUPER" | "WIN" | "META" => Mods::SUPER,
+            "CTRL" | "CONTROL" => Mods::CTRL,
+            "ALT" => Mods::ALT,
+            "SHIFT" => Mods::SHIFT,
+            "" => return Err(eyre!("`{s}` must name at least one modifier")),
+            other => return Err(eyre!("`{other}` in `{s}` isn't a modifier")),
+        };
+    }
+    Ok(mods)
+}
+
+/// Parse a combo that may use `$mod`, which stands for `modifier`. Returns
+/// the combo and its name with `$mod` expanded, for messages.
+pub fn parse_combo_with_mod(s: &str, modifier: &str) -> Result<(Combo, String)> {
+    let expanded = s
+        .split('+')
+        .map(|part| {
+            if part.trim().eq_ignore_ascii_case("$mod") {
+                modifier.trim()
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+");
+    Ok((parse_combo(&expanded)?, expanded))
+}
+
+/// Parse one `"combo" = "action"` entry.
+fn parse_binding(
+    combo: &str,
+    action: &str,
+    modifier: &str,
+) -> std::result::Result<(Combo, String, Command), String> {
+    let parsed = (|| {
+        let (key, name) = parse_combo_with_mod(combo, modifier)?;
+        Ok::<_, color_eyre::Report>((key, name, parse_action(action)?))
+    })();
+    parsed.map_err(|e| format!("{combo} = {action} → {e}"))
 }
 
 /// Map a key NAME (already uppercased) to a Win32 VK code.
@@ -577,7 +677,7 @@ mod tests {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        let (router, _) = HotkeyRouter::build(&bindings);
+        let (router, _) = HotkeyRouter::from_layers(&HashMap::new(), &bindings, "ALT");
         let combo = |s: &str| parse_combo(s).unwrap();
 
         assert_eq!(router.registration_failure_message(&[]), None);
@@ -598,9 +698,118 @@ mod tests {
     #[test]
     fn builtin_default_keybindings_all_parse() {
         let cfg = crate::config::Config::builtin_default();
-        let (router, errors) = HotkeyRouter::build(&cfg.keybindings);
+        let (router, errors) = HotkeyRouter::for_config(&cfg);
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(router.table.len(), cfg.keybindings.len());
+    }
+
+    fn table(entries: &[(&str, &str)]) -> HashMap<String, String> {
+        entries
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect()
+    }
+
+    /// The router's bindings as `name = command`, sorted.
+    fn bound(router: &HotkeyRouter) -> Vec<String> {
+        let mut out: Vec<String> = router
+            .table
+            .iter()
+            .map(|(combo, id)| {
+                format!(
+                    "{} = {:?}",
+                    router.combo_names[combo],
+                    router.command_for(*id).unwrap()
+                )
+            })
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn user_bindings_layer_over_the_defaults_by_combo() {
+        let defaults = table(&[
+            ("$mod+H", "focus left"),
+            ("$mod+F", "toggle_monocle"),
+            ("$mod+SHIFT+Q", "quit"),
+        ]);
+        let user = table(&[
+            ("alt+h", "focus right"),
+            ("$mod+F", "none"),
+            ("ALT+F1", "toggle_layout"),
+        ]);
+        let (router, errors) = HotkeyRouter::from_layers(&defaults, &user, "ALT");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(
+            bound(&router),
+            [
+                "ALT+F1 = ToggleLayoutMode",
+                "ALT+SHIFT+Q = Quit",
+                "alt+h = FocusDirection(Right)",
+            ]
+        );
+    }
+
+    #[test]
+    fn an_empty_user_table_keeps_every_default() {
+        let defaults = table(&[("$mod+H", "focus left"), ("$mod+SHIFT+Q", "quit")]);
+        let (router, errors) = HotkeyRouter::from_layers(&defaults, &HashMap::new(), "ALT");
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(router.table.len(), 2);
+    }
+
+    #[test]
+    fn mod_moves_the_default_bindings() {
+        let defaults = table(&[("$mod+H", "focus left"), ("$mod+SHIFT+Q", "quit")]);
+        let (router, _) = HotkeyRouter::from_layers(&defaults, &HashMap::new(), "SUPER+CTRL");
+        assert_eq!(
+            bound(&router),
+            [
+                "SUPER+CTRL+H = FocusDirection(Left)",
+                "SUPER+CTRL+SHIFT+Q = Quit"
+            ]
+        );
+        assert!(
+            router
+                .table
+                .contains_key(&parse_combo("WIN+CTRL+H").unwrap())
+        );
+    }
+
+    #[test]
+    fn the_same_combo_twice_in_the_user_table_is_reported() {
+        let user = table(&[("$mod+H", "focus left"), ("ALT+H", "focus right")]);
+        let (router, errors) = HotkeyRouter::from_layers(&HashMap::new(), &user, "ALT");
+        assert_eq!(bound(&router), ["ALT+H = FocusDirection(Left)"]);
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(
+            errors[0].starts_with("ALT+H = focus right"),
+            "{}",
+            errors[0]
+        );
+        assert!(errors[0].contains("`$mod+H`"), "{}", errors[0]);
+    }
+
+    #[test]
+    fn a_bad_override_keeps_the_default_and_is_reported() {
+        let defaults = table(&[("$mod+H", "focus left")]);
+        let user = table(&[("ALT+H", "focsu left"), ("ALT+NOPE", "quit")]);
+        let (router, errors) = HotkeyRouter::from_layers(&defaults, &user, "ALT");
+        assert_eq!(bound(&router), ["ALT+H = FocusDirection(Left)"]);
+        assert_eq!(errors.len(), 2, "{errors:?}");
+    }
+
+    #[test]
+    fn parse_modifiers_accepts_only_modifiers() {
+        assert_eq!(parse_modifiers("alt").unwrap(), Mods::ALT);
+        assert_eq!(
+            parse_modifiers("SUPER + SHIFT").unwrap(),
+            Mods::SUPER | Mods::SHIFT
+        );
+        assert!(parse_modifiers("").is_err());
+        assert!(parse_modifiers("ALT+H").is_err());
+        assert!(parse_modifiers("ALT+").is_err());
     }
 
     #[test]
@@ -616,7 +825,7 @@ mod tests {
         .into_iter()
         .map(|(k, v)| (k.to_string(), v.to_string()))
         .collect();
-        let (router, _) = HotkeyRouter::build(&bindings);
+        let (router, _) = HotkeyRouter::from_layers(&HashMap::new(), &bindings, "ALT");
 
         let paused = router.active_table(true);
         let mut kept: Vec<String> = paused

@@ -3,9 +3,9 @@
 //! Editors save in several steps (truncate then write, or write a swap file
 //! and rename it over the original), each raising its own event. Reading the
 //! file after the first one can catch it empty or half-written, which still
-//! parses: an empty file is a valid config with no keybindings at all. So a
-//! burst of events becomes a single reload once the file has been quiet for
-//! [`SETTLE`].
+//! parses: an empty file is a valid config that resets every setting and
+//! rule to its default. So a burst of events becomes a single reload once
+//! the file has been quiet for [`SETTLE`].
 
 use crate::commands::Command;
 use color_eyre::Result;

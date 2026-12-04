@@ -42,6 +42,9 @@ layout = "dwindle"
 #   "switch"    -> bring that workspace to the focused monitor (default)
 #   "move_here" -> move the window onto the focused workspace
 on_hidden_window_activated = "switch"
+# The modifier `$mod` stands for in [keybindings] below. Change it to move
+# every default binding at once, e.g. "SUPER" or "ALT+SHIFT".
+mod = "ALT"
 
 [bar]
 # Bar height in pixels.
@@ -113,9 +116,18 @@ foreground    = "#C0C0C0"
 highlight     = ""
 
 [keybindings]
-# Modifier names accepted: "SUPER" (Win), "ALT", "CTRL", "SHIFT".
+# Modifier names accepted: "SUPER" (Win), "ALT", "CTRL", "SHIFT", and
+# "$mod", which stands for `[general] mod` (ALT by default).
 #
-# The below defaults use the 'ALT' modifier i.e. `ALT+...`
+# This table is layered over DWMend's built-in bindings, which are the ones
+# listed below:
+#   - An entry for a combo the defaults already use replaces that binding.
+#     Combos match by key, so "ALT+H" replaces "$mod+H" when mod is ALT.
+#   - "none" unbinds a combo, e.g. "$mod+W" = "none".
+#   - Deleting a line here does NOT unbind it; the built-in binding stays.
+#     A missing or empty [keybindings] table keeps every default.
+# New default bindings in later versions reach you without editing this file.
+#
 # When DWMend registers an Alt combo via `RegisterHotKey`
 # the OS gives DWMend the keystroke first and suppresses the app's menu
 # mnemonic, so `ALT+F` opens a tile-related action rather than the File
@@ -123,10 +135,10 @@ highlight     = ""
 # claimed it, DWMend shows a warning naming it at startup and after a
 # keybinding reload, and that one binding does nothing.)
 #
-# Keybinding edits are now hot-reloaded on save (Alt+Shift+R or any
-# external save event). The `RegisterHotKey` listener thread is torn
-# down and respawned with the new table; failures keep the previous
-# bindings active and log an error.
+# Keybinding edits (including changing `mod`) are hot-reloaded on save
+# (Alt+Shift+R or any external save event). The `RegisterHotKey` listener
+# thread is torn down and respawned with the new table; failures keep the
+# previous bindings active and log an error.
 #
 # Action grammar:
 #   focus <left|right|up|down>
@@ -173,72 +185,72 @@ highlight     = ""
 #   quit
 
 # Focus the next tile (vim key default).
-"ALT+H" = "focus left"
-"ALT+J" = "focus down"
-"ALT+K" = "focus up"
-"ALT+L" = "focus right"
+"$mod+H" = "focus left"
+"$mod+J" = "focus down"
+"$mod+K" = "focus up"
+"$mod+L" = "focus right"
 
 # Move the focused tile.
-"ALT+SHIFT+H" = "move left"
-"ALT+SHIFT+J" = "move down"
-"ALT+SHIFT+K" = "move up"
-"ALT+SHIFT+L" = "move right"
+"$mod+SHIFT+H" = "move left"
+"$mod+SHIFT+J" = "move down"
+"$mod+SHIFT+K" = "move up"
+"$mod+SHIFT+L" = "move right"
 
 # Resize (32 px per press).
-"ALT+CTRL+H" = "resize left 32"
-"ALT+CTRL+J" = "resize down 32"
-"ALT+CTRL+K" = "resize up 32"
-"ALT+CTRL+L" = "resize right 32"
+"$mod+CTRL+H" = "resize left 32"
+"$mod+CTRL+J" = "resize down 32"
+"$mod+CTRL+K" = "resize up 32"
+"$mod+CTRL+L" = "resize right 32"
 
 # Workspaces 1..10.
-"ALT+1" = "workspace 1"
-"ALT+2" = "workspace 2"
-"ALT+3" = "workspace 3"
-"ALT+4" = "workspace 4"
-"ALT+5" = "workspace 5"
-"ALT+6" = "workspace 6"
-"ALT+7" = "workspace 7"
-"ALT+8" = "workspace 8"
-"ALT+9" = "workspace 9"
-"ALT+0" = "workspace 10"
+"$mod+1" = "workspace 1"
+"$mod+2" = "workspace 2"
+"$mod+3" = "workspace 3"
+"$mod+4" = "workspace 4"
+"$mod+5" = "workspace 5"
+"$mod+6" = "workspace 6"
+"$mod+7" = "workspace 7"
+"$mod+8" = "workspace 8"
+"$mod+9" = "workspace 9"
+"$mod+0" = "workspace 10"
 
-"ALT+SHIFT+1" = "move_to_workspace 1"
-"ALT+SHIFT+2" = "move_to_workspace 2"
-"ALT+SHIFT+3" = "move_to_workspace 3"
-"ALT+SHIFT+4" = "move_to_workspace 4"
-"ALT+SHIFT+5" = "move_to_workspace 5"
-"ALT+SHIFT+6" = "move_to_workspace 6"
-"ALT+SHIFT+7" = "move_to_workspace 7"
-"ALT+SHIFT+8" = "move_to_workspace 8"
-"ALT+SHIFT+9" = "move_to_workspace 9"
-"ALT+SHIFT+0" = "move_to_workspace 10"
+"$mod+SHIFT+1" = "move_to_workspace 1"
+"$mod+SHIFT+2" = "move_to_workspace 2"
+"$mod+SHIFT+3" = "move_to_workspace 3"
+"$mod+SHIFT+4" = "move_to_workspace 4"
+"$mod+SHIFT+5" = "move_to_workspace 5"
+"$mod+SHIFT+6" = "move_to_workspace 6"
+"$mod+SHIFT+7" = "move_to_workspace 7"
+"$mod+SHIFT+8" = "move_to_workspace 8"
+"$mod+SHIFT+9" = "move_to_workspace 9"
+"$mod+SHIFT+0" = "move_to_workspace 10"
 
 # Window mode toggles.
-"ALT+T" = "toggle_float"
-"ALT+F" = "toggle_monocle"
-"ALT+W" = "close"
+"$mod+T" = "toggle_float"
+"$mod+F" = "toggle_monocle"
+"$mod+W" = "close"
 
 # Stack containers — multiple windows sharing one tile.
-# `ALT+G` is smart: with two tiles side-by-side it merges them
+# `$mod+G` is smart: with two tiles side-by-side it merges them
 # into a single stack on the first press. `[` and `]` cycle the visible
-# member. `ALT+SHIFT+G` (stack_pop) extracts the focused member back out
+# member. `$mod+SHIFT+G` (stack_pop) extracts the focused member back out
 # into its own tile.
-"ALT+G"       = "toggle_stack"
-"ALT+SHIFT+G" = "stack_pop"
-"ALT+]"       = "focus_stack_next"
-"ALT+["       = "focus_stack_prev"
+"$mod+G"       = "toggle_stack"
+"$mod+SHIFT+G" = "stack_pop"
+"$mod+]"       = "focus_stack_next"
+"$mod+["       = "focus_stack_prev"
 
 # Daemon control.
-"ALT+P"       = "toggle_pause"
-"ALT+SHIFT+R" = "reload_config"
-"ALT+SHIFT+Q" = "quit"
+"$mod+P"       = "toggle_pause"
+"$mod+SHIFT+R" = "reload_config"
+"$mod+SHIFT+Q" = "quit"
 
-# Window peek (sticky-mode picker). `ALT+E` opens the overlay; once
-# open, `ALT+H/L` cycles the highlight (your normal focus binds, the
-# daemon intercepts them while peek is up). `ALT+RETURN` confirms;
-# `ALT+E` again dismisses without selecting.
-"ALT+E"       = "peek_toggle"
-"ALT+RETURN"  = "peek_confirm"
+# Window peek (sticky-mode picker). `$mod+E` opens the overlay; once
+# open, `$mod+H/L` cycles the highlight (your normal focus binds, the
+# daemon intercepts them while peek is up). `$mod+RETURN` confirms;
+# `$mod+E` again dismisses without selecting.
+"$mod+E"       = "peek_toggle"
+"$mod+RETURN"  = "peek_confirm"
 
 # Rules are matched in order; first match wins.
 # Match keys: exe (basename, equals), class (regex), title (regex).

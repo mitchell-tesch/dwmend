@@ -143,13 +143,13 @@ pub fn run_daemon() -> Result<()> {
     }
 
     // ---- hotkey setup ----------------------------------------------------
-    // Snapshot the configured keybindings now so we can detect changes on
-    // reload. Both `router` and `original_keybindings` need `mut` because
-    // a successful `keyboard::restart` swaps in a new router and the
+    // Snapshot what the keybindings are built from now so we can detect
+    // changes on reload. Both `router` and `bindings_source` need `mut`
+    // because a successful `keyboard::restart` swaps in a new router and the
     // tracked baseline (so subsequent reloads compare against the actual
     // active set, not the startup snapshot).
-    let mut original_keybindings = cfg.keybindings.clone();
-    let (mut router, parse_errors) = hotkey::HotkeyRouter::build(&cfg.keybindings);
+    let mut bindings_source = keybindings_source(&cfg);
+    let (mut router, parse_errors) = hotkey::HotkeyRouter::for_config(&cfg);
     for err in &parse_errors {
         tracing::warn!(%err, "ignored malformed binding");
     }
@@ -491,9 +491,9 @@ pub fn run_daemon() -> Result<()> {
                                     // with a fresh hotkey table. The
                                     // EVENT_TX channel survives the
                                     // restart, so `key_rx` keeps working.
-                                    if new_cfg.keybindings != original_keybindings {
+                                    if keybindings_source(&new_cfg) != bindings_source {
                                         let (new_router, parse_errors) =
-                                            hotkey::HotkeyRouter::build(&new_cfg.keybindings);
+                                            hotkey::HotkeyRouter::for_config(&new_cfg);
                                         for err in &parse_errors {
                                             tracing::warn!(%err,
                                                 "ignored malformed binding in reloaded config");
@@ -508,7 +508,7 @@ pub fn run_daemon() -> Result<()> {
                                                 let warning = new_router
                                                     .registration_failure_message(&failed);
                                                 router = new_router;
-                                                original_keybindings = new_cfg.keybindings.clone();
+                                                bindings_source = keybindings_source(&new_cfg);
                                                 tracing::info!(
                                                     count = n,
                                                     "keybindings hot-reloaded"
@@ -739,6 +739,12 @@ pub fn run_daemon() -> Result<()> {
 }
 
 // ---- helpers ---------------------------------------------------------------
+
+/// What the hotkey table is built from: `[general] mod` and the user's
+/// `[keybindings]`. The hotkeys are re-registered when this changes.
+fn keybindings_source(cfg: &config::Config) -> (String, std::collections::HashMap<String, String>) {
+    (cfg.general.modifier.clone(), cfg.keybindings.clone())
+}
 
 /// Load the user's config, falling back to the built-in default when it
 /// doesn't parse or its rules don't compile. The returned one-line error is

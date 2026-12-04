@@ -187,7 +187,7 @@ Fix:
 
 ### B. Configuration and feedback
 
-**#16 Layer user keybindings over the defaults (M).** A `[keybindings]` table replaces the defaults wholesale. That causes three problems:
+**#16 Layer user keybindings over the defaults (M). Done.** A `[keybindings]` table used to replace the defaults wholesale. That caused three problems:
 - A partial table silently loses every other binding.
 - A config without the table, or an empty file, has no bindings at all, including reload and quit. Now that keybinding hot reload works, saving such a file takes effect immediately.
 - New default bindings never reach existing users.
@@ -197,6 +197,15 @@ Fix:
 - `"none"` unbinds a combo.
 - A `$mod` variable (e.g. `[general] mod = "ALT"`, with combos written as `"$mod+H"`) moves every binding off Alt in one line.
 - Files: `HotkeyRouter::build` in [hotkey.rs](../crates/dwmend/src/hotkey.rs), [config.rs](../crates/dwmend/src/config.rs), [assets/config.toml](../assets/config.toml), and the README. Depends on D2.
+- **As built:**
+  - `HotkeyRouter::for_config` layers the user's table over the shipped config's `[keybindings]` (`config::default_keybindings`), matching entries by the combo they resolve to.
+  - The shipped table is still listed in full, now written as `$mod+...`, so it's a no-op layer.
+  - A bad `mod` (not only modifiers) rejects the whole config, so startup falls back to the defaults and a reload keeps the previous config.
+  - The same combo written twice in the user's table is reported, and the sorted-first entry wins.
+  - A user entry whose action doesn't parse keeps the default, and is reported.
+  - Changing `mod` re-registers the hotkeys.
+  - Toasts name combos with `$mod` expanded.
+  - No opt-out of the defaults, by decision.
 
 **#17 Show config problems where users will see them (M).**
 - **Unknown keys and typos** are silently ignored, because every section uses `#[serde(default)]` and nothing checks for unknown fields. Warn about them in a toast and the log, e.g. with the `serde_ignored` crate, without rejecting the config.

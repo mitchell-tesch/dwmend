@@ -49,7 +49,7 @@ pub fn config_problems(cfg: &Config) -> Vec<String> {
     if let Err(e) = cfg.compile_rules() {
         problems.push(format!("rules: {e}"));
     }
-    let (_, mut binding_errors) = HotkeyRouter::build(&cfg.keybindings);
+    let (_, mut binding_errors) = HotkeyRouter::for_config(cfg);
     binding_errors.sort();
     problems.extend(
         binding_errors

@@ -31,8 +31,8 @@ pub struct Config {
     /// Window peek (sticky-mode picker overlay). Defaults match
     /// [`dwmend::ui::peek::PeekConfig::default`].
     pub peek: Peek,
-    /// Raw "key combo string" → "action string" map.
-    /// Parsed into hotkey table in `hotkey.rs`.
+    /// Raw "key combo string" → "action string" map, layered over the
+    /// built-in defaults ([`default_keybindings`]) in `hotkey.rs`.
     pub keybindings: HashMap<String, String>,
     /// Raw rule entries — parse into `Rule` via `Self::compile_rules`.
     #[serde(rename = "rules", default)]
@@ -70,6 +70,10 @@ pub struct General {
     /// hidden workspace (e.g. clicking a link opens your browser on
     /// another workspace).
     pub on_hidden_window_activated: HiddenWindowActivation,
+    /// What `$mod` stands for in `[keybindings]` combos, e.g. `"ALT"` or
+    /// `"SUPER+SHIFT"`. Modifiers only.
+    #[serde(rename = "mod")]
+    pub modifier: String,
 }
 
 /// TOML-facing choice for [`General::on_hidden_window_activated`].
@@ -121,6 +125,7 @@ impl Default for General {
             bar_enabled: true,
             layout: LayoutKind::Dwindle,
             on_hidden_window_activated: HiddenWindowActivation::Switch,
+            modifier: "ALT".to_string(),
         }
     }
 }
@@ -458,7 +463,13 @@ impl Config {
     /// Parse config text. Errors read like `line 12, column 3: duplicate
     /// key` so they fit in a log line or toast.
     pub fn parse(text: &str) -> std::result::Result<Self, String> {
-        toml::from_str(text).map_err(|e| describe_toml_error(text, &e))
+        let cfg: Self = toml::from_str(text).map_err(|e| describe_toml_error(text, &e))?;
+        // A bad `mod` would break every `$mod` binding at once, so it
+        // rejects the whole config instead of being skipped like one bad
+        // binding.
+        crate::hotkey::parse_modifiers(&cfg.general.modifier)
+            .map_err(|e| format!("[general] mod: {e}"))?;
+        Ok(cfg)
     }
 
     /// The default config shipped with DWMend. Used when the user's config
@@ -542,6 +553,14 @@ pub fn data_dir() -> Result<std::path::PathBuf> {
 /// user's config path on first run and used as a fallback when their config
 /// can't be loaded.
 pub const DEFAULT_CONFIG_TOML: &str = include_str!("../../../assets/config.toml");
+
+/// The built-in keybindings (the shipped config's `[keybindings]`), which
+/// every config's own table is layered over.
+pub fn default_keybindings() -> &'static HashMap<String, String> {
+    static DEFAULTS: std::sync::LazyLock<HashMap<String, String>> =
+        std::sync::LazyLock::new(|| Config::builtin_default().keybindings);
+    &DEFAULTS
+}
 
 /// Write the embedded default config to `path` if it doesn't already exist.
 /// Returns true if a file was placed at `path` by this call.
@@ -723,6 +742,14 @@ mod tests {
             format!("{:?}", shipped.notifications)
         );
         assert_eq!(format!("{:?}", omitted.peek), format!("{:?}", shipped.peek));
+    }
+
+    #[test]
+    fn a_bad_mod_rejects_the_config() {
+        assert!(Config::parse("[general]\nmod = \"SUPER+SHIFT\"\n").is_ok());
+        let err = Config::parse("[general]\nmod = \"ALT+H\"\n").unwrap_err();
+        assert!(err.starts_with("[general] mod:"), "{err}");
+        assert!(Config::parse("[general]\nmod = \"\"\n").is_err());
     }
 
     #[test]

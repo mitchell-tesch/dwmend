@@ -126,6 +126,8 @@ newest 14 are kept.
 
 ## Default hotkeys
 
+These use `Alt`, the default `$mod`. Set `[general] mod = "SUPER"` (or any modifiers, such as `"ALT+SHIFT"`) to move them all at once.
+
 | Combo | Action |
 |---|---|
 | `Alt+H/J/K/L` | focus left/down/up/right |
@@ -143,16 +145,27 @@ newest 14 are kept.
 | `Alt+Enter` | confirm the peek selection (focus highlighted window) |
 | Bar pill click | switch the clicked bar's monitor to that workspace |
 
-The `toggle_layout` action (Dwindle ↔ Spiral on the focused workspace) ships unbound; add an unused combo such as `"ALT+SHIFT+T" = "toggle_layout"` to your `[keybindings]` to wire it up. (Each combo can only appear once in the table, so pick one that isn't already bound.)
+Your `[keybindings]` table is layered over these defaults rather than replacing them:
 
-`send_to_workspace N` also ships unbound. It moves the focused window to workspace N without following it, so you stay where you are. For example, `"ALT+CTRL+1" = "send_to_workspace 1"`; it also works from scripts as `dwmendc cmd "send_to_workspace 3"`.
+```toml
+[keybindings]
+"$mod+SHIFT+T" = "toggle_layout"   # add a binding
+"ALT+H"        = "focus right"     # replace a default (same keys as $mod+H)
+"$mod+W"       = "none"            # unbind a default
+```
+
+Entries match by the keys they resolve to, so `"ALT+H"` replaces the default `"$mod+H"` while `mod` is `ALT`. Deleting a line from your config doesn't unbind it; use `"none"`. A missing or empty `[keybindings]` table keeps every default, and default bindings added in later versions reach existing configs. Writing the same combo twice in your table (e.g. `"$mod+H"` and `"ALT+H"`) is reported by `dwmendc config check`.
+
+The `toggle_layout` action (Dwindle ↔ Spiral on the focused workspace) ships unbound; add a combo such as `"$mod+SHIFT+T" = "toggle_layout"` to wire it up.
+
+`send_to_workspace N` also ships unbound. It moves the focused window to workspace N without following it, so you stay where you are. For example, `"$mod+CTRL+1" = "send_to_workspace 1"`; it also works from scripts as `dwmendc cmd "send_to_workspace 3"`.
 
 If any binding fails to register (because another app already claimed it),
 **DWMend** shows a warning naming it, at startup and after a keybinding
 reload, and logs it. That binding does nothing until the other app lets go
 of it or you pick a different combo.
 
-> **Existing configs**: DWMend only writes the default config on first run. New options (the `[bar]` section, `[notifications]`, `[peek]`, `general.layout`, `general.on_hidden_window_activated`, the stack / `toggle_layout` actions, the `workspace = N` and `manage` rule actions, the `notify` / `peek_toggle` / `peek_confirm` actions) won't be present in your existing `%APPDATA%\dwmend\config.toml` — add them manually. The defaults match the previous hard-coded values, so omitting them keeps the old behaviour. Keybinding edits ARE picked up by `Alt+Shift+R` (the listener thread is torn down and respawned with the new table).
+> **Existing configs**: DWMend only writes the default config on first run. New options (the `[bar]` section, `[notifications]`, `[peek]`, `general.layout`, `general.on_hidden_window_activated`, `general.mod`, the `workspace = N` and `manage` rule actions) won't be present in your existing `%APPDATA%\dwmend\config.toml` — add them manually. The defaults match the previous hard-coded values, so omitting them keeps the old behaviour. New default keybindings need no edits, since your table is layered over the defaults. Keybinding edits ARE picked up by `Alt+Shift+R` (the listener thread is torn down and respawned with the new table).
 
 ## Privacy
 
