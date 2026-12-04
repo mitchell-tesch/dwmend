@@ -37,6 +37,23 @@ A lightweight (and opinionated) tiling window manager for Windows 11, inspired b
 
 Every option is per-user. None of them needs administrator rights.
 
+**winget** (from the first release after v0.2.1):
+
+```pwsh
+winget install MitchellTesch.DWMend
+```
+
+This installs the MSI below, silently.
+
+**Scoop:**
+
+```pwsh
+scoop bucket add dwmend https://github.com/mitchell-tesch/dwmend
+scoop install dwmend
+```
+
+This installs the two exes, adds a "DWMend" Start Menu shortcut and puts `dwmendc` on your PATH. Quit DWMend (tray → Quit) before `scoop update` or `scoop uninstall`. Scoop refuses to touch a running app.
+
 **MSI installer:**
 
 1. Download `dwmend.msi` from the [latest release](https://github.com/mitchell-tesch/dwmend/releases/latest).

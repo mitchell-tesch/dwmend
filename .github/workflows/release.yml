@@ -143,3 +143,66 @@ jobs:
           # are treated as pre-releases so they don't show up as the
           # "Latest" link on the repo home page.
           prerelease: ${{ contains(github.ref_name, '-') }}
+
+  # ---- Package managers (not for pre-releases) ----------------------------
+
+  winget:
+    name: Submit to winget
+    needs: release
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    env:
+      # A classic PAT with the `public_repo` scope, from the account that
+      # owns a fork of microsoft/winget-pkgs. Until it's set (the first
+      # version is submitted by hand with wingetcreate), this job does
+      # nothing.
+      WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+    steps:
+      - name: Skip without a WINGET_TOKEN secret
+        if: ${{ env.WINGET_TOKEN == '' }}
+        run: echo "::notice::WINGET_TOKEN isn't set; not submitting to winget"
+
+      - name: Open a winget-pkgs pull request
+        if: ${{ env.WINGET_TOKEN != '' }}
+        uses: vedantmgoyal9/winget-releaser@v2
+        with:
+          identifier: MitchellTesch.DWMend
+          installers-regex: '\.msi$'
+          token: ${{ env.WINGET_TOKEN }}
+
+  scoop:
+    name: Update the Scoop manifest
+    needs: release
+    if: ${{ !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      # The bucket is `bucket/` on main: `scoop bucket add dwmend
+      # https://github.com/mitchell-tesch/dwmend`. This push needs main
+      # to accept pushes from GITHUB_TOKEN (no branch protection
+      # requiring pull requests).
+      - name: Checkout main
+        uses: actions/checkout@v7
+        with:
+          ref: main
+
+      - name: Write bucket/dwmend.json
+        shell: pwsh
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: ./scripts/update-scoop-manifest.ps1 -Tag '${{ github.ref_name }}'
+
+      - name: Push to main
+        run: |
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          git add bucket/dwmend.json
+          if git diff --cached --quiet; then
+            echo "bucket/dwmend.json is already up to date"
+            exit 0
+          fi
+          git commit -m "chore(scoop): dwmend ${GITHUB_REF_NAME#v}"
+          git push origin HEAD:main

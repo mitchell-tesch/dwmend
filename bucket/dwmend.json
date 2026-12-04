@@ -1,0 +1,46 @@
+{
+  "version": "0.2.1",
+  "description": "Tiling window manager for Windows 11",
+  "homepage": "https://github.com/mitchell-tesch/dwmend",
+  "license": "MIT",
+  "notes": [
+    "Start DWMend from the Start Menu. To start it at sign-in, tick \"Start with Windows\" in its tray menu.",
+    "Quit DWMend (tray > Quit) before `scoop update` or `scoop uninstall`.",
+    "The config in %APPDATA%\\dwmend is kept on uninstall."
+  ],
+  "architecture": {
+    "64bit": {
+      "url": [
+        "https://github.com/mitchell-tesch/dwmend/releases/download/v0.2.1/dwmend.exe"
+      ],
+      "hash": [
+        "3a1efecfbeed1d94794fa6ea75a38cb7b558a49dd3d2901cad21c716071d9f0f"
+      ]
+    }
+  },
+  "pre_uninstall": [
+    "if ($cmd -eq 'uninstall') {",
+    "    Start-Process \"$dir\\dwmend.exe\" -ArgumentList 'autostart', 'disable', '--if-this' -Wait",
+    "}"
+  ],
+  "shortcuts": [
+    [
+      "dwmend.exe",
+      "DWMend"
+    ]
+  ],
+  "checkver": "github",
+  "autoupdate": {
+    "architecture": {
+      "64bit": {
+        "url": [
+          "https://github.com/mitchell-tesch/dwmend/releases/download/v$version/dwmend.exe",
+          "https://github.com/mitchell-tesch/dwmend/releases/download/v$version/dwmendc.exe"
+        ],
+        "hash": {
+          "url": "$url.sha256"
+        }
+      }
+    }
+  }
+}
