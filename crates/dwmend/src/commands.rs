@@ -291,6 +291,8 @@ pub fn recheck_rules_after_title_change(
 /// up windows opened while paused, then retile. `wm.paused` must already be
 /// false.
 pub fn resync_after_pause(wm: &mut WindowManager, rules: &[Rule]) {
+    // Every change below would retile; do it once per workspace at the end.
+    wm.defer_retiles();
     // Echoes of shows/hides issued before the pause arrived while events
     // were being ignored.
     for mw in wm.windows.values_mut() {
@@ -344,10 +346,13 @@ pub fn resync_after_pause(wm: &mut WindowManager, rules: &[Rule]) {
         }
         Err(e) => tracing::warn!(error = %e, "window scan after resume failed"),
     }
+    // Windows may have been moved by hand while paused: every workspace.
+    let _ = wm.retile_all();
+    wm.retile_deferred();
+    // After the retile, which shows the windows of the workspace it's on.
     if let Some(id) = brought_forward
         && let Err(e) = wm.activate_hidden_window(id)
     {
         tracing::warn!(error = %e, "bringing a hidden window forward after resume failed");
     }
-    let _ = wm.retile_all();
 }

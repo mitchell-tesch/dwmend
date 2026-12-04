@@ -47,6 +47,10 @@ impl WindowManager {
         if self.paused {
             return Ok(());
         }
+        if let Some(pending) = &mut self.deferred_retiles {
+            pending.insert(ws_id);
+            return Ok(());
+        }
         // Only visible workspaces have geometry to apply.
         let Some(work_area) = self.workspace_work_area(ws_id) else {
             tracing::debug!(workspace = ws_id.0, "retile skipped: workspace not visible");
@@ -166,6 +170,21 @@ impl WindowManager {
         Ok(())
     }
 
+    /// Hold retiles back until [`Self::retile_deferred`], collecting which
+    /// workspaces need one. A scan admitting N windows would otherwise
+    /// retile after each, moving every window up to N times, and each move
+    /// waits on the window's app.
+    pub fn defer_retiles(&mut self) {
+        self.deferred_retiles.get_or_insert_with(Default::default);
+    }
+
+    /// Stop deferring, and retile each workspace that asked for it once.
+    pub fn retile_deferred(&mut self) {
+        for ws_id in self.deferred_retiles.take().unwrap_or_default() {
+            let _ = self.retile_workspace(ws_id);
+        }
+    }
+
     /// Apply `mode` to every workspace's BSP tree. Used at startup and on
     /// config reload so the configured layout takes effect everywhere.
     /// Runtime per-workspace toggles via [`Self::toggle_layout_mode`]
@@ -250,5 +269,40 @@ mod tests {
             wm.workspace_work_area(WorkspaceId(2)),
             Some(Rect::new(3000, 6, 3000, 1931))
         );
+    }
+
+    #[test]
+    fn deferred_retiles_run_once_per_workspace() {
+        let monitor = MonitorInfo {
+            hmonitor: 1,
+            stable_id: "M1".into(),
+            friendly_name: String::new(),
+            bounds: Rect::new(0, 0, 1920, 1080),
+            work_area: Rect::new(0, 0, 1920, 1040),
+            dpi: 96,
+            primary: true,
+        };
+        let mut wm = WindowManager::new(
+            vec![monitor],
+            3,
+            Gaps::default(),
+            AlreadyVisibleBehaviour::Swap,
+        )
+        .unwrap();
+        wm.defer_retiles();
+        for ws in [1, 2, 1, 1, 2] {
+            wm.retile_workspace(WorkspaceId(ws)).unwrap();
+        }
+        // Deferring twice keeps what's already queued.
+        wm.defer_retiles();
+        assert_eq!(
+            wm.deferred_retiles,
+            Some([WorkspaceId(1), WorkspaceId(2)].into())
+        );
+        wm.retile_deferred();
+        assert_eq!(wm.deferred_retiles, None);
+        // Retiles run straight away again.
+        wm.retile_workspace(WorkspaceId(1)).unwrap();
+        assert_eq!(wm.deferred_retiles, None);
     }
 }

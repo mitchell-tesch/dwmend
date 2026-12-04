@@ -12,7 +12,8 @@
 //!  8. Build hotkey table, spawn keyboard hook thread
 //!  9. Spawn config watcher
 //! 10. Build initial WindowManager from EnumWindows
-//! 11. Apply initial layout
+//! 11. Apply initial layout (one retile per workspace), then let the bars
+//!     register as app bars
 //! 12. Install Ctrl-C → Quit
 //! 13. Enter `select!` loop
 //! 14. On exit: restore visibility of every managed window + clear snapshot
@@ -181,15 +182,16 @@ pub fn run_daemon() -> Result<()> {
     }
 
     // ---- initial state ---------------------------------------------------
-    let mut monitor_infos = dwmend_platform::monitor::enumerate()?;
+    let monitor_infos = dwmend_platform::monitor::enumerate()?;
     if monitor_infos.is_empty() {
         return Err(eyre!("no monitors detected"));
     }
 
     // ---- status bars ----------------------------------------------------
-    // Start one bar per monitor BEFORE constructing the WindowManager: each
-    // registers as an app bar, so the shell takes it out of its monitor's
-    // work area, and the monitors are read again for the first layout.
+    // Start one bar per monitor BEFORE constructing the WindowManager. The
+    // bars register as app bars only after the initial scan (see
+    // `register_app_bars` below); until then the layout leaves room for
+    // them itself (`bar::layout_reserve`).
     if cfg.general.bar_enabled {
         let specs: Vec<ui::bar::BarSpec> = monitor_infos
             .iter()
@@ -202,12 +204,6 @@ pub fn run_daemon() -> Result<()> {
             tracing::warn!(error = %e, "status bar init failed; continuing without bar");
         } else {
             ui::bar::set_segments(bar_segments);
-            match dwmend_platform::monitor::enumerate() {
-                Ok(infos) if !infos.is_empty() => monitor_infos = infos,
-                Ok(_) => {}
-                Err(e) => tracing::warn!(error = %e,
-                    "re-reading monitors after starting the bar failed"),
-            }
         }
     }
 
@@ -290,13 +286,22 @@ pub fn run_daemon() -> Result<()> {
         );
     }
 
-    // Initial top-level scan.
+    // Initial top-level scan. Every window is admitted before anything is
+    // moved, so each one moves once.
+    let scan_started = std::time::Instant::now();
+    wm.defer_retiles();
     for win in dwmend_platform::enumerate::enumerate_top_level()? {
         if filter::is_manageable(win, &rules) {
             let _ = admit(&mut wm, &rules, win);
         }
     }
-    let _ = wm.retile_all();
+    wm.retile_deferred();
+    let scan_ms = scan_started.elapsed().as_millis() as u64;
+    // Registering the bars as app bars waits on Explorer, which then tells
+    // every app the work area changed. Doing it now, in the background,
+    // keeps both out of the scan; the layout already left room for the bars,
+    // and the work-area change that follows reconciles the monitors.
+    ui::bar::register_app_bars();
     recovery::save(&wm)?;
     // Cache of the last id-list we wrote to `hwnds.json`. Used by the
     // periodic save in the select! loop to skip redundant disk writes
@@ -343,6 +348,7 @@ pub fn run_daemon() -> Result<()> {
         tracing::info!(
             monitors = guard.monitors.len(),
             windows = guard.windows.len(),
+            scan_ms,
             "DWMend running"
         );
     }

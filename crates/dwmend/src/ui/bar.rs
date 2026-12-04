@@ -246,6 +246,9 @@ static LISTENER_TID: AtomicIsize = AtomicIsize::new(0);
 /// Whether bars should be on screen. False after `bar_enabled = false` is
 /// hot-reloaded; bar HWNDs stay alive (hidden) so re-enabling is instant.
 static VISIBLE: AtomicBool = AtomicBool::new(true);
+/// Whether bars may register as app bars yet. Off until the daemon's
+/// startup scan has laid the windows out (see [`register_app_bars`]).
+static APPBARS_ALLOWED: AtomicBool = AtomicBool::new(false);
 /// The registered `TaskbarCreated` message: Explorer restarted and forgot
 /// every app bar.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
@@ -552,6 +555,17 @@ pub fn set_fullscreen_monitors(monitor_ids: BTreeSet<String>) {
         *current = monitor_ids;
     }
     post_visibility_change();
+}
+
+/// Let the bars register as app bars, now and whenever they're placed from
+/// here on. Registering waits on Explorer, which then tells every app the
+/// work area changed, so the daemon holds it back until its startup scan
+/// has laid the windows out; until then [`layout_reserve`] leaves room for
+/// the bars. Runs on the bar thread, without blocking the caller.
+pub fn register_app_bars() {
+    if !APPBARS_ALLOWED.swap(true, Ordering::SeqCst) {
+        post_visibility_change();
+    }
 }
 
 fn post_visibility_change() {
@@ -884,11 +898,11 @@ fn create_bar_hwnd(
 }
 
 /// Put a bar at the top of `monitor`, `height` (at 100 % scaling) scaled
-/// for `dpi`: registered as an app bar while bars are switched on,
-/// otherwise just moved there (it's hidden anyway).
+/// for `dpi`: registered as an app bar while bars are switched on (and
+/// [`register_app_bars`] has allowed it), otherwise just moved there.
 fn place_bar(hwnd: HWND, monitor: Rect, height: i32, dpi: u32) {
     let height = dwmend_platform::dpi::scale(height, dpi);
-    if VISIBLE.load(Ordering::SeqCst) {
+    if VISIBLE.load(Ordering::SeqCst) && APPBARS_ALLOWED.load(Ordering::SeqCst) {
         appbar::place(hwnd, monitor, height);
         return;
     }

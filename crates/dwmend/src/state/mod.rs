@@ -33,7 +33,7 @@ use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use dwmend_platform::Rect;
 use dwmend_platform::monitor::MonitorInfo;
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::time::Instant;
 
 /// Where a window lands when it starts floating but its own rect can't be read.
@@ -93,6 +93,9 @@ pub struct WindowManager {
     pub on_already_visible: AlreadyVisibleBehaviour,
     pub on_hidden_activation: HiddenActivationBehaviour,
     pub paused: bool,
+    /// Workspaces waiting for a retile while a scan admits many windows at
+    /// once (see [`Self::defer_retiles`]); `None` when retiles run at once.
+    deferred_retiles: Option<BTreeSet<WorkspaceId>>,
 }
 
 impl WindowManager {
@@ -150,6 +153,7 @@ impl WindowManager {
             on_already_visible,
             on_hidden_activation: HiddenActivationBehaviour::default(),
             paused: false,
+            deferred_retiles: None,
         })
     }
 
