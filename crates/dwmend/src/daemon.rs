@@ -149,10 +149,7 @@ pub fn run_daemon() -> Result<()> {
     // tracked baseline (so subsequent reloads compare against the actual
     // active set, not the startup snapshot).
     let mut bindings_source = keybindings_source(&cfg);
-    let (mut router, parse_errors) = hotkey::HotkeyRouter::for_config(&cfg);
-    for err in &parse_errors {
-        tracing::warn!(%err, "ignored malformed binding");
-    }
+    let (mut router, _) = hotkey::HotkeyRouter::for_config(&cfg);
     let (key_rx, failed_hotkeys) = dwmend_platform::keyboard::start(router.table.clone())?;
     let hotkey_warning = router.registration_failure_message(&failed_hotkeys);
 
@@ -210,6 +207,8 @@ pub fn run_daemon() -> Result<()> {
             "Config error, using defaults".to_string(),
         );
         ui::toast::show(ui::toast::ToastLevel::Error, error);
+    } else if let Some(summary) = report_config_problems(&cfg, None) {
+        ui::toast::show(ui::toast::ToastLevel::Warn, summary);
     }
     if let Some(warning) = hotkey_warning {
         ui::toast::show(ui::toast::ToastLevel::Warn, warning);
@@ -492,12 +491,8 @@ pub fn run_daemon() -> Result<()> {
                                     // EVENT_TX channel survives the
                                     // restart, so `key_rx` keeps working.
                                     if keybindings_source(&new_cfg) != bindings_source {
-                                        let (new_router, parse_errors) =
+                                        let (new_router, _) =
                                             hotkey::HotkeyRouter::for_config(&new_cfg);
-                                        for err in &parse_errors {
-                                            tracing::warn!(%err,
-                                                "ignored malformed binding in reloaded config");
-                                        }
                                         let paused = wm.lock().paused;
                                         match dwmend_platform::keyboard::restart(
                                             new_router.active_table(paused),
@@ -622,10 +617,16 @@ pub fn run_daemon() -> Result<()> {
                                     let _ = wm.retile_all();
                                     wm.publish_bar_state();
                                     tracing::info!("config reloaded");
-                                    ui::toast::show(
-                                        ui::toast::ToastLevel::Info,
-                                        "Config reloaded".to_string(),
-                                    );
+                                    match report_config_problems(&new_cfg, Some("Config reloaded")) {
+                                        Some(summary) => ui::toast::show(
+                                            ui::toast::ToastLevel::Warn,
+                                            summary,
+                                        ),
+                                        None => ui::toast::show(
+                                            ui::toast::ToastLevel::Info,
+                                            "Config reloaded".to_string(),
+                                        ),
+                                    }
                                 }
                                 Err(e) => {
                                     tracing::error!(error = %e, "bad rules; keeping old");
@@ -739,6 +740,30 @@ pub fn run_daemon() -> Result<()> {
 }
 
 // ---- helpers ---------------------------------------------------------------
+
+/// Log each of the config's non-fatal problems and return a one-line
+/// summary for a toast, e.g. `2 config problems: a; b`, or with a `lead`,
+/// `Config reloaded with 1 problem: a`. `None` if there are none.
+fn report_config_problems(cfg: &config::Config, lead: Option<&str>) -> Option<String> {
+    let problems = cfg.problems();
+    for problem in &problems {
+        tracing::warn!(%problem, "config problem");
+    }
+    problems_summary(&problems, lead)
+}
+
+fn problems_summary(problems: &[String], lead: Option<&str>) -> Option<String> {
+    if problems.is_empty() {
+        return None;
+    }
+    let n = problems.len();
+    let noun = if n == 1 { "problem" } else { "problems" };
+    let lead = match lead {
+        Some(lead) => format!("{lead} with {n} {noun}"),
+        None => format!("{n} config {noun}"),
+    };
+    Some(format!("{lead}: {}", problems.join("; ")))
+}
 
 /// What the hotkey table is built from: `[general] mod` and the user's
 /// `[keybindings]`. The hotkeys are re-registered when this changes.

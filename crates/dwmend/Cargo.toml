@@ -32,6 +32,7 @@ tracing-appender = { workspace = true }
 crossbeam-channel = { workspace = true }
 parking_lot = { workspace = true }
 serde = { workspace = true }
+serde_ignored = { workspace = true }
 serde_json = { workspace = true }
 toml = { workspace = true }
 notify = { workspace = true }

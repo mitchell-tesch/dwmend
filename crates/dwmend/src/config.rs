@@ -37,6 +37,10 @@ pub struct Config {
     /// Raw rule entries — parse into `Rule` via `Self::compile_rules`.
     #[serde(rename = "rules", default)]
     pub raw_rules: Vec<RawRule>,
+    /// Keys in the file that DWMend doesn't know, usually typos, described
+    /// for messages. Filled in by [`Config::parse`].
+    #[serde(skip)]
+    pub unknown_keys: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -461,15 +465,86 @@ impl Config {
     }
 
     /// Parse config text. Errors read like `line 12, column 3: duplicate
-    /// key` so they fit in a log line or toast.
+    /// key` so they fit in a log line or toast. Unknown keys don't fail the
+    /// parse; they're listed in [`Config::unknown_keys`].
     pub fn parse(text: &str) -> std::result::Result<Self, String> {
-        let cfg: Self = toml::from_str(text).map_err(|e| describe_toml_error(text, &e))?;
+        let describe = |e: toml::de::Error| describe_toml_error(text, &e);
+        let de = toml::Deserializer::parse(text).map_err(describe)?;
+        let mut unknown = Vec::new();
+        let mut cfg: Self =
+            serde_ignored::deserialize(de, |path| unknown.push(describe_unknown_key(&path)))
+                .map_err(describe)?;
+        cfg.unknown_keys = unknown;
         // A bad `mod` would break every `$mod` binding at once, so it
         // rejects the whole config instead of being skipped like one bad
         // binding.
         crate::hotkey::parse_modifiers(&cfg.general.modifier)
             .map_err(|e| format!("[general] mod: {e}"))?;
         Ok(cfg)
+    }
+
+    /// Everything wrong with the config that DWMend works around rather
+    /// than rejecting: unknown keys, rules that don't compile or can never
+    /// match, keybindings that don't parse, and colours that aren't
+    /// `#RRGGBB` (the daemon falls back to the default colour). Reported by
+    /// `dwmend config check`, and in the log and a toast when the config
+    /// loads.
+    pub fn problems(&self) -> Vec<String> {
+        let mut problems = self.unknown_keys.clone();
+        if let Err(e) = self.compile_rules() {
+            problems.push(format!("rules: {e}"));
+        }
+        for (i, raw) in self.raw_rules.iter().enumerate() {
+            let m = &raw.matcher;
+            if m.exe.is_none() && m.class.is_none() && m.title.is_none() {
+                problems.push(format!(
+                    "rule {} has no match.exe, match.class or match.title, so it never matches",
+                    i + 1
+                ));
+            }
+        }
+        let (_, mut binding_errors) = crate::hotkey::HotkeyRouter::for_config(self);
+        binding_errors.sort();
+        problems.extend(
+            binding_errors
+                .into_iter()
+                .map(|e| format!("keybindings: {e}")),
+        );
+
+        let bar = &self.bar.colors;
+        let toast = &self.notifications.colors;
+        let peek = &self.peek;
+        let colors = [
+            (
+                "general.focused_border_color",
+                &self.general.focused_border_color,
+            ),
+            ("bar.colors.background", &bar.background),
+            ("bar.colors.foreground", &bar.foreground),
+            ("bar.colors.active_bg", &bar.active_bg),
+            ("bar.colors.active_fg", &bar.active_fg),
+            ("bar.colors.visible_outline", &bar.visible_outline),
+            ("bar.colors.dim_fg", &bar.dim_fg),
+            ("notifications.colors.info_bg", &toast.info_bg),
+            ("notifications.colors.info_fg", &toast.info_fg),
+            ("notifications.colors.warn_bg", &toast.warn_bg),
+            ("notifications.colors.warn_fg", &toast.warn_fg),
+            ("notifications.colors.error_bg", &toast.error_bg),
+            ("notifications.colors.error_fg", &toast.error_fg),
+            ("peek.background", &peek.background),
+            ("peek.foreground", &peek.foreground),
+            ("peek.highlight", &peek.highlight),
+        ];
+        for (name, value) in colors {
+            // An empty peek highlight means "follow focused_border_color".
+            if name == "peek.highlight" && value.is_empty() {
+                continue;
+            }
+            if let Err(e) = parse_border_color(value) {
+                problems.push(format!("{name} = \"{value}\": {e}"));
+            }
+        }
+        problems
     }
 
     /// The default config shipped with DWMend. Used when the user's config
@@ -574,6 +649,56 @@ pub fn ensure_default(path: &Path) -> Result<bool> {
 
     std::fs::write(path, DEFAULT_CONFIG_TOML)?;
     Ok(true)
+}
+
+/// Describe a key the config doesn't know, e.g. `unknown key general.gapp`
+/// or `unknown key match.exee in rule 2`.
+fn describe_unknown_key(path: &serde_ignored::Path) -> String {
+    enum Part {
+        Key(String),
+        Index(usize),
+    }
+    fn collect(path: &serde_ignored::Path, out: &mut Vec<Part>) {
+        use serde_ignored::Path;
+        match path {
+            Path::Root => {}
+            Path::Seq { parent, index } => {
+                collect(parent, out);
+                out.push(Part::Index(*index));
+            }
+            Path::Map { parent, key } => {
+                collect(parent, out);
+                out.push(Part::Key(key.clone()));
+            }
+            Path::Some { parent }
+            | Path::NewtypeStruct { parent }
+            | Path::NewtypeVariant { parent } => collect(parent, out),
+        }
+    }
+    fn join(parts: &[Part]) -> String {
+        let mut s = String::new();
+        for part in parts {
+            match part {
+                Part::Key(k) => {
+                    if !s.is_empty() {
+                        s.push('.');
+                    }
+                    s.push_str(k);
+                }
+                Part::Index(i) => s.push_str(&format!("[{i}]")),
+            }
+        }
+        s
+    }
+
+    let mut parts = Vec::new();
+    collect(path, &mut parts);
+    match parts.as_slice() {
+        [Part::Key(rules), Part::Index(i), rest @ ..] if rules == "rules" && !rest.is_empty() => {
+            format!("unknown key {} in rule {}", join(rest), i + 1)
+        }
+        _ => format!("unknown key {}", join(&parts)),
+    }
 }
 
 /// One-line description of a TOML error: `line L, column C: message`.
@@ -742,6 +867,82 @@ mod tests {
             format!("{:?}", shipped.notifications)
         );
         assert_eq!(format!("{:?}", omitted.peek), format!("{:?}", shipped.peek));
+    }
+
+    #[test]
+    fn the_shipped_config_has_no_problems() {
+        assert_eq!(Config::builtin_default().problems(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn bad_rules_bindings_and_colors_are_all_reported() {
+        let cfg = Config::parse(
+            r##"
+            [general]
+            focused_border_color = "#12345"
+            [peek]
+            highlight = ""
+            [keybindings]
+            "ALT+H" = "focus left"
+            "ALT+J" = "fly away"
+            [[rules]]
+            match.class = "("
+            action = "ignore"
+            "##,
+        )
+        .unwrap();
+        let problems = cfg.problems();
+        assert_eq!(problems.len(), 3, "{problems:#?}");
+        assert!(
+            problems[0].starts_with("rules: bad class regex"),
+            "{}",
+            problems[0]
+        );
+        assert!(
+            problems[1].starts_with("keybindings: ALT+J = fly away"),
+            "{}",
+            problems[1]
+        );
+        assert!(
+            problems[2].starts_with("general.focused_border_color"),
+            "{}",
+            problems[2]
+        );
+    }
+
+    #[test]
+    fn unknown_keys_are_reported_without_rejecting_the_config() {
+        let cfg = Config::parse(
+            r##"
+            gap = 4
+            [general]
+            gapp = 4
+            border_width = 5
+            [genral]
+            gap = 4
+            [bar.colours]
+            background = "#000000"
+            [[rules]]
+            match.exe = "a.exe"
+            action = "float"
+            [[rules]]
+            match.exee = "b.exe"
+            action = "ignore"
+            "##,
+        )
+        .unwrap();
+        assert_eq!(cfg.general.border_width, 5);
+        assert_eq!(
+            cfg.problems(),
+            [
+                "unknown key bar.colours",
+                "unknown key gap",
+                "unknown key general.gapp",
+                "unknown key genral",
+                "unknown key match.exee in rule 2",
+                "rule 2 has no match.exe, match.class or match.title, so it never matches",
+            ]
+        );
     }
 
     #[test]

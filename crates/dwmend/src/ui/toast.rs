@@ -38,10 +38,11 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DT_END_ELLIPSIS, DT_LEFT,
-    DT_SINGLELINE, DT_VCENTER, DeleteObject, DrawTextW, EndPaint, FONT_CLIP_PRECISION,
-    FONT_OUTPUT_PRECISION, FW_NORMAL, FillRect, HBRUSH, HDC, HGDIOBJ, PAINTSTRUCT, PROOF_QUALITY,
-    SelectObject, SetBkMode, SetTextColor, SetWindowRgn, TRANSPARENT,
+    BeginPaint, CreateCompatibleDC, CreateFontW, CreateRoundRectRgn, CreateSolidBrush, DT_CALCRECT,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, DT_WORDBREAK, DeleteDC,
+    DeleteObject, DrawTextW, EndPaint, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION, FW_NORMAL,
+    FillRect, HBRUSH, HDC, HGDIOBJ, PAINTSTRUCT, PROOF_QUALITY, SelectObject, SetBkMode,
+    SetTextColor, SetWindowRgn, TRANSPARENT,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -152,10 +153,18 @@ pub struct ToastSpec {
 // ---- shared state ----------------------------------------------------------
 
 const TOAST_W: i32 = 320;
+/// Height of a one-line toast, and the minimum for any toast.
 const TOAST_H: i32 = 40;
 const TOAST_MARGIN: i32 = 12;
 const TOAST_GAP: i32 = 6;
 const TOAST_RADIUS: i32 = 8;
+/// Longer messages wrap onto up to this many lines, then end in "…".
+const TOAST_MAX_LINES: i32 = 3;
+/// Space above and below the text of a wrapped toast.
+const TOAST_PAD_Y: i32 = 9;
+/// The message text's column: after the severity glyph, up to a margin.
+const TEXT_LEFT: i32 = 42;
+const TEXT_RIGHT: i32 = TOAST_W - 12;
 
 const FADE_IN_MS: u32 = 150;
 const FADE_OUT_MS: u32 = 200;
@@ -216,6 +225,11 @@ struct ToastWindow {
     monitor_id: String,
     level: ToastLevel,
     text: String,
+    /// How many lines `text` wraps onto, and their height in pixels.
+    lines: i32,
+    line_h: i32,
+    /// Window height, from `lines`.
+    height: i32,
     /// Time of the `CreateWindowExW` call. Drives alpha computation.
     born: Instant,
     /// Hold-phase duration, snapshotted from the config at spawn time.
@@ -541,6 +555,9 @@ fn spawn_toast(hinst: HINSTANCE, class_name_ptr: *const u16, req: ShowRequest) {
         }
     }
 
+    let (text, lines, line_h) = fit_text(&req.text);
+    let height = toast_height(lines, line_h);
+
     // SAFETY: parameters are valid; class atom registered earlier.
     let hwnd = unsafe {
         CreateWindowExW(
@@ -558,7 +575,7 @@ fn spawn_toast(hinst: HINSTANCE, class_name_ptr: *const u16, req: ShowRequest) {
             work_area.x,
             work_area.y,
             TOAST_W,
-            TOAST_H,
+            height,
             None,
             None,
             Some(hinst),
@@ -586,7 +603,7 @@ fn spawn_toast(hinst: HINSTANCE, class_name_ptr: *const u16, req: ShowRequest) {
     // DeleteObject the handle ourselves. bRedraw=TRUE forces an
     // immediate repaint with the new shape.
     let rgn =
-        unsafe { CreateRoundRectRgn(0, 0, TOAST_W, TOAST_H, TOAST_RADIUS * 2, TOAST_RADIUS * 2) };
+        unsafe { CreateRoundRectRgn(0, 0, TOAST_W, height, TOAST_RADIUS * 2, TOAST_RADIUS * 2) };
     if !rgn.is_invalid() {
         // SAFETY: hwnd from our own CreateWindow; rgn just allocated.
         let _ = unsafe { SetWindowRgn(hwnd, Some(rgn), true) };
@@ -603,7 +620,10 @@ fn spawn_toast(hinst: HINSTANCE, class_name_ptr: *const u16, req: ShowRequest) {
             hwnd: hwnd.0 as isize,
             monitor_id: req.monitor_id.clone(),
             level: req.level,
-            text: req.text,
+            text,
+            lines,
+            line_h,
+            height,
             born: Instant::now(),
             ttl: Duration::from_millis(cfg.ttl_ms as u64),
             forced_dismiss: false,
@@ -649,15 +669,18 @@ fn reflow_stack(monitor_id: &str) {
     // before issuing SetWindowPos so the wnd_proc can lock for paint
     // without deadlocking us. Order: oldest first so the stack visually
     // grows downward.
-    let stack: Vec<isize> = {
+    let stack: Vec<(isize, i32)> = {
         let toasts = TOASTS.lock();
-        let mut filtered: Vec<(Instant, isize)> = toasts
+        let mut filtered: Vec<(Instant, isize, i32)> = toasts
             .iter()
             .filter(|t| t.monitor_id == monitor_id)
-            .map(|t| (t.born, t.hwnd))
+            .map(|t| (t.born, t.hwnd, t.height))
             .collect();
-        filtered.sort_by_key(|(born, _)| *born);
-        filtered.into_iter().map(|(_, h)| h).collect()
+        filtered.sort_by_key(|(born, _, _)| *born);
+        filtered
+            .into_iter()
+            .map(|(_, h, height)| (h, height))
+            .collect()
     };
 
     let (mut x, mut y) = match cfg.anchor {
@@ -666,7 +689,7 @@ fn reflow_stack(monitor_id: &str) {
             work_area.y + TOAST_MARGIN,
         ),
     };
-    for hwnd in stack {
+    for (hwnd, height) in stack {
         // SAFETY: hwnd from our own CreateWindow; HWND_TOPMOST keeps
         // toasts above app windows; SWP_NOACTIVATE preserves focus.
         let _ = unsafe {
@@ -676,14 +699,14 @@ fn reflow_stack(monitor_id: &str) {
                 x,
                 y,
                 TOAST_W,
-                TOAST_H,
+                height,
                 SET_WINDOW_POS_FLAGS(SWP_NOACTIVATE.0),
             )
         };
         match cfg.anchor {
             ToastAnchor::TopRight => {
                 let _ = &mut x; // kept for symmetry with future anchors
-                y += TOAST_H + TOAST_GAP;
+                y += height + TOAST_GAP;
             }
         }
     }
@@ -847,14 +870,20 @@ unsafe fn handle_paint(hwnd: HWND) {
     // Snapshot what we need under the lock, then release it for the
     // GDI work below.
     let key = hwnd.0 as isize;
-    let snap: Option<(ToastLevel, String, ToastColors)> = {
+    let snap: Option<(ToastLevel, String, ToastColors, i32, i32, i32)> = {
         let toasts = TOASTS.lock();
-        toasts
-            .iter()
-            .find(|t| t.hwnd == key)
-            .map(|t| (t.level, t.text.clone(), t.colors))
+        toasts.iter().find(|t| t.hwnd == key).map(|t| {
+            (
+                t.level,
+                t.text.clone(),
+                t.colors,
+                t.lines,
+                t.line_h,
+                t.height,
+            )
+        })
     };
-    let Some((level, text, colors)) = snap else {
+    let Some((level, text, colors, lines, line_h, height)) = snap else {
         // SAFETY: hwnd valid; ps from BeginPaint.
         unsafe {
             let _ = EndPaint(hwnd, &ps);
@@ -876,7 +905,7 @@ unsafe fn handle_paint(hwnd: HWND) {
         left: 0,
         top: 0,
         right: TOAST_W,
-        bottom: TOAST_H,
+        bottom: height,
     };
     // SAFETY: CreateSolidBrush is a pure GDI allocator; we DeleteObject
     // before returning. FillRect doesn't consume the brush.
@@ -899,11 +928,18 @@ unsafe fn handle_paint(hwnd: HWND) {
         ToastLevel::Warn => "\u{26A0}",  // warning sign
         ToastLevel::Error => "\u{2715}", // ballot x
     };
+    // One line is centred in the toast. Wrapped text starts at the top
+    // padding, with the glyph centred on its first line.
+    let (glyph_top, glyph_bottom) = if lines > 1 {
+        (TOAST_PAD_Y, TOAST_PAD_Y + line_h)
+    } else {
+        (0, height)
+    };
     let glyph_rect = RECT {
         left: 12,
-        top: 0,
+        top: glyph_top,
         right: 36,
-        bottom: TOAST_H,
+        bottom: glyph_bottom,
     };
     unsafe {
         draw_text(
@@ -916,21 +952,28 @@ unsafe fn handle_paint(hwnd: HWND) {
     };
 
     // Draw the message text in the remainder.
-    let text_rect = RECT {
-        left: 42,
-        top: 0,
-        right: TOAST_W - 12,
-        bottom: TOAST_H,
-    };
-    unsafe {
-        draw_text(
-            hdc,
-            text_rect,
-            &text,
-            fg,
-            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_END_ELLIPSIS,
+    let (text_rect, flags) = if lines > 1 {
+        (
+            RECT {
+                left: TEXT_LEFT,
+                top: TOAST_PAD_Y,
+                right: TEXT_RIGHT,
+                bottom: height - TOAST_PAD_Y,
+            },
+            DT_WORDBREAK | DT_NOPREFIX | DT_LEFT,
+        )
+    } else {
+        (
+            RECT {
+                left: TEXT_LEFT,
+                top: 0,
+                right: TEXT_RIGHT,
+                bottom: height,
+            },
+            DT_SINGLELINE | DT_VCENTER | DT_LEFT | DT_NOPREFIX | DT_END_ELLIPSIS,
         )
     };
+    unsafe { draw_text(hdc, text_rect, &text, fg, flags) };
 
     unsafe {
         SelectObject(hdc, old_font);
@@ -1003,6 +1046,77 @@ unsafe fn draw_text(
 
 // ---- helpers ---------------------------------------------------------------
 
+/// Height of a toast whose text takes `lines` lines of `line_h` pixels.
+fn toast_height(lines: i32, line_h: i32) -> i32 {
+    TOAST_H.max(lines.clamp(1, TOAST_MAX_LINES) * line_h + 2 * TOAST_PAD_Y)
+}
+
+/// Wrap `text` to the toast's text column, cutting it short with "…" if
+/// it needs more than [`TOAST_MAX_LINES`] lines. Returns the text to draw,
+/// its line count and the line height. Runs on the toast thread, which
+/// owns the font.
+fn fit_text(text: &str) -> (String, i32, i32) {
+    // SAFETY: a memory DC compatible with the screen is enough to measure
+    // text; it's deleted below.
+    let hdc = unsafe { CreateCompatibleDC(None) };
+    if hdc.is_invalid() {
+        return (text.to_string(), 1, 0);
+    }
+    // SAFETY: hdc is valid; the font handle is ours.
+    let old_font = unsafe { SelectObject(hdc, HGDIOBJ(ensure_font() as *mut _)) };
+    let measure = |s: &str| -> i32 {
+        let mut wide: Vec<u16> = s.encode_utf16().collect();
+        let mut rc = RECT {
+            left: TEXT_LEFT,
+            top: 0,
+            right: TEXT_RIGHT,
+            bottom: 0,
+        };
+        // SAFETY: hdc valid; DT_CALCRECT only measures into rc.
+        unsafe {
+            DrawTextW(
+                hdc,
+                &mut wide,
+                &mut rc,
+                DT_CALCRECT | DT_WORDBREAK | DT_NOPREFIX | DT_LEFT,
+            )
+        };
+        rc.bottom - rc.top
+    };
+
+    let line_h = measure("Ag").max(1);
+    let max_h = line_h * TOAST_MAX_LINES;
+    let mut fitted = text.to_string();
+    if measure(text) > max_h {
+        // The longest prefix that still fits once "…" is added.
+        let chars: Vec<char> = text.chars().collect();
+        let cut = |n: usize| {
+            format!(
+                "{}\u{2026}",
+                chars[..n].iter().collect::<String>().trim_end()
+            )
+        };
+        let (mut lo, mut hi) = (0, chars.len());
+        while lo < hi {
+            let mid = (lo + hi).div_ceil(2);
+            if measure(&cut(mid)) <= max_h {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        fitted = cut(lo);
+    }
+    let lines = (measure(&fitted) + line_h - 1) / line_h;
+
+    // SAFETY: restoring the DC's original font, then freeing the DC.
+    unsafe {
+        SelectObject(hdc, old_font);
+        let _ = DeleteDC(hdc);
+    }
+    (fitted, lines.clamp(1, TOAST_MAX_LINES), line_h)
+}
+
 fn utf16(bytes: &[u8]) -> Vec<u16> {
     bytes.iter().map(|&b| b as u16).collect()
 }
@@ -1024,6 +1138,9 @@ mod tests {
             monitor_id: monitor_id.to_string(),
             level: ToastLevel::Info,
             text: String::new(),
+            lines: 1,
+            line_h: 21,
+            height: TOAST_H,
             born,
             ttl: Duration::from_millis(2000),
             forced_dismiss: false,
@@ -1063,6 +1180,20 @@ mod tests {
             AlphaState::Done => {}
             other => panic!("expected Done after forced dismiss, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn long_text_wraps_onto_three_lines_then_is_cut_short() {
+        let (text, lines, line_h) = fit_text("Config reloaded");
+        assert_eq!((text.as_str(), lines), ("Config reloaded", 1));
+        assert_eq!(toast_height(lines, line_h), TOAST_H);
+
+        let long = "unknown key general.gapp; ".repeat(20);
+        let (text, lines, line_h) = fit_text(&long);
+        assert_eq!(lines, TOAST_MAX_LINES);
+        assert!(text.ends_with('\u{2026}'), "{text}");
+        assert!(text.len() < long.len());
+        assert!(toast_height(lines, line_h) > TOAST_H);
     }
 
     #[test]

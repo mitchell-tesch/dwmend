@@ -207,11 +207,18 @@ Fix:
   - Toasts name combos with `$mod` expanded.
   - No opt-out of the defaults, by decision.
 
-**#17 Show config problems where users will see them (M).**
+**#17 Show config problems where users will see them (M). Done.**
 - **Unknown keys and typos** are silently ignored, because every section uses `#[serde(default)]` and nothing checks for unknown fields. Warn about them in a toast and the log, e.g. with the `serde_ignored` crate, without rejecting the config.
 - **Hotkey conflicts** are now toasted (Q11). Bindings that don't parse are still only logged at runtime; `dwmendc config check` (Q7) reports them.
 - **Error toasts** are cut to one line with an ellipsis (`DT_END_ELLIPSIS` in [toast.rs](../crates/dwmend/src/ui/toast.rs)). Allow two or three lines, or add "Open log" to the tray.
 - **`workspace_count` default** mismatch (Q2): done.
+- **As built:**
+  - `Config::parse` collects unknown keys through `serde_ignored`, e.g. `unknown key general.gapp` or `unknown key match.exee in rule 2`.
+  - `Config::problems()` (moved from cli.rs) lists the non-fatal problems: unknown keys, rules that don't compile, rules with no `match.*` key (new), keybindings that don't parse or repeat a combo, and bad colours.
+  - The daemon logs each one as `config problem`, at startup and on every reload. It shows one warning toast, `N config problems: …` or `Config reloaded with N problems: …`, in place of the info toast.
+  - `config check` lists the same problems and exits 1.
+  - Toasts wrap onto up to 3 lines, growing taller to fit, then end in "…". The text is measured once when the toast is created, and stacks lay out by each toast's height. Toast text is also drawn with `DT_NOPREFIX` now, so `&` isn't eaten.
+  - Unknown keys are reported in the order serde visits them, not file order.
 
 **#18 Make IPC trustworthy for scripts (M–L).** `cmd` replies `ok` as soon as the command is queued (`Request::Cmd` in [ipc.rs](../crates/dwmend/src/ipc.rs)), so `dwmendc cmd "workspace 42"` reports success even though it fails.
 - Pass a reply channel along with the command and answer with the result of running it.

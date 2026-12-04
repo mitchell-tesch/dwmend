@@ -25,7 +25,7 @@ A lightweight (and opinionated) tiling window manager for Windows 11, inspired b
 - **Window rules** — match by `exe` / `class` / `title` regex; actions are `ignore`, `float` (floats at the app's own size), `tile`, `manage` (tile windows DWMend normally skips, such as owned or tool windows), or `workspace = N` to pin matching apps to a specific workspace at launch (without stealing the user's focus). Rules also re-check apps that set their title a moment after opening.
 - **Window peek** — `Alt+E` opens a sticky-mode picker overlaying live DWM thumbnails of every window on the focused workspace. Cycle with your normal `Alt+H/L` focus keys (the daemon intercepts them while peek is up); `Alt+Enter` commits, `Alt+E` again dismisses. Configurable under `[peek]`.
 - **Notification toasts** — transient pop-ups for config reloads, keybinding failures, pause toggles, and layout mode flips. Click-through, never steal focus. Configurable under `[notifications]`. Scripts can fire their own via `dwmend cmd "notify info 'Build complete'"`.
-- **TOML config + hot reload** — gaps, colours, rules, **keybindings**, bar theme/segments/height (and turning the bar on or off), **notification colours/TTL**, **peek theme** all update on save. If the config has an error when DWMend starts, it runs on the built-in defaults and shows the error; saving a fixed config applies it.
+- **TOML config + hot reload** — gaps, colours, rules, **keybindings**, bar theme/segments/height (and turning the bar on or off), **notification colours/TTL**, **peek theme** all update on save. If the config has an error when DWMend starts, it runs on the built-in defaults and shows the error; saving a fixed config applies it. Mistakes DWMend can work around, such as misspelt keys, bindings that don't parse or bad colours, are shown in a warning toast and the log whenever the config loads.
 - **IPC** — named-pipe server at `\\.\pipe\DwmendDaemon-v1`. Use `dwmendc cmd "focus left"` from PowerShell, or `dwmend cmd "focus left"` from AutoHotKey / StreamDeck (no console window flashes up), to drive the daemon; `dwmendc query state` introspects it.
 - **Crash recovery** — if the daemon crashes or is force-killed, starting it again makes the windows it had hidden visible again; `dwmendc restore` does the same on demand.
 
@@ -109,7 +109,9 @@ cargo wix -p dwmend --no-build --output target\wix\dwmend.msi
 .\target\release\dwmendc.exe query state
 .\target\release\dwmendc.exe query focused
 
-# Check a config for mistakes before (or after) saving it; exits 1 on problems.
+# Check a config for mistakes before (or after) saving it; exits 1 on problems:
+# syntax errors, unknown (misspelt) keys, rules and keybindings that don't
+# parse, and colours that aren't #RRGGBB.
 # Without a path it checks %APPDATA%\dwmend\config.toml.
 .\target\release\dwmendc.exe config check
 .\target\release\dwmendc.exe config check .\my-config.toml

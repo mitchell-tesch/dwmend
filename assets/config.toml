@@ -1,5 +1,6 @@
 # Default DWMend config — emitted to %APPDATA%\dwmend\config.toml on first run.
-# Edit and save to apply (config is hot-reloaded).
+# Edit and save to apply (config is hot-reloaded). Misspelt keys and other
+# mistakes show up in a warning toast; `dwmendc config check` lists them all.
 
 [general]
 # Pixel gap between adjacent tiles.

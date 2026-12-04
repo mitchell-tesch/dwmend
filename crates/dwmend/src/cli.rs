@@ -4,7 +4,6 @@
 
 use crate::autostart;
 use crate::config::{self, Config};
-use crate::hotkey::HotkeyRouter;
 use color_eyre::Result;
 use std::path::PathBuf;
 
@@ -26,7 +25,7 @@ pub fn run_config(action: &str, path: Option<&str>) -> Result<()> {
         None => config::default_path()?,
     };
     let problems = match Config::load(&path) {
-        Ok(cfg) => config_problems(&cfg),
+        Ok(cfg) => cfg.problems(),
         Err(e) => vec![e.to_string()],
     };
     if problems.is_empty() {
@@ -38,59 +37,6 @@ pub fn run_config(action: &str, path: Option<&str>) -> Result<()> {
         eprintln!("  - {p}");
     }
     std::process::exit(1);
-}
-
-/// Everything wrong with a parsed config: rules that don't compile,
-/// keybindings that don't parse, and colours that aren't `#RRGGBB`. The
-/// daemon skips a bad binding and replaces a bad colour with its default,
-/// so these would otherwise only show up in the log.
-pub fn config_problems(cfg: &Config) -> Vec<String> {
-    let mut problems = Vec::new();
-    if let Err(e) = cfg.compile_rules() {
-        problems.push(format!("rules: {e}"));
-    }
-    let (_, mut binding_errors) = HotkeyRouter::for_config(cfg);
-    binding_errors.sort();
-    problems.extend(
-        binding_errors
-            .into_iter()
-            .map(|e| format!("keybindings: {e}")),
-    );
-
-    let bar = &cfg.bar.colors;
-    let toast = &cfg.notifications.colors;
-    let peek = &cfg.peek;
-    let colors = [
-        (
-            "general.focused_border_color",
-            &cfg.general.focused_border_color,
-        ),
-        ("bar.colors.background", &bar.background),
-        ("bar.colors.foreground", &bar.foreground),
-        ("bar.colors.active_bg", &bar.active_bg),
-        ("bar.colors.active_fg", &bar.active_fg),
-        ("bar.colors.visible_outline", &bar.visible_outline),
-        ("bar.colors.dim_fg", &bar.dim_fg),
-        ("notifications.colors.info_bg", &toast.info_bg),
-        ("notifications.colors.info_fg", &toast.info_fg),
-        ("notifications.colors.warn_bg", &toast.warn_bg),
-        ("notifications.colors.warn_fg", &toast.warn_fg),
-        ("notifications.colors.error_bg", &toast.error_bg),
-        ("notifications.colors.error_fg", &toast.error_fg),
-        ("peek.background", &peek.background),
-        ("peek.foreground", &peek.foreground),
-        ("peek.highlight", &peek.highlight),
-    ];
-    for (name, value) in colors {
-        // An empty peek highlight means "follow focused_border_color".
-        if name == "peek.highlight" && value.is_empty() {
-            continue;
-        }
-        if let Err(e) = config::parse_border_color(value) {
-            problems.push(format!("{name} = \"{value}\": {e}"));
-        }
-    }
-    problems
 }
 
 /// `dwmend cmd <action string>` — send a single command to the running
@@ -183,53 +129,4 @@ pub fn print_help() {
         In terminals and scripts, use dwmendc.exe: it is the console build, so the\n\
         shell waits for it, sees its exit code and can pipe its output.\n"
     );
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn the_shipped_config_has_no_problems() {
-        assert_eq!(
-            config_problems(&Config::builtin_default()),
-            Vec::<String>::new()
-        );
-    }
-
-    #[test]
-    fn bad_rules_bindings_and_colors_are_all_reported() {
-        let cfg = Config::parse(
-            r##"
-            [general]
-            focused_border_color = "#12345"
-            [peek]
-            highlight = ""
-            [keybindings]
-            "ALT+H" = "focus left"
-            "ALT+J" = "fly away"
-            [[rules]]
-            match.class = "("
-            action = "ignore"
-            "##,
-        )
-        .unwrap();
-        let problems = config_problems(&cfg);
-        assert_eq!(problems.len(), 3, "{problems:#?}");
-        assert!(
-            problems[0].starts_with("rules: bad class regex"),
-            "{}",
-            problems[0]
-        );
-        assert!(
-            problems[1].starts_with("keybindings: ALT+J = fly away"),
-            "{}",
-            problems[1]
-        );
-        assert!(
-            problems[2].starts_with("general.focused_border_color"),
-            "{}",
-            problems[2]
-        );
-    }
 }
