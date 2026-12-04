@@ -4,7 +4,7 @@ Handoff from the review and bug-fix session of 2026-12-03, for continuing in a f
 
 ## 1. Where things stand
 
-**Code state:** the bug-fix work (39 files) is committed as `f3b6e26` on `main`, on top of `505ae4e`. Each improvement since then lands as its own commit; batch 3 ends at `f10ce3c` plus its docs commit.
+**Code state:** the bug-fix work (39 files) is committed as `f3b6e26` on `main`, on top of `505ae4e`. Each improvement since then lands as its own commit; batch 4 ends at `48821ba`, plus its docs commit.
 
 That commit fixes the ten bugs from the review and the problems found while fixing them:
 
@@ -104,6 +104,33 @@ That commit fixes the ten bugs from the review and the problems found while fixi
   - **Crash recovery reshuffles the desktop:** after the hard kill, the 4 windows hidden on other workspaces were shown and admitted onto the visible ones. That's existing behaviour, but the user's arrangement is lost; the snapshot could record each window's workspace.
   - **Agent tooling:** Windows 11 Notepad opens new documents as tabs in an existing Notepad window, so `Start-Process notepad` can hand you the user's own window (it did here). Use another app for throwaway test windows.
 
+**Batch 4 (navigation), 2026-12-04:** the startup fix, #22, #21 and #20 on machine B (`92465e3`, `b55b9e8`, `fd3b2cb`, `5580e1a`), then on machine A: a missed `cargo fmt` from #20 (`4e37381`), a debug log of how a drop was classified (`bbe1a8b`), #23 (`16d37ad`), its code-review fix (`fc2f762`) and a crash-recovery fix found while testing it (`48821ba`). Each was checked with fmt, clippy and tests, now 156 + 46 + 14. The final tree passes `cargo +1.91 check --locked` and `cargo deny check` (the same 3 duplicate-crate warnings). Each design was agreed before coding (see the "As built" notes in section 5). #23 had a code review, which found that peek's open state, its grabbed keys and the hidden border could get out of step (fixed in `fc2f762`). Live checks on the release build, on machine A's single monitor:
+- **Startup:** `scan_ms` was 46 to 155 with 2 to 6 windows. That's not comparable with batch 3's 5.1 s on machine B's two monitors, which is still unchecked.
+- **#21:**
+  - `toggle_split` flipped the focused tile's split.
+  - `toggle_layout` re-arranged 4 existing tiles (dwindle to spiral and back), keeping their sizes.
+  - `balance` gave the 4 tiles the same area to within 0.6 %.
+  - The user confirmed: a drop onto another tile swapped the two; dragging an inner edge moved the split to the drop point; dragging an outer edge snapped back; Win+Up left a tile maximised, and Win+Down put it back in its tile.
+- **#22:**
+  - `workspace next`, `prev` and `back_and_forth` moved between the occupied workspaces 1 and 2 (`prev` from the empty workspace 5 went to 2), all replying `ok`.
+  - `workspace_names` drew `1 code` and `2 files`. A key of 12 was reported as a config problem, and an empty name was ignored.
+  - `show_layout` drew `[\]`, `[@]` and `[M]`.
+  - A posted `WM_MOUSEWHEEL` on the bar: down went to the next workspace and up to the previous one. Two half notches made one step.
+- **#20:** cross-monitor needs a second monitor. The stale-foreground filter logged `ignoring a stale foreground change` on most workspace switches and on new windows.
+- **#23:**
+  - `peek_toggle all` showed workspace 1's and 3's windows in labelled groups, with the focused window highlighted.
+  - Hidden windows got DWMend's dark icon cards. A minimised one kept a live thumbnail.
+  - Opening peek registered the 8 keys (`extra hotkeys updated registered=8`), and closing it released them.
+  - Injected Down/Up/Esc moved the highlight and dismissed peek. Down then Enter switched to workspace 3 and focused the window.
+  - The focus border hid while peek was open and came back afterwards.
+  - The user confirmed that a click on a cell picked that window.
+  - Tab and Shift+Tab weren't tried live.
+- **Crash recovery** (`48821ba`): `workspace 3` followed by an immediate hard kill left both newly hidden Explorer windows in the snapshot. The next start logged `shown=4` and managed them again.
+- **Found:**
+  - **Peek deadlock (fixed before commit):** the first `focus_border::set_suppressed` held its lock while calling `show_around`, which takes the same lock. The main loop hung in `peek_confirm` just after `switch_workspace` had hidden the user's workspace 1 windows (VS Code). After a forced kill, crash recovery showed nothing, because the snapshot hadn't been rewritten since that hide. That gap predates #23 and is what `48821ba` fixes. The user restarted VS Code to get the windows back.
+  - **DWM placeholders:** for a window hidden with `SW_HIDE`, DWM sometimes gives a generic light 200×108 thumbnail, and sometimes nothing (0×0, or registration fails). Peek now draws its own card for any hidden window (decided).
+  - **Focus sink:** switching to an empty workspace over IPC logged `SetForegroundWindow denied (foreground-lock)`, probably because `dwmendc` held the foreground at that moment. The hotkey path wasn't checked.
+
 **Not yet verified:**
 - The Notepad fallback for "Open Config File" (Q9). It needs a machine where nothing handles `.toml`, VS Code included. Machine B has VS Code too.
 - The MSI build (WiX isn't installed on the dev machine), and whether WiX's `CloseApplication` reaches DWMend's hidden helper window.
@@ -111,6 +138,8 @@ That commit fixes the ten bugs from the review and the problems found while fixi
 - Windows of apps running as administrator (needs a UAC prompt). Machine B's June logs show the old build failing on them with "Access is denied"; the fix (leave them alone) is untested live.
 - Monitor hot-plug (and the `monitors_changed` event). Machine B's monitors are both 100 %, and docking or undocking wasn't tried. A DPI change on one monitor was tested in batch 3.
 - #15's fallback with Explorer not running (the bar reserves its own space), and re-registration after an Explorer restart ("TaskbarCreated").
+- Batch 4 on two monitors (machine B): #20's focus, `move` and `move_to_monitor` across monitors, the focus-flicker fix, #21's drop onto a tile on another monitor, and the startup time after `92465e3`.
+- #23 at 150 % scaling and on a second monitor, with Tab / Shift+Tab, and with enough windows to make cells shrink below `cell_min_w`.
 
 ## 2. Working notes
 
@@ -141,10 +170,11 @@ cargo build --workspace --release   # quit the daemon first: Windows locks the r
 
 **Dev machine quirks.** There are two dev machines.
 
-*Machine A* (where batches 0 and 1 were done):
+*Machine A* (batches 0, 1 and the end of batch 4):
 - Another app holds Alt+Shift+R, so the reload hotkey never registers there; startup logs `failed=1` and, since Q11, shows "Hotkey in use elsewhere: ALT+SHIFT+R".
 - PowerToys (FancyZones, Keyboard Manager) is running. FancyZones snaps windows that are dragged with Shift held.
-- One monitor only.
+- One monitor only: `\\.\DISPLAY1`, 2560×1440 at 100 %.
+- The user may have a game running (one went full screen mid-check in batch 4), so expect full-screen state changes in the log.
 
 *Machine B* (batch 2 onwards; checked 2026-12-04):
 - **Two monitors**, both at 96 DPI (100 %): `\\.\DISPLAY2` is the primary, 3440×1440 at (0, 0); `\\.\DISPLAY1` is 1920×1200 to its right at (3440, 247), so their tops don't line up. June 2026 logs show it's a docked laptop whose displays come and go.
@@ -162,6 +192,9 @@ cargo build --workspace --release   # quit the daemon first: Windows locks the r
 - Toasts aren't logged, so ask the user whether one appeared, or add logging (see G).
 - `Copy-Item` keeps the source's modification time. Copying an older file back over a source file can leave cargo thinking the crate is fresh, so touch the file afterwards.
 - rustfmt writes LF line endings into files it reformats, while the checkout is CRLF (`core.autocrlf=true`). Git normalises both, so the "LF will be replaced by CRLF" warnings are harmless.
+- Run `cargo fmt --all -- --check` before each commit; #20's commit went in unformatted.
+- Live checks hide the user's real windows whenever DWMend switches away from their workspace. To put a test window on another workspace without switching, `send_to_workspace N` it while it's focused (it is when it first opens). Keep any switch away from the user's workspace short.
+- Plain keys can be injected with `keybd_event` from a P/Invoke snippet, e.g. to drive peek once it has grabbed Esc, Enter and the arrows.
 
 ## 3. Decisions
 
@@ -374,10 +407,20 @@ Fix:
   - **Layout tag:** `[bar] show_layout = true` (new segment) draws `[\]`, `[@]` or `[M]` after the pills for the workspace on that bar's monitor (`Workspace::layout`; monocle wins).
   - **IPC:** workspace views in `query state` / `workspaces` gain `name` and `layout` (decided); no new events.
 
-**#23 Peek improvements (M–L).**
+**#23 Peek improvements (M–L). Done.**
 - **All-workspaces mode:** windows on hidden workspaces vanish from Alt+Tab and the taskbar, so peek is the natural way to find them. Check first whether DWM thumbnails render for hidden (`SW_HIDE`) windows. If they don't, show an icon and title for those windows.
 - **Keys:** Esc, Enter and the arrow keys currently go to the app underneath. Register them as hotkeys while peek is open.
 - **Layout:** wrap thumbnails onto more rows. Past about 9 windows on a 1080p screen they run off-screen (`handle_open` in [peek.rs](../crates/dwmend/src/ui/peek.rs)).
+- **As built** (batch 4, design agreed 2026-12-04):
+  - **Hidden windows:** a probe showed DWM has no live image of an `SW_HIDE` window. Depending on timing it reports a 0×0 source, refuses to register, or gives a generic light 200×108 placeholder. So peek draws a card for every hidden window (decided over DWM's placeholder): a panel blended 12 % from `background` towards `foreground`, with the window's icon. The icon comes from `Window::icon`: `WM_GETICON` (big, small2, small) with a 50 ms `SendMessageTimeoutW`, then the class icon. Any thumbnail with a 0×0 source also falls back to a card. Minimised windows usually keep their last frame.
+  - **`peek_toggle all`:** a new argument (decided over a config option or pressing again). It's unbound; the README suggests `$mod+SHIFT+E`. Workspaces are listed in number order, each one starting a new row under a label of its number and name (decided over a flat grid with badges). A workspace's minimised windows, which have left its layout but not the workspace, follow its laid-out ones.
+  - **Confirming** a window on a hidden workspace switches to that workspace (decided over moving the window here). A stack member behind another is retiled to the front, and a minimised window is restored. Then `focus_window`.
+  - **Layout:** `layout_grid` (pure, unit-tested) picks the widest cell, up to `cell_max_w`, at which every row fits within 80 % of the monitor's height. It goes below `cell_min_w` only when it must, down to half of it. The overlay hugs the grid (at least 360 px wide) and is centred on the monitor.
+  - **Keys:** new `keyboard::set_extra` registers extra hotkeys on the listener thread without a restart. They're kept across restarts, and combos in the table win. While peek is open it takes Esc (dismiss), Enter (confirm), the arrows (`step`: left/right through the list, up/down to the nearest cell on the next row, wrapping; on one row up/down act as left/right) and Tab / Shift+Tab (cycle). `$mod+H/J/K/L` move the same way. The new commands are `PeekDismiss`, `PeekNavigate` and `PeekCycle`.
+  - **Mouse:** a click picks a cell (decided). The overlay answers `WM_MOUSEACTIVATE` with `MA_NOACTIVATE` and sends `PeekConfirm` over the command channel.
+  - **Border:** `focus_border::set_suppressed` keeps the border hidden while peek is open, since both are top-most and the border could cover the overlay (found live). It comes back round the pick once that has focus.
+  - **Open state:** `peek::is_open` is a flag that `open` sets and `dismiss` / `confirm` clear, together with the keys and the border. The peek thread always draws the latest request, and only while peek is open (from the code review).
+  - Titles are drawn with `DT_NOPREFIX`.
 
 ### D. Running in the background
 
@@ -439,7 +482,7 @@ No security advisories affected the lockfile at review time. The `cargo deny` or
 2. ~~**Batch 1, quick wins:** Q1–Q12, plus notify 9 if D1 allows it.~~ Done on 2026-12-04 (see section 1).
 3. ~~**Batch 2, configuration and feedback:** #16, #17, #18.~~ Done on 2026-12-04 (see section 1).
 4. ~~**Batch 3, look and feel:** N1 first, since #13 builds on it; then #13, #12, #14, #15, #11.~~ Done on 2026-12-04, with the #20 empty-monitor focus fix (see section 1).
-5. **Batch 4, navigation:** #22, #21, #20, #23.
+5. ~~**Batch 4, navigation:** #22, #21, #20, #23.~~ Done on 2026-12-04, with a crash-recovery fix (see section 1). Two-monitor checks are still owed.
 6. **Batch 5, background and polish:** #24 and the rest of #26.
 7. **Batch 6, packaging:** WiX v7, winget and Scoop; then the verification debt in G.
 
