@@ -59,6 +59,20 @@ pub fn run(frontend: Frontend) -> Result<()> {
     }
 
     let result = dispatch_subcommand(frontend, subcommand, &args);
+    if is_daemon
+        && let Err(e) = &result
+        && let Some(already) = e.downcast_ref::<daemon::AlreadyRunning>()
+    {
+        // The running copy has shown a toast if it answered.
+        match frontend {
+            Frontend::Gui if already.told_running_copy => return Ok(()),
+            Frontend::Gui => {}
+            Frontend::Console => {
+                eprintln!("dwmend: DWMend is already running");
+                std::process::exit(1);
+            }
+        }
+    }
     if frontend == Frontend::Gui
         && is_daemon
         && let Err(e) = &result
@@ -100,6 +114,7 @@ fn dispatch_subcommand(frontend: Frontend, subcommand: &str, args: &[String]) ->
     };
     if subcommand.is_empty()
         && let Err(e) = &result
+        && e.downcast_ref::<daemon::AlreadyRunning>().is_none()
     {
         tracing::error!(error = %e, "DWMend failed to start");
     }

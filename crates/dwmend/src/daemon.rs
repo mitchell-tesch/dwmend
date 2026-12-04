@@ -102,11 +102,62 @@ pub fn run_dryrun() -> Result<()> {
     Ok(())
 }
 
+/// Returned by [`run_daemon`] when another DWMend is already running in
+/// this session. [`crate::run`] decides what the user sees.
+#[derive(Debug)]
+pub struct AlreadyRunning {
+    /// The running copy answered over the pipe, and so showed a toast.
+    pub told_running_copy: bool,
+}
+
+impl std::fmt::Display for AlreadyRunning {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("another dwmend.exe is already running")?;
+        if !self.told_running_copy {
+            f.write_str(", but it isn't answering. Quit it from the tray, or end it in Task Manager, before starting a new one")?;
+        }
+        Ok(())
+    }
+}
+
+impl std::error::Error for AlreadyRunning {}
+
+/// Ask the running DWMend to say so with a toast. It may still be starting,
+/// with its pipe not yet open, so keep trying for up to 2 s. Returns whether
+/// it answered.
+fn tell_running_copy() -> bool {
+    let request = serde_json::json!({
+        "kind": "cmd",
+        "action": "notify info 'DWMend is already running'",
+    })
+    .to_string();
+    let deadline = std::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        match dwmend_platform::ipc::client_send(&request) {
+            Ok(reply) => {
+                tracing::debug!(reply = reply.trim(), "the running DWMend answered");
+                return true;
+            }
+            Err(e) if std::time::Instant::now() >= deadline => {
+                tracing::warn!(error = %e, "the running DWMend didn't answer");
+                return false;
+            }
+            Err(_) => std::thread::sleep(Duration::from_millis(100)),
+        }
+    }
+}
+
 pub fn run_daemon() -> Result<()> {
     // Held for the entire daemon lifetime. Dropping the guard at the end
     // of `run_daemon` releases the named mutex so a subsequent launch can
     // start immediately.
-    let _instance_guard = runtime::ensure_single_instance()?;
+    let Some(_instance_guard) = runtime::ensure_single_instance()? else {
+        tracing::info!("DWMend is already running; asking it to say so");
+        return Err(AlreadyRunning {
+            told_running_copy: tell_running_copy(),
+        }
+        .into());
+    };
 
     runtime::install_panic_hook();
     dwmend_platform::dpi::set_per_monitor_v2()?;

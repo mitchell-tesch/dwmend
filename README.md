@@ -87,7 +87,8 @@ cargo wix -p dwmend --no-build --output target\wix\dwmend.msi
 `dwmend.exe` runs without a console window. `dwmendc.exe` takes the same commands but is a console program, so use it in terminals and scripts: the shell waits for it, sees its exit code and can pipe its output. `dwmend.exe` suits hotkey tools such as AutoHotKey or StreamDeck, where a console window would flash up on every command.
 
 ```pwsh
-# Start the daemon in the background
+# Start the daemon in the background. Starting it again while it's running
+# just shows a "DWMend is already running" toast.
 .\target\release\dwmend.exe
 
 # Or run it in the foreground with live logs, for troubleshooting

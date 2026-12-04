@@ -137,7 +137,8 @@ impl Drop for InstanceGuard {
     }
 }
 
-/// Single-instance check using a per-session named mutex.
+/// Single-instance check using a per-session named mutex. Returns `None`
+/// if another DWMend already holds it.
 ///
 /// Compared to the previous `sysinfo`-based process-table scan, this is:
 /// * **Atomic** — no race between "scan" and "begin running"; the OS
@@ -151,7 +152,7 @@ impl Drop for InstanceGuard {
 /// session, which is what we want: another user's dwmend running on the
 /// same machine shouldn't block ours. The `-v1` suffix lets us bump the
 /// name if a future change ever needs to invalidate the old lock.
-pub fn ensure_single_instance() -> Result<InstanceGuard> {
+pub fn ensure_single_instance() -> Result<Option<InstanceGuard>> {
     // SAFETY: lpmutexattributes None (default security descriptor),
     // binitialowner true (we own it on success), name is a static UTF-16
     // literal so the pointer is valid for the call.
@@ -168,11 +169,9 @@ pub fn ensure_single_instance() -> Result<InstanceGuard> {
         unsafe {
             let _ = CloseHandle(handle);
         }
-        return Err(eyre!(
-            "another dwmend.exe is already running — exit it before launching a new one"
-        ));
+        return Ok(None);
     }
-    Ok(InstanceGuard(handle))
+    Ok(Some(InstanceGuard(handle)))
 }
 
 #[cfg(test)]
