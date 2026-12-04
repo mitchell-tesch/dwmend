@@ -4,7 +4,7 @@ Handoff from the review and bug-fix session of 2026-12-03, for continuing in a f
 
 ## 1. Where things stand
 
-**Code state:** the bug-fix work (39 files) is committed as `f3b6e26` on `main`, on top of `505ae4e`. Each improvement since then lands as its own commit.
+**Code state:** the bug-fix work (39 files) is committed as `f3b6e26` on `main`, on top of `505ae4e`. Each improvement since then lands as its own commit; batch 3 ends at `f10ce3c` plus its docs commit.
 
 That commit fixes the ten bugs from the review and the problems found while fixing them:
 
@@ -75,12 +75,40 @@ That commit fixes the ten bugs from the review and the problems found while fixi
 - **Clean quit:** `DWMend exited cleanly`, and the snapshot was removed.
 - **Unexplained reload:** one extra `config reloaded` was logged at 03:35:31Z with no save by the agent. The content was unchanged, and something else probably touched the file (VS Code had the folder open). It's harmless, but worth watching for in later live checks.
 
+**Batch 3 (look and feel), 2026-12-04, on machine B:** N1, #13, #12, #14, #15 and #11, plus the #20 "focus left behind on an empty monitor" fix, one commit each (`730f5d9`, `692a5fb`, `83620e7`, `01c25f9`, `3641371`, `266ada8`, `f10ce3c`). Each was checked with fmt, clippy and tests, now 135 + 41 + 13. The final tree passes `cargo +1.91 check --locked` and `cargo deny check` (3 duplicate-crate warnings only, as before). #15 had a code review, which found two fallback bugs (a redundant TaskbarCreated, and hot-plug without Explorer); both were fixed before the commit. Each design was agreed before coding (see the "As built" notes in section 5). Live checks on the release build, measured with DWM frame bounds and `dwmendc subscribe` where possible:
+- **#15:**
+  - Both work areas start below the bars (y 28; 247 + 28 = 275).
+  - A maximised, rule-ignored Notepad stopped at the bar; the user confirmed its title bar was fully visible.
+  - A hard kill released both reserved strips at once (work areas back to the monitor tops at 0 s), and a clean quit did too.
+  - A clean quit now logs `status bar thread exited` before `DWMend exited cleanly`.
+- **#12:** every visible gap measured exactly 8 px (between tiles, at the screen edges and below the bar) on both monitors, including Revu, which has no invisible border.
+- **N1:**
+  - A programmatic maximise put the frame exactly on the work area, with the ring pulled inside it; on restore the ring followed back.
+  - A `SetWindowPos` from outside the app (an "app resizing itself") was followed.
+  - The user confirmed the ring follows a live float drag and resize, and hugs the window after Win+Arrow.
+- **#13:**
+  - File Explorer's F11 (on each monitor) and Vivaldi's F11 each gave a `full-screen state changed … App` / `… No` pair and `fullscreen_changed` events.
+  - The user confirmed the bar and border hid and came back on each monitor, and that focusing the other monitor left the full-screen one bar-less.
+- **#14:** `winver` logged `floating a window that can't be resized`, arrived as `mode: floating`, and kept its size and position. `dryrun` flagged none of the user's apps.
+- **#11** (DISPLAY1 at 150 %, set by the user, then back to 100 %):
+  - The bar handled `WM_DPICHANGED` (`dpi=144`) and re-placed itself 42 px tall.
+  - Gaps measured 12 px and the border 5 px.
+  - A toast was 480×60 at 18 px margins; peek was 1536×371, exactly the scaled sum.
+  - Back at 100 %: the bar returned to 28 px, gaps to 8 and the border to 3. DISPLAY2 was unaffected throughout.
+- **#20:** unit-tested only. The live session didn't exercise `focus_monitor` onto an empty workspace.
+- **Found:**
+  - **Slower startup:** the initial scan took 5.1 s and then 1.8 s, against 0.5 s in batch 2. With debug logging, each bar's `ABM_SETPOS` took about 0.5 s, because Explorer broadcasts the work-area change synchronously. Apps reacting to that broadcast then make the scan's synchronous cross-process moves slow (about 0.6 s each for Revu and Explorer). Startup only. Ideas: admit the startup windows first and retile once (the scan retiles after every window, which is quadratic), or register the app bars after the scan.
+  - **Win+Up on a tiled window:** it was put back in its tile. Keyboard snapping seems to end in `EVENT_SYSTEM_MOVESIZEEND`, which snaps tiled windows back by design. The border followed it either way. Users may expect Win+Up to maximise. Consider treating a maximise as a monocle-like override, or ignoring a move/size end that leaves the window maximised (#21 touches the drag handling).
+  - **Crash recovery reshuffles the desktop:** after the hard kill, the 4 windows hidden on other workspaces were shown and admitted onto the visible ones. That's existing behaviour, but the user's arrangement is lost; the snapshot could record each window's workspace.
+  - **Agent tooling:** Windows 11 Notepad opens new documents as tabs in an existing Notepad window, so `Start-Process notepad` can hand you the user's own window (it did here). Use another app for throwaway test windows.
+
 **Not yet verified:**
 - The Notepad fallback for "Open Config File" (Q9). It needs a machine where nothing handles `.toml`, VS Code included. Machine B has VS Code too.
 - The MSI build (WiX isn't installed on the dev machine), and whether WiX's `CloseApplication` reaches DWMend's hidden helper window.
 - Sign-out: the `WM_ENDSESSION` handler waits up to 2 s for DWMend to finish cleaning up.
 - Windows of apps running as administrator (needs a UAC prompt). Machine B's June logs show the old build failing on them with "Access is denied"; the fix (leave them alone) is untested live.
-- Monitor hot-plug (and the `monitors_changed` event), and mixed-DPI setups. Machine B's monitors are both 100 %, and docking or undocking wasn't tried.
+- Monitor hot-plug (and the `monitors_changed` event). Machine B's monitors are both 100 %, and docking or undocking wasn't tried. A DPI change on one monitor was tested in batch 3.
+- #15's fallback with Explorer not running (the bar reserves its own space), and re-registration after an Explorer restart ("TaskbarCreated").
 
 ## 2. Working notes
 
@@ -386,7 +414,7 @@ No security advisories affected the lockfile at review time. The `cargo deny` or
 1. ~~Commit the bug-fix work and settle D1–D6.~~ Done: committed as `f3b6e26`; decisions settled on 2026-12-04.
 2. ~~**Batch 1, quick wins:** Q1–Q12, plus notify 9 if D1 allows it.~~ Done on 2026-12-04 (see section 1).
 3. ~~**Batch 2, configuration and feedback:** #16, #17, #18.~~ Done on 2026-12-04 (see section 1).
-4. **Batch 3, look and feel:** N1 first, since #13 builds on it; then #13, #12, #14, #15, #11.
+4. ~~**Batch 3, look and feel:** N1 first, since #13 builds on it; then #13, #12, #14, #15, #11.~~ Done on 2026-12-04, with the #20 empty-monitor focus fix (see section 1).
 5. **Batch 4, navigation:** #22, #21, #20, #23.
 6. **Batch 5, background and polish:** #24 and the rest of #26.
 7. **Batch 6, packaging:** WiX v7, winget and Scoop; then the verification debt in G.
