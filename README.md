@@ -35,13 +35,15 @@ A lightweight (and opinionated) tiling window manager for Windows 11, inspired b
 
 ## Install
 
-Two distribution options. Both are user-mode — neither needs administrator rights.
+Every option is per-user. None of them needs administrator rights.
 
-**MSI installer** (recommended for most users):
+**MSI installer:**
 
 1. Download `dwmend.msi` from the [latest release](https://github.com/mitchell-tesch/dwmend/releases/latest).
-2. Double-click. Installs to `%LOCALAPPDATA%\Programs\dwmend\` and adds a Start Menu shortcut. No UAC prompt; uninstalls cleanly via *Settings → Apps*.
-3. Silent install for scripts: `msiexec /i dwmend.msi /qn`.
+2. Double-click it. It installs to `%LOCALAPPDATA%\Programs\dwmend\`, adds that folder to your PATH (so `dwmendc` works in new terminals) and adds a Start Menu shortcut. There's no UAC prompt.
+3. To install silently from a script: `msiexec /i dwmend.msi /qn`.
+
+Upgrading closes a running DWMend cleanly first, and autostart carries over. To uninstall, use *Settings → Apps*. Uninstalling also removes the "Start with Windows" entry if it starts the installed copy. Your config in `%APPDATA%\dwmend` is kept.
 
 **Portable executable** (no installer):
 
@@ -68,19 +70,11 @@ cargo build --release
 
 The release binaries are `target\release\dwmend.exe` (the windowless daemon, ~3 MB) and `target\release\dwmendc.exe` (the same program built as a console app, for terminals and scripts).
 
-To build the MSI locally (requires the [WiX Toolset 3.14](https://wixtoolset.org/docs/wix3/) on PATH and `cargo install cargo-wix`):
+To build the MSI locally, you need the .NET 8 SDK or later. The script fetches the [WiX Toolset v7](https://wixtoolset.org/) version pinned in `.config\dotnet-tools.json`. WiX v7 asks you to accept its [Open Source Maintenance Fee EULA](https://wixtoolset.org/osmf/): `-AcceptEula` accepts it for the build. The fee only applies to organisations with more than $10k annual revenue.
 
 ```pwsh
 cargo build --workspace --release
-
-# Stage the binder inputs into target\wix\ — cargo-wix runs light.exe
-# from there and doesn't add the wxs source dir as a binder path, so
-# License.rtf / dwmend.ico must be alongside the linker's CWD.
-New-Item -ItemType Directory -Force -Path target\wix | Out-Null
-Copy-Item crates\dwmend\wix\License.rtf target\wix\License.rtf -Force
-Copy-Item assets\icon.ico              target\wix\dwmend.ico   -Force
-
-cargo wix -p dwmend --no-build --output target\wix\dwmend.msi
+.\scripts\build-msi.ps1 -AcceptEula      # writes target\wix\dwmend.msi
 ```
 
 ## Run
@@ -105,6 +99,8 @@ cargo wix -p dwmend --no-build --output target\wix\dwmend.msi
 # Always registers the windowless dwmend.exe, the same as the tray's
 # "Start with Windows". `enable` also switches the entry back on if it was
 # switched off in Task Manager or Settings, and `status` says if it was.
+# `disable --if-this` only removes an entry that starts this copy; the MSI
+# runs it on uninstall.
 .\target\release\dwmendc.exe autostart enable
 .\target\release\dwmendc.exe autostart status
 .\target\release\dwmendc.exe autostart disable

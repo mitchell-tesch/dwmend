@@ -92,75 +92,18 @@ jobs:
       # is attached to the GitHub Release alongside the portable .exe so
       # users can pick whichever distribution model fits.
 
-      - name: Install WiX Toolset v3
-        shell: pwsh
-        # `windows-latest` ships with a recent WiX 3.x preinstalled.
-        # `choco install wixtoolset --version=3.14.1` fails when a NEWER
-        # version is already present, which kills the whole job. Probe
-        # PATH and the standard install locations first; only fall back
-        # to choco if WiX is genuinely absent.
-        run: |
-          $ErrorActionPreference = 'Stop'
-
-          # 1. Already on PATH? Trust it.
-          $candle = Get-Command candle.exe -ErrorAction SilentlyContinue
-          if ($candle) {
-            Write-Host "WiX already on PATH: $($candle.Source)"
-            exit 0
-          }
-
-          # 2. Common preinstalled locations on windows-latest. Match any
-          #    3.x version so a runner image bump doesn't break us.
-          $bin = Get-ChildItem `
-              'C:\Program Files (x86)\WiX Toolset v3.*\bin' `
-              -Directory -ErrorAction SilentlyContinue |
-              Sort-Object Name -Descending |
-              Select-Object -First 1
-
-          if ($bin -and (Test-Path "$($bin.FullName)\candle.exe")) {
-            Write-Host "Found preinstalled WiX at $($bin.FullName)"
-            Add-Content -Path $env:GITHUB_PATH -Value $bin.FullName
-            exit 0
-          }
-
-          # 3. Genuinely missing — install whatever choco has.
-          Write-Host "WiX not preinstalled; installing via Chocolatey"
-          choco install wixtoolset -y --no-progress
-          $bin = Get-ChildItem `
-              'C:\Program Files (x86)\WiX Toolset v3.*\bin' `
-              -Directory -ErrorAction SilentlyContinue |
-              Sort-Object Name -Descending |
-              Select-Object -First 1
-          if (-not $bin) {
-            Write-Error "WiX bin directory not found after install"
-            exit 1
-          }
-          Add-Content -Path $env:GITHUB_PATH -Value $bin.FullName
-
-      - name: Install cargo-wix
-        # `--locked` keeps the install reproducible; the rust-cache step
-        # above also caches `~/.cargo/bin` so this is a no-op on subsequent
-        # release builds with the same cargo-wix version.
-        run: cargo install cargo-wix --locked
+      - name: Set up .NET for WiX
+        # The `wix` tool pinned in .config/dotnet-tools.json runs on .NET 8.
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: 8.0.x
 
       - name: Build MSI
-        # `--no-build` re-uses the release artifact produced earlier in
-        # this workflow rather than rebuilding from scratch. `--nocapture`
-        # makes WiX output visible if linking fails.
-        #
-        # cargo-wix runs `light.exe` with its CWD set to `target\wix\`
-        # and does NOT register the wxs source directory as a binder
-        # path. So `License.rtf` and the ARP icon (referenced in
-        # `crates/dwmend/wix/main.wxs` by simple filename) have to be
-        # staged into `target\wix\` first — otherwise light bails with
-        # LGHT0103 "system cannot find the file". The same staging is
-        # documented in the README so local builds work the same way.
+        # WiX v7 makes every build accept its Open Source Maintenance Fee
+        # EULA. The fee only applies to organisations with more than $10k
+        # annual revenue. The script reuses the binaries built above.
         shell: pwsh
-        run: |
-          New-Item -ItemType Directory -Force -Path target\wix | Out-Null
-          Copy-Item crates\dwmend\wix\License.rtf target\wix\License.rtf -Force
-          Copy-Item assets\icon.ico              target\wix\dwmend.ico   -Force
-          cargo wix -p dwmend --no-build --nocapture --output target\wix\dwmend.msi
+        run: .\scripts\build-msi.ps1 -AcceptEula
 
       - name: Compute MSI SHA-256
         shell: pwsh

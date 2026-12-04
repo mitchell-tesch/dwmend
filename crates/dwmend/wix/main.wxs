@@ -1,30 +1,32 @@
-<?xml version="1.0" encoding="windows-1252"?>
+<?xml version="1.0" encoding="utf-8"?>
 <!--
-  WiX Toolset v3 source for the per-user DWMend MSI.
+  WiX Toolset v7 source for the per-user DWMend MSI.
 
-  Build via:  cargo wix -p dwmend
+  Build via:  scripts\build-msi.ps1   (after a release `cargo build`)
+
+  The script restores the pinned `wix` tool (.config\dotnet-tools.json),
+  adds the Util and UI extensions at the same version and runs `wix build`
+  with `-d Version=<Cargo.toml version>` and `-d BinDir=target\release`.
 
   Notes for future-me
   ===================
 
-  * **Per-user, no-UAC install.** Selected by `Package@InstallScope="perUser"`
-    plus the `ALLUSERS=""` and `MSIINSTALLPERUSER=1` properties below.
-    Without BOTH, Windows promotes the install to per-machine and prompts
+  * **Per-user, no-UAC install.** Selected by `Package@Scope="perUser"`.
+    Without it, Windows promotes the install to per-machine and prompts
     for elevation, which we explicitly do not want.
 
   * **UpgradeCode is permanent.** Never change it; in-place upgrades use
-    it to find and uninstall the previous version. ProductCode is `Id="*"`
-    so it auto-regenerates per build, which is what `MajorUpgrade` needs.
+    it to find and uninstall the previous version. The ProductCode is
+    generated afresh for every build, which is what `MajorUpgrade` needs.
 
   * **Install path:** `%LOCALAPPDATA%\Programs\dwmend\dwmend.exe` -
-    mirrors VS Code's per-user layout convention.
+    mirrors VS Code's per-user layout convention. The folder is added to
+    the user's PATH so `dwmendc` works in terminals.
 
-  * **HKCU registry KeyPath trick.** Every WiX `Component` needs exactly
-    one `KeyPath="yes"` resource. For the binary itself the file is the
-    KeyPath; for the Start Menu shortcut Component (which has no file,
-    only a `<Shortcut>` virtual entry) we use a tiny HKCU registry value
-    as the KeyPath. This is the documented, idiomatic pattern - don't
-    "simplify" it away.
+  * **HKCU registry KeyPath trick.** Every component needs exactly one
+    `KeyPath="yes"` resource, and per-user components must use an HKCU
+    registry value for it (ICE38). This is the documented, idiomatic
+    pattern - don't "simplify" it away.
 
   * **Running-instance handling.** `util:CloseApplication` sends WM_CLOSE
     to every top-level window of a running `dwmend.exe` / `dwmendc.exe`
@@ -32,43 +34,32 @@
     listener window turns that into a clean shutdown (every hidden window
     is shown again), so an in-place upgrade doesn't leave the user with a
     window-frozen desktop.
--->
-<Wix xmlns="http://schemas.microsoft.com/wix/2006/wi"
-     xmlns:util="http://schemas.microsoft.com/wix/UtilExtension">
 
-  <Product
-      Id="*"
+  * **Autostart on uninstall.** The tray's "Start with Windows" writes an
+    HKCU `Run` value the MSI doesn't own, and MSI can't delete a single
+    value on uninstall. So a full uninstall (not an upgrade) runs
+    `dwmend.exe autostart disable` with its if-this flag (see the custom
+    action below), which removes the entry only if it starts this copy,
+    leaving a portable or Scoop copy's alone.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util"
+     xmlns:ui="http://wixtoolset.org/schemas/v4/wxs/ui">
+
+  <Package
       Name="DWMend"
       Language="1033"
       Version="$(var.Version)"
       Manufacturer="Mitchell Tesch"
-      UpgradeCode="62710433-7EF1-4DD2-969E-C57035D4E569">
+      UpgradeCode="62710433-7EF1-4DD2-969E-C57035D4E569"
+      Scope="perUser">
 
-    <Package
-        InstallerVersion="500"
-        Compressed="yes"
-        InstallScope="perUser"
+    <SummaryInformation
         Description="DWMend tiling window manager for Windows 11"
         Manufacturer="Mitchell Tesch" />
 
-    <!-- Per-user mode: the MSI runs entirely in user context with no
-         elevation prompt. ARPNOMODIFY is intentionally NOT declared
-         here - the WixUI_Minimal extension below already sets it
-         (Minimal UI has no feature picker, so the Modify button would
-         do nothing), and a duplicate Property declaration is a hard
-         link error (LGHT0091). -->
-    <Property Id="ALLUSERS" Secure="yes" />
-    <Property Id="MSIINSTALLPERUSER" Value="1" Secure="yes" />
-
-    <!-- Add/Remove Programs metadata. cargo-wix invokes `light.exe`
-         with its CWD set to `target\wix\`, and does NOT add this
-         wxs file's source directory as a binder path. So relative
-         paths in `SourceFile` / `WixVariable` must resolve from
-         `target\wix\`. The build pipeline (CI step / local helper)
-         pre-stages `License.rtf` and `dwmend.ico` into that
-         directory before invoking cargo-wix, which is why simple
-         filenames work here. -->
-    <Icon Id="DwmendIcon.exe" SourceFile="dwmend.ico" />
+    <!-- Add/Remove Programs metadata. -->
+    <Icon Id="DwmendIcon.exe" SourceFile="$(sys.SOURCEFILEDIR)..\..\..\assets\icon.ico" />
     <Property Id="ARPPRODUCTICON" Value="DwmendIcon.exe" />
     <Property Id="ARPHELPLINK" Value="https://github.com/mitchell-tesch/dwmend" />
     <Property Id="ARPURLINFOABOUT" Value="https://github.com/mitchell-tesch/dwmend" />
@@ -100,17 +91,15 @@
     <!-- Single embedded CAB; smaller download than an external one. -->
     <MediaTemplate EmbedCab="yes" />
 
-    <Directory Id="TARGETDIR" Name="SourceDir">
-      <Directory Id="LocalAppDataFolder">
-        <Directory Id="ProgramsFolder" Name="Programs">
-          <Directory Id="INSTALLDIR" Name="dwmend" />
-        </Directory>
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="ProgramsFolder" Name="Programs">
+        <Directory Id="INSTALLDIR" Name="dwmend" />
       </Directory>
-      <Directory Id="ProgramMenuFolder" />
-    </Directory>
+    </StandardDirectory>
+    <StandardDirectory Id="ProgramMenuFolder" />
 
-    <!-- The daemon binary. CargoTargetBinDir is set by cargo-wix to the
-         workspace's `target/release` directory.
+    <!-- The binaries. BinDir is passed by the build script (the
+         workspace's `target\release` directory).
 
          Per-user component shape:
            * The HKCU `RegistryValue` is the `KeyPath` (ICE38).
@@ -119,18 +108,15 @@
              custom `ProgramsFolder` parent so the per-user-directory
              ICE64 check passes (LocalAppDataFolder is system-managed
              and excluded from ICE64).
-           * `<CreateFolder />` is redundant once a `<File>` is present
-             but documents intent, so we keep it.
-           * The component `Guid` is hardcoded - NOT `Guid="*"` - because
-             the auto-guid heuristic is invalid for components that
-             carry both a file and a registry keypath (CNDL0230). The
-             value below was generated once with `[guid]::NewGuid()` and
-             must NEVER change; Windows Installer uses it to recognise
-             the same component across upgrades. -->
+           * The component `Guid`s are hardcoded because the automatic
+             GUID is invalid for components that carry both a file and a
+             registry keypath. Each was generated once and must NEVER
+             change; Windows Installer uses it to recognise the same
+             component across upgrades. -->
     <ComponentGroup Id="MainExe" Directory="INSTALLDIR">
       <Component Id="DwmendExe" Guid="45FEA96D-5642-4C81-9C72-E814DAB646C0">
         <File Id="DwmendExe"
-              Source="$(var.CargoTargetBinDir)\dwmend.exe"
+              Source="$(var.BinDir)\dwmend.exe"
               KeyPath="no" />
         <RegistryValue Root="HKCU"
                        Key="Software\DWMend\Install"
@@ -151,11 +137,29 @@
            never change across versions. -->
       <Component Id="DwmendcExe" Guid="43A8B389-1C48-4D80-B794-E983BF08DE90">
         <File Id="DwmendcExe"
-              Source="$(var.CargoTargetBinDir)\dwmendc.exe"
+              Source="$(var.BinDir)\dwmendc.exe"
               KeyPath="no" />
         <RegistryValue Root="HKCU"
                        Key="Software\DWMend\Install"
                        Name="console"
+                       Type="integer"
+                       Value="1"
+                       KeyPath="yes" />
+      </Component>
+      <!-- Appends the install folder to the user's PATH (HKCU\Environment)
+           so `dwmendc` works in new terminals. Uninstall removes just
+           this entry. -->
+      <Component Id="PathEntry" Guid="4A4E59A1-B50D-4364-B024-E533E8D256D2">
+        <Environment Id="UserPath"
+                     Name="PATH"
+                     Value="[INSTALLDIR]"
+                     Part="last"
+                     Action="set"
+                     System="no"
+                     Permanent="no" />
+        <RegistryValue Root="HKCU"
+                       Key="Software\DWMend\Install"
+                       Name="path"
                        Type="integer"
                        Value="1"
                        KeyPath="yes" />
@@ -172,7 +176,7 @@
          documents intent. `On="uninstall"` only deletes the folder
          if it ends up empty, so other apps' shortcuts are safe. -->
     <ComponentGroup Id="StartMenu" Directory="ProgramMenuFolder">
-      <Component Id="StartMenuShortcut" Guid="*">
+      <Component Id="StartMenuShortcut">
         <Shortcut Id="DwmendStartMenuLink"
                   Name="DWMend"
                   Description="Tiling window manager for Windows 11"
@@ -191,16 +195,29 @@
     </ComponentGroup>
 
     <Feature Id="Main" Level="1" Title="DWMend" Display="expand"
-             Description="The DWMend daemon binary and Start Menu shortcut.">
+             Description="The DWMend binaries and Start Menu shortcut.">
       <ComponentGroupRef Id="MainExe" />
       <ComponentGroupRef Id="StartMenu" />
     </Feature>
 
-    <!-- Minimal UI: license screen + install button. The path is
-         resolved by light.exe against its CWD (`target\wix\`),
-         where the build pipeline pre-stages `License.rtf` from
-         `crates/dwmend/wix/`. See the icon comment above. -->
-    <WixVariable Id="WixUILicenseRtf" Value="License.rtf" />
-    <UIRef Id="WixUI_Minimal" />
-  </Product>
+    <!-- Remove the autostart entry on a full uninstall, while dwmend.exe
+         is still on disk. Skipped when an upgrade removes the old
+         version, so autostart survives upgrades. A failure never blocks
+         the uninstall. -->
+    <CustomAction Id="RemoveAutostart"
+                  FileRef="DwmendExe"
+                  ExeCommand="autostart disable --if-this"
+                  Execute="deferred"
+                  Impersonate="yes"
+                  Return="ignore" />
+    <InstallExecuteSequence>
+      <Custom Action="RemoveAutostart"
+              Before="RemoveFiles"
+              Condition='REMOVE~="ALL" AND NOT UPGRADINGPRODUCTCODE' />
+    </InstallExecuteSequence>
+
+    <!-- Minimal UI: license screen + install button. -->
+    <WixVariable Id="WixUILicenseRtf" Value="$(sys.SOURCEFILEDIR)License.rtf" />
+    <ui:WixUI Id="WixUI_Minimal" />
+  </Package>
 </Wix>

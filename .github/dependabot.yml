@@ -13,3 +13,10 @@ updates:
     directory: /
     schedule:
       interval: weekly
+
+  # The `wix` tool pinned in .config/dotnet-tools.json. build-msi.ps1 adds
+  # the WiX extensions at the same version, so they follow it.
+  - package-ecosystem: nuget
+    directory: /
+    schedule:
+      interval: weekly
