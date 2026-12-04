@@ -6,7 +6,9 @@
 //!
 //! Per-user (HKCU, not HKLM) means no elevation is required, no installer
 //! is needed, and uninstall is a single subcommand or one click in
-//! Settings → Apps → Startup.
+//! Settings → Apps → Startup. Switching the entry off there (or in Task
+//! Manager) keeps the value but marks it under `StartupApproved`; enabling
+//! clears that mark again.
 //!
 //! The recorded command line is the absolute path of the windowless
 //! `dwmend.exe` (even when `dwmendc autostart enable` was typed in a
@@ -18,7 +20,7 @@ use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use std::ffi::OsString;
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, WIN32_ERROR};
 use windows::Win32::System::Registry::{
     HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_SET_VALUE, REG_SAM_FLAGS, REG_SZ, RegCloseKey,
@@ -28,9 +30,32 @@ use windows::core::PCWSTR;
 
 /// Registry subkey under HKCU that Windows reads on login.
 const RUN_KEY_PATH: &str = "Software\\Microsoft\\Windows\\CurrentVersion\\Run";
+/// Where Task Manager's Startup tab and Settings → Apps → Startup record
+/// that the user switched a `Run` entry off. Each value is named after the
+/// `Run` value and holds a small binary blob; an odd first byte (`03`)
+/// means switched off, an even one (`02`) on. A missing value means on.
+const STARTUP_APPROVED_KEY_PATH: &str =
+    "Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\StartupApproved\\Run";
 /// Value name we own under that subkey. Capitalised so it shows in Task
 /// Manager's Startup tab with a recognisable label.
 const RUN_VALUE_NAME: &str = "Dwmend";
+
+/// The registered autostart entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Entry {
+    /// The executable the `Run` value launches.
+    pub path: PathBuf,
+    /// Switched off in Task Manager or Settings: the value is still there,
+    /// but Windows won't run it at sign-in.
+    pub switched_off: bool,
+}
+
+impl Entry {
+    /// Whether this entry starts this copy of DWMend at sign-in.
+    pub fn starts_this_exe(&self) -> bool {
+        !self.switched_off && daemon_exe().is_ok_and(|exe| same_path(&exe, &self.path))
+    }
+}
 
 /// RAII handle that closes the open HKEY on drop. Keeping the close path
 /// in `Drop` lets us use `?` freely in the body of each public function
@@ -45,13 +70,14 @@ impl Drop for OpenKey {
 }
 
 /// Enable autostart. The path of the windowless daemon executable is
-/// quoted and written to the Run key. Returns the path written so the
-/// caller can echo it.
+/// quoted and written to the Run key, and any "switched off" mark left by
+/// Task Manager or Settings is cleared, so the entry really runs. Returns
+/// the path written so the caller can echo it.
 pub fn enable() -> Result<PathBuf> {
     let exe = daemon_exe()?;
     let quoted = quote_path(&exe);
 
-    let key = open_run_key(KEY_SET_VALUE)?;
+    let key = open_key(RUN_KEY_PATH, KEY_SET_VALUE)?;
     let name = wide(RUN_VALUE_NAME);
     let data = wide_no_terminator(&quoted);
     // SAFETY: `data` is a UTF-16 buffer; we pass its byte length. The
@@ -68,27 +94,67 @@ pub fn enable() -> Result<PathBuf> {
         )
     };
     check(status, "RegSetValueExW")?;
+    clear_switched_off()?;
     Ok(exe)
 }
 
-/// Remove the autostart entry. Already-disabled is success.
+/// Remove the autostart entry, and any "switched off" mark for it.
+/// Already-disabled is success.
 pub fn disable() -> Result<()> {
-    let key = open_run_key(KEY_SET_VALUE)?;
+    delete_value(RUN_KEY_PATH)?;
+    clear_switched_off()
+}
+
+/// The registered entry, or `None` if autostart isn't registered.
+pub fn status() -> Result<Option<Entry>> {
+    let Some(buf) = read_value(RUN_KEY_PATH)? else {
+        return Ok(None);
+    };
+    // REG_SZ values are stored as UTF-16.
+    let raw = bytes_to_wide(&buf);
+    let mut s = OsString::from_wide(&raw)
+        .to_string_lossy()
+        .trim_end_matches('\0')
+        .to_string();
+    // Strip surrounding quotes if present (we wrote them quoted).
+    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
+        s = s[1..s.len() - 1].to_string();
+    }
+    let switched_off = read_value(STARTUP_APPROVED_KEY_PATH)?
+        .is_some_and(|blob| blob.first().is_some_and(|b| b & 1 == 1));
+    Ok(Some(Entry {
+        path: PathBuf::from(s),
+        switched_off,
+    }))
+}
+
+// ---- helpers ---------------------------------------------------------------
+
+/// Forget that the user switched the entry off in Task Manager or Settings.
+fn clear_switched_off() -> Result<()> {
+    match open_key(STARTUP_APPROVED_KEY_PATH, KEY_SET_VALUE) {
+        Ok(_) => delete_value(STARTUP_APPROVED_KEY_PATH),
+        // Nothing has ever been switched off on this account.
+        Err(_) => Ok(()),
+    }
+}
+
+/// Delete our value under `key_path`. Already absent is success.
+fn delete_value(key_path: &str) -> Result<()> {
+    let key = open_key(key_path, KEY_SET_VALUE)?;
     let name = wide(RUN_VALUE_NAME);
     // SAFETY: `name` is a null-terminated UTF-16 string.
     let status = unsafe { RegDeleteValueW(key.0, PCWSTR(name.as_ptr())) };
     if status == ERROR_FILE_NOT_FOUND {
-        return Ok(()); // already absent
+        return Ok(());
     }
     check(status, "RegDeleteValueW")
 }
 
-/// Return the registered path if autostart is enabled, otherwise `None`.
-///
-/// We strip the surrounding quotes the registered value carries, so the
-/// caller gets back a plain `PathBuf` it can `display()` directly.
-pub fn status() -> Result<Option<PathBuf>> {
-    let key = match open_run_key(KEY_READ) {
+/// Read our value under `key_path` as raw bytes, or `None` if the key or the
+/// value doesn't exist.
+fn read_value(key_path: &str) -> Result<Option<Vec<u8>>> {
+    let key = match open_key(key_path, KEY_READ) {
         Ok(k) => k,
         Err(_) => return Ok(None), // key doesn't even exist
     };
@@ -112,7 +178,6 @@ pub fn status() -> Result<Option<PathBuf>> {
     }
     check(status, "RegQueryValueExW(size)")?;
 
-    // REG_SZ values are stored as UTF-16; size is in bytes.
     let mut buf: Vec<u8> = vec![0; size as usize];
     let mut got = size;
     // SAFETY: `buf` is initialised to `size` bytes; we pass its pointer
@@ -128,21 +193,21 @@ pub fn status() -> Result<Option<PathBuf>> {
         )
     };
     check(status, "RegQueryValueExW")?;
-
-    let raw = bytes_to_wide(&buf[..got as usize]);
-    let mut s = OsString::from_wide(&raw)
-        .to_string_lossy()
-        .trim_end_matches('\0')
-        .to_string();
-    // Strip surrounding quotes if present (we wrote them quoted).
-    if s.starts_with('"') && s.ends_with('"') && s.len() >= 2 {
-        s = s[1..s.len() - 1].to_string();
-    }
-    Ok(Some(PathBuf::from(s)))
+    buf.truncate(got as usize);
+    Ok(Some(buf))
 }
 
-// ---- helpers ---------------------------------------------------------------
-
+/// Whether two paths name the same file: compared case-insensitively, then
+/// by their canonical forms (which resolves `..`, short names and links).
+fn same_path(a: &Path, b: &Path) -> bool {
+    if a.as_os_str().eq_ignore_ascii_case(b.as_os_str()) {
+        return true;
+    }
+    match (std::fs::canonicalize(a), std::fs::canonicalize(b)) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => false,
+    }
+}
 /// The executable to launch at sign-in: the windowless `dwmend.exe`. When
 /// run from the console build (`dwmendc.exe`), use its sibling instead —
 /// registering a console program would open a window at every sign-in.
@@ -160,8 +225,8 @@ fn daemon_exe() -> Result<PathBuf> {
     Ok(exe)
 }
 
-fn open_run_key(access: REG_SAM_FLAGS) -> Result<OpenKey> {
-    let path = wide(RUN_KEY_PATH);
+fn open_key(key_path: &str, access: REG_SAM_FLAGS) -> Result<OpenKey> {
+    let path = wide(key_path);
     let mut key: HKEY = HKEY::default();
     // SAFETY: `path` is a null-terminated UTF-16 string; `key` is a valid
     // out-param.

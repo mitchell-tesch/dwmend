@@ -15,7 +15,7 @@ A lightweight (and opinionated) tiling window manager for Windows 11, inspired b
 ## Features
 
 - **Lightweight** — single daemon binary.
-- **No elevation, no console window** — runs as a normal user, invisibly in the background: `dwmend.exe` has no console window, and `dwmendc.exe` is its console twin for terminals and scripts. `dwmend autostart enable` writes an HKCU `Run` entry so the daemon launches on next sign-in. `dwmend autostart disable` removes it. Windows of apps running as administrator are left alone, because Windows doesn't let a non-elevated process move or hide them.
+- **No elevation, no console window** — runs as a normal user, invisibly in the background: `dwmend.exe` has no console window, and `dwmendc.exe` is its console twin for terminals and scripts. Tick **Start with Windows** in the tray menu (or run `dwmend autostart enable`) to launch DWMend at sign-in through an HKCU `Run` entry; untick it (or `dwmend autostart disable`) to remove it. Windows of apps running as administrator are left alone, because Windows doesn't let a non-elevated process move or hide them.
 - **Dynamic tiling** — Binary Space Partition (BSP) approach. Two layout modes: **dwindle** (aspect-ratio splits, default) and **spiral** (alternating axis splits). Switch globally via `[general] layout = "spiral"` in config or per-workspace via the `toggle_layout` action, which re-arranges the workspace's tiles. `toggle_split` flips the split holding the focused tile and `balance` gives every tile the same area. Tiles are exactly `gap` pixels apart and from the screen edges, measured between the windows' visible frames (Windows 11's invisible resize borders are allowed for).
 - **Mouse** — drag a tiled window by its title bar onto another tile to swap the two, or onto another monitor to move it there. Drag a tile's edge or corner to resize the split beside it. Maximising a tiled window (Win+Up, or dragging it to the top of the screen) keeps it maximised until you restore it or the workspace's layout next changes.
 - **Global workspace pool** — 10 named workspaces; `Alt+#` (where # is the workspace number) brings a workspace to the focused monitor (swapping it from whichever monitor was showing it). `Alt+Shift+N` moves the focused window *and* follows focus to the target workspace. `workspace back_and_forth` returns to the workspace the monitor showed before, and `workspace next` / `prev` step through the workspaces that have windows. When an app brings forward a window on another workspace (you click a link and your browser lives on workspace 3, or you restore a minimised window from the taskbar), DWMend switches you to it, or moves it to you with `[general] on_hidden_window_activated = "move_here"`.
@@ -100,7 +100,9 @@ cargo wix -p dwmend --no-build --output target\wix\dwmend.msi
 .\target\release\dwmendc.exe restore
 
 # Launch on sign-in (per-user; no elevation; uninstall with `autostart disable`).
-# Always registers the windowless dwmend.exe.
+# Always registers the windowless dwmend.exe, the same as the tray's
+# "Start with Windows". `enable` also switches the entry back on if it was
+# switched off in Task Manager or Settings, and `status` says if it was.
 .\target\release\dwmendc.exe autostart enable
 .\target\release\dwmendc.exe autostart status
 .\target\release\dwmendc.exe autostart disable

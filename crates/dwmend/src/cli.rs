@@ -128,7 +128,12 @@ pub fn run_autostart(action: &str) -> Result<()> {
         }
         "status" | "" => {
             match autostart::status()? {
-                Some(path) => println!("autostart enabled: {}", path.display()),
+                Some(entry) if entry.switched_off => println!(
+                    "autostart switched off in Task Manager or Settings: {} \
+                     (`autostart enable` turns it back on)",
+                    entry.path.display()
+                ),
+                Some(entry) => println!("autostart enabled: {}", entry.path.display()),
                 None => println!("autostart disabled"),
             }
             Ok(())

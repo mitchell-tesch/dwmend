@@ -12,10 +12,10 @@
 //!   double-click) by showing a `TrackPopupMenu`.
 //!
 //! Menu selections are pushed onto a `Receiver<TrayAction>` for the daemon
-//! to convert into `Command`s on its own select loop. "Open config file" /
-//! "Open log folder" are handled inline via `ShellExecuteW` because they
-//! never need to touch DWMend state. The config opens in Notepad when no
-//! app is associated with `.toml` files.
+//! to convert into `Command`s on its own select loop. "Open config file",
+//! "Open log folder" and "Start with Windows" are handled inline because
+//! they never need to touch DWMend state. The config opens in Notepad when
+//! no app is associated with `.toml` files.
 //!
 //! ## Win11 visibility caveat
 //!
@@ -43,11 +43,11 @@ use windows::Win32::UI::Shell::{
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
     DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION,
-    LoadIconW, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW, PostThreadMessageW,
-    RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL, SetForegroundWindow, TPM_BOTTOMALIGN,
-    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, TrackPopupMenu, TranslateMessage, WM_APP,
-    WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_QUIT, WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPED,
+    LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW,
+    PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL,
+    SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+    TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_QUIT,
+    WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
 use windows::core::{PCWSTR, w};
 
@@ -72,6 +72,7 @@ const MENU_ID_PAUSE: usize = 100;
 const MENU_ID_RELOAD: usize = 101;
 const MENU_ID_OPEN_CONFIG: usize = 102;
 const MENU_ID_OPEN_LOG_DIR: usize = 103;
+const MENU_ID_AUTOSTART: usize = 104;
 const MENU_ID_QUIT: usize = 199;
 
 /// What the daemon should do in response to a menu selection.
@@ -373,6 +374,12 @@ fn show_menu(hwnd: HWND) {
     let reload_label = utf16(b"Reload Config\0");
     let cfg_label = utf16(b"Open Config File\0");
     let log_label = utf16(b"Open Log Folder\0");
+    let autostart_label = utf16(b"Start with Windows\0");
+    let autostart_flags = if starts_with_windows() {
+        MF_STRING | MF_CHECKED
+    } else {
+        MF_STRING
+    };
     let quit_label = utf16(b"Quit\0");
 
     // SAFETY: menu is a valid HMENU until DestroyMenu; PCWSTR pointers
@@ -397,6 +404,13 @@ fn show_menu(hwnd: HWND) {
             MF_STRING,
             MENU_ID_OPEN_LOG_DIR,
             PCWSTR(log_label.as_ptr()),
+        );
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let _ = AppendMenuW(
+            menu,
+            autostart_flags,
+            MENU_ID_AUTOSTART,
+            PCWSTR(autostart_label.as_ptr()),
         );
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
         let _ = AppendMenuW(menu, MF_STRING, MENU_ID_QUIT, PCWSTR(quit_label.as_ptr()));
@@ -432,9 +446,58 @@ fn show_menu(hwnd: HWND) {
                 shell_open(dir.as_os_str(), None);
             }
         }
+        MENU_ID_AUTOSTART => toggle_autostart(),
         MENU_ID_QUIT => send_action(TrayAction::Quit),
         0 => {} // dismissed without selection
         other => tracing::debug!(other, "tray: unknown menu id"),
+    }
+}
+
+/// Whether "Start with Windows" is ticked: the `Run` entry exists, starts
+/// this copy of DWMend, and isn't switched off in Task Manager or Settings.
+fn starts_with_windows() -> bool {
+    match crate::autostart::status() {
+        Ok(entry) => entry.is_some_and(|e| e.starts_this_exe()),
+        Err(e) => {
+            tracing::warn!(error = %e, "tray: couldn't read the autostart entry");
+            false
+        }
+    }
+}
+
+/// "Start with Windows" was clicked. An entry for another copy of DWMend,
+/// or one switched off elsewhere, counts as off, so turning it on points it
+/// at this copy and switches it back on.
+fn toggle_autostart() {
+    use crate::ui::toast::{ToastLevel, show};
+    if starts_with_windows() {
+        match crate::autostart::disable() {
+            Ok(()) => {
+                tracing::info!("autostart disabled from the tray");
+                show(ToastLevel::Info, "DWMend won't start with Windows".into());
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "tray: couldn't disable autostart");
+                show(
+                    ToastLevel::Error,
+                    format!("Couldn't turn off Start with Windows: {e}"),
+                );
+            }
+        }
+    } else {
+        match crate::autostart::enable() {
+            Ok(path) => {
+                tracing::info!(path = %path.display(), "autostart enabled from the tray");
+                show(ToastLevel::Info, "DWMend will start with Windows".into());
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "tray: couldn't enable autostart");
+                show(
+                    ToastLevel::Error,
+                    format!("Couldn't turn on Start with Windows: {e}"),
+                );
+            }
+        }
     }
 }
 
