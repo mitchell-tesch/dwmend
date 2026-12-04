@@ -140,8 +140,8 @@ These use `Alt`, the default `$mod`. Set `[general] mod = "SUPER"` (or any modif
 
 | Combo | Action |
 |---|---|
-| `Alt+H/J/K/L` | focus left/down/up/right |
-| `Alt+Shift+H/J/K/L` | move focused tile (or translate float by 32 px) |
+| `Alt+H/J/K/L` | focus left/down/up/right (carries on to the next monitor at the edge) |
+| `Alt+Shift+H/J/K/L` | move focused tile (onto the next monitor at the edge), or translate a float by 32 px |
 | `Alt+Ctrl+H/J/K/L` | resize 32 px (tiled split or floating edge) |
 | `Alt+1`..`Alt+0` | switch to workspace 1..10 |
 | `Alt+Shift+1`..`Alt+Shift+0` | move focused window to workspace and follow it |
@@ -176,6 +176,8 @@ The `toggle_layout` action (Dwindle ↔ Spiral on the focused workspace, re-arra
 - `back_and_forth` goes back to the workspace the focused monitor showed before, however it changed; pressed again, it returns.
 
 For example ``"$mod+`" = "workspace back_and_forth"``, `"$mod+COMMA" = "workspace prev"` and `"$mod+PERIOD" = "workspace next"`.
+
+With more than one monitor, `focus` and `move` carry on across the edge of the screen: focus goes to the nearest window on the next monitor, and a tile moves onto that monitor's workspace, beside the nearest tile there. `move_to_monitor <left|right|up|down>` (unbound) moves the focused window to the next monitor wherever it is in the layout, floats included (they keep their place relative to the monitor); for example `"$mod+CTRL+SHIFT+L" = "move_to_monitor right"`.
 
 `toggle_fullscreen` ships unbound too (`Alt+Shift+F` is a common app shortcut, such as Format Document in VS Code); bind it with, say, `"$mod+SHIFT+F" = "toggle_fullscreen"`. It makes the focused window cover its whole monitor, title bar and all, with the bar and border hidden there; again puts it back in its tile. A window the app itself made full screen has to leave it the app's way (F11, Esc), so `toggle_fullscreen` reports an error for it.
 

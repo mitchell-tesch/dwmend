@@ -154,8 +154,11 @@ highlight     = ""
 #
 # Action grammar:
 #   focus <left|right|up|down>
+#                            (at the edge of the screen, carries on to the
+#                              nearest window on the next monitor)
 #   move  <left|right|up|down>
-#                            (tiled: swap with neighbour;
+#                            (tiled: swap with neighbour, or at the edge of
+#                              the screen move onto the next monitor;
 #                              floating: translate by 32 px)
 #   resize <left|right|up|down> <delta_px>
 #                            (tiled: nudge the nearest split;
@@ -175,6 +178,10 @@ highlight     = ""
 #                            back_and_forth", "$mod+COMMA" = "workspace prev",
 #                            "$mod+PERIOD" = "workspace next".
 #   focus_monitor  <left|right|up|down>
+#   move_to_monitor <left|right|up|down>
+#                            (move the focused window, tiled or floating, to
+#                              the next monitor and follow it. Unbound; e.g.
+#                              "$mod+CTRL+SHIFT+L" = "move_to_monitor right")
 #   toggle_float
 #   toggle_monocle
 #   toggle_fullscreen        (focused window covers its whole monitor, with

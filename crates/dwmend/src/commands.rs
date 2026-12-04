@@ -52,6 +52,8 @@ pub enum Command {
 
     // ---- monitors --------------
     FocusMonitor(Direction),
+    /// Move the focused window to the monitor in that direction.
+    MoveToMonitor(Direction),
 
     // ---- daemon control --------
     TogglePause,
@@ -162,6 +164,7 @@ pub fn dispatch(wm: &mut WindowManager, cmd: Command) -> Result<()> {
         }
 
         FocusMonitor(d) => wm.focus_monitor_direction(d),
+        MoveToMonitor(d) => wm.move_focused_to_monitor(d),
 
         PeekToggle => wm.peek_toggle(),
         PeekConfirm => wm.peek_confirm(),

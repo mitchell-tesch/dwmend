@@ -49,6 +49,9 @@ impl WindowManager {
                     tracing::warn!(error = %e, hwnd = format!("{:#x}", t.0), "SetForegroundWindow failed")
                 }
             }
+        } else {
+            // Nothing further that way here: carry on to the next monitor.
+            self.focus_across_monitors(dir);
         }
         Ok(())
     }
@@ -121,6 +124,9 @@ impl WindowManager {
         );
         if moved {
             self.retile_workspace(ws_id)?;
+        } else {
+            // At the edge of the layout: carry on to the next monitor.
+            self.move_window_across_monitors(focused, dir)?;
         }
         Ok(())
     }

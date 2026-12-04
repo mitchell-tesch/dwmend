@@ -403,6 +403,46 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
         self.focus = new_leaf;
     }
 
+    /// Insert `t` as a new tile on the `side` of `target`'s tile, splitting
+    /// it in half (a stack is split, not joined). Falls back to
+    /// [`Self::insert`] if `target` isn't in the tree. `t` gets the focus.
+    pub fn insert_beside(&mut self, t: T, target: T, side: Direction, work_area: Rect) {
+        if self.index_of.contains_key(&t) {
+            return;
+        }
+        let Some(&target_idx) = self.index_of.get(&target) else {
+            self.insert(t, work_area);
+            return;
+        };
+        let new_leaf = self.alloc(Node {
+            parent: NONE,
+            kind: NodeKind::Leaf { value: t },
+        });
+        let (left, right) = match side {
+            Direction::Left | Direction::Up => (new_leaf, target_idx),
+            Direction::Right | Direction::Down => (target_idx, new_leaf),
+        };
+        let old_parent = self.nodes[target_idx as usize].parent;
+        let split_idx = self.alloc(Node {
+            parent: old_parent,
+            kind: NodeKind::Split {
+                axis: Axis::from_direction(side),
+                ratio: 0.5,
+                left,
+                right,
+            },
+        });
+        self.nodes[target_idx as usize].parent = split_idx;
+        self.nodes[new_leaf as usize].parent = split_idx;
+        if old_parent == NONE {
+            self.root = split_idx;
+        } else {
+            self.replace_child(old_parent, target_idx, split_idx);
+        }
+        self.index_of.insert(t, new_leaf);
+        self.focus = new_leaf;
+    }
+
     /// Remove `t`, collapsing its parent split if it was the last sibling.
     /// Returns `true` if removed.
     ///
@@ -1320,6 +1360,31 @@ mod tests {
             .find(|(w, _)| *w == id)
             .unwrap()
             .1
+    }
+
+    #[test]
+    fn insert_beside_splits_the_target_on_the_given_side() {
+        let mut t = BspTree::<u32>::new();
+        t.insert(1, fhd());
+        t.insert(2, fhd());
+        // 3 goes to the left of 2, splitting 2's half side by side.
+        t.insert_beside(3, 2, Direction::Left, fhd());
+        assert_eq!(t.focused(), Some(3));
+        let (r2, r3) = (rect_of(&t, fhd(), 0, 2), rect_of(&t, fhd(), 0, 3));
+        assert_eq!((r3.x, r3.w, r2.x), (960, 480, 1440));
+        // 4 goes below 1.
+        t.insert_beside(4, 1, Direction::Down, fhd());
+        let (r1, r4) = (rect_of(&t, fhd(), 0, 1), rect_of(&t, fhd(), 0, 4));
+        assert_eq!((r1.h, r4.y, r4.x), (540, 540, 0));
+        // Beside a stack, the stack is split rather than joined.
+        t.focus(2);
+        t.toggle_stack_focused();
+        t.insert_beside(5, 2, Direction::Up, fhd());
+        assert_eq!(t.stack_position(5), None);
+        assert_eq!(rect_of(&t, fhd(), 0, 5).y, 0);
+        // An unknown target falls back to a plain insert.
+        t.insert_beside(6, 99, Direction::Left, fhd());
+        assert!(t.contains(&6));
     }
 
     #[test]

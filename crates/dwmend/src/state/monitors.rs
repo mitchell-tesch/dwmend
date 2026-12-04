@@ -4,24 +4,40 @@
 use super::WindowManager;
 use crate::ids::{MonitorId, WindowId, WorkspaceId};
 use crate::monitor::Monitor;
+use crate::window::WindowMode;
 use color_eyre::Result;
-use dwmend_platform::Direction;
 use dwmend_platform::monitor::MonitorInfo;
+use dwmend_platform::{Direction, Rect};
 use std::collections::HashMap;
 
+/// Of `candidates`, the window nearest `from` going `dir`: centre distance,
+/// with sideways distance counting double (like moving within a
+/// workspace), so a window straight ahead wins.
+fn nearest_window(from: Rect, dir: Direction, candidates: &[(WindowId, Rect)]) -> Option<WindowId> {
+    let (sx, sy) = (from.center_x() as i64, from.center_y() as i64);
+    candidates
+        .iter()
+        .min_by_key(|(_, r)| {
+            let dx = r.center_x() as i64 - sx;
+            let dy = r.center_y() as i64 - sy;
+            let sideways = match dir {
+                Direction::Left | Direction::Right => dy * dy,
+                Direction::Up | Direction::Down => dx * dx,
+            };
+            dx * dx + dy * dy + 2 * sideways
+        })
+        .map(|(w, _)| *w)
+}
+
 impl WindowManager {
-    pub fn focus_monitor_direction(&mut self, dir: Direction) -> Result<()> {
-        let Some(cur_mid) = self.focused_monitor.clone() else {
-            return Ok(());
-        };
-        let Some(cur) = self.monitors.get(&cur_mid) else {
-            return Ok(());
-        };
+    /// The nearest monitor in `dir` from `from`, by centre.
+    pub(super) fn monitor_in_direction(&self, from: &MonitorId, dir: Direction) -> Option<MonitorId> {
+        let cur = self.monitors.get(from)?;
         let cur_center = (cur.info.bounds.center_x(), cur.info.bounds.center_y());
 
         let mut best: Option<(MonitorId, i64)> = None;
         for (mid, m) in &self.monitors {
-            if mid == &cur_mid {
+            if mid == from {
                 continue;
             }
             let (cx, cy) = (m.info.bounds.center_x(), m.info.bounds.center_y());
@@ -41,8 +57,14 @@ impl WindowManager {
                 best = Some((mid.clone(), dist));
             }
         }
+        best.map(|(mid, _)| mid)
+    }
 
-        if let Some((mid, _)) = best {
+    pub fn focus_monitor_direction(&mut self, dir: Direction) -> Result<()> {
+        let Some(cur_mid) = self.focused_monitor.clone() else {
+            return Ok(());
+        };
+        if let Some(mid) = self.monitor_in_direction(&cur_mid, dir) {
             self.focused_monitor = Some(mid.clone());
             // Adopt the focused window of the new monitor's workspace. If
             // that workspace is empty, nothing is focused any more, as when
@@ -62,7 +84,146 @@ impl WindowManager {
         Ok(())
     }
 
-    /// Rebuild monitor state from a fresh enumeration.
+    /// Focus the window on the monitor in `dir` that's nearest the focused
+    /// one, or just that monitor if its workspace is empty. Returns `false`
+    /// if there's no monitor that way.
+    pub(super) fn focus_across_monitors(&mut self, dir: Direction) -> bool {
+        let Some(cur) = self.focused_monitor.clone() else {
+            return false;
+        };
+        let Some(mid) = self.monitor_in_direction(&cur, dir) else {
+            return false;
+        };
+        let Some(ws_id) = self.monitors.get(&mid).map(|m| m.current_workspace) else {
+            return false;
+        };
+        let from = self.focus_origin(&cur);
+        match nearest_window(from, dir, &self.window_rects(ws_id, true)) {
+            Some(w) => self.focus_window(w),
+            None => {
+                self.focused_monitor = Some(mid);
+                self.apply_focus_borders(None);
+                self.focused_window = None;
+            }
+        }
+        true
+    }
+
+    /// Move window `id` to the workspace on the monitor in `dir`, and focus
+    /// it there. A tile lands beside the tile there nearest to it, on the
+    /// side it came in from; a float keeps its place relative to the
+    /// monitor. Returns `false` if there's no monitor that way.
+    pub fn move_window_across_monitors(&mut self, id: WindowId, dir: Direction) -> Result<bool> {
+        let Some(src) = self.workspace_of_window(id) else {
+            return Ok(false);
+        };
+        let Some(src_mid) = self.monitor_of_workspace(src) else {
+            return Ok(false);
+        };
+        let Some(mid) = self.monitor_in_direction(&src_mid, dir) else {
+            return Ok(false);
+        };
+        let Some(dest) = self.monitors.get(&mid).map(|m| m.current_workspace) else {
+            return Ok(false);
+        };
+        let Some(mode) = self.windows.get(&id).map(|mw| mw.mode) else {
+            return Ok(false);
+        };
+        if dest == src {
+            return Ok(false);
+        }
+        let from = dwmend_platform::window::Window(id.0)
+            .visual_rect()
+            .unwrap_or_default();
+        let beside = nearest_window(from, dir, &self.window_rects(dest, false));
+
+        let mut placed = false;
+        let mut float_rect = None;
+        if let Some(ws) = self.workspaces.get_mut(&src) {
+            placed = ws.tree.remove(id);
+            if let Some(pos) = ws.floating.iter().position(|(w, _)| *w == id) {
+                float_rect = Some(ws.floating.remove(pos).1);
+                placed = true;
+            }
+        }
+        if let Some(mw) = self.windows.get_mut(&id) {
+            mw.workspace = dest;
+        }
+        if placed {
+            match mode {
+                WindowMode::Tiled => {
+                    let area = self.layout_area_for(dest);
+                    if let Some(ws) = self.workspaces.get_mut(&dest) {
+                        match beside {
+                            Some(t) => ws.tree.insert_beside(id, t, dir.opposite(), area),
+                            None => ws.tree.insert(id, area),
+                        }
+                    }
+                }
+                WindowMode::Floating => {
+                    let (Some(a), Some(b)) = (self.monitors.get(&src_mid), self.monitors.get(&mid))
+                    else {
+                        return Ok(false);
+                    };
+                    let (dx, dy) = (
+                        b.info.bounds.x - a.info.bounds.x,
+                        b.info.bounds.y - a.info.bounds.y,
+                    );
+                    let r = float_rect.unwrap_or(from);
+                    let rect = Rect::new(r.x + dx, r.y + dy, r.w, r.h);
+                    let rect = match self.workspace_work_area(dest) {
+                        Some(area) => rect.place_within(area),
+                        None => rect,
+                    };
+                    if let Some(ws) = self.workspaces.get_mut(&dest) {
+                        ws.floating.push((id, rect));
+                    }
+                }
+            }
+        }
+        tracing::debug!(hwnd = format!("{:#x}", id.0), from = src.0, to = dest.0, ?dir,
+            "moved a window across monitors");
+        // Focus first: the retile then puts the border round its new tile.
+        self.focus_window(id);
+        self.retile_workspace(src)?;
+        self.retile_workspace(dest)?;
+        Ok(true)
+    }
+
+    /// Move the focused window to the monitor in `dir`.
+    pub fn move_focused_to_monitor(&mut self, dir: Direction) -> Result<()> {
+        if let Some(id) = self.focused_window {
+            self.move_window_across_monitors(id, dir)?;
+        }
+        Ok(())
+    }
+
+    /// Where focus is coming from: the focused window's frame, or the
+    /// monitor itself when nothing's focused.
+    fn focus_origin(&self, mid: &MonitorId) -> Rect {
+        self.focused_window
+            .and_then(|w| dwmend_platform::window::Window(w.0).visual_rect().ok())
+            .or_else(|| self.monitors.get(mid).map(|m| m.info.bounds))
+            .unwrap_or_default()
+    }
+
+    /// The windows on screen on `ws_id` and where they are: its tiles (just
+    /// the focused one in monocle) and, if `floats`, its floating windows.
+    fn window_rects(&self, ws_id: WorkspaceId, floats: bool) -> Vec<(WindowId, Rect)> {
+        let (Some(ws), Some(area)) = (self.workspaces.get(&ws_id), self.workspace_work_area(ws_id))
+        else {
+            return Vec::new();
+        };
+        let mut out = if ws.monocle {
+            ws.tree.focused().map(|w| (w, area)).into_iter().collect()
+        } else {
+            ws.tree.compute(area, self.inner_gap(ws_id))
+        };
+        if floats {
+            out.extend(ws.floating.iter().copied());
+        }
+        out
+    }
     ///
     /// ## Behaviour
     ///
@@ -395,5 +556,116 @@ mod tests {
         wm.focus_monitor_direction(Direction::Right).unwrap();
         assert_eq!(wm.focused_monitor, Some(MonitorId("M1".into())));
         assert_eq!(wm.focused_window, None);
+    }
+
+    /// M0 (left) shows workspace 1 with tiled window 7; M1 (right) shows
+    /// workspace 2 with tiles 8 and 9 side by side. 7 is focused.
+    fn two_monitors() -> WindowManager {
+        use crate::window::{Fullscreen, ManagedWindow, WindowMode};
+        let monitor = |idx: i32| MonitorInfo {
+            hmonitor: idx as isize,
+            stable_id: format!("M{idx}"),
+            friendly_name: String::new(),
+            bounds: Rect::new(idx * 1920, 0, 1920, 1080),
+            work_area: Rect::new(idx * 1920, 0, 1920, 1080),
+            dpi: 96,
+            primary: idx == 0,
+        };
+        let mut wm = WindowManager::new(
+            vec![monitor(0), monitor(1)],
+            2,
+            Gaps::default(),
+            AlreadyVisibleBehaviour::Swap,
+        )
+        .unwrap();
+        for (id, ws) in [(7, 1), (8, 2), (9, 2)] {
+            let id = WindowId(id);
+            wm.windows.insert(
+                id,
+                ManagedWindow {
+                    id,
+                    workspace: WorkspaceId(ws),
+                    mode: WindowMode::Tiled,
+                    title: String::new(),
+                    class: String::new(),
+                    exe_name: String::new(),
+                    hidden_by_us: false,
+                    pending_echoes: Default::default(),
+                    admitted_at: std::time::Instant::now(),
+                    rule_matched: false,
+                    fullscreen: Fullscreen::No,
+                },
+            );
+            let area = wm.layout_area_for(WorkspaceId(ws));
+            wm.workspaces
+                .get_mut(&WorkspaceId(ws))
+                .unwrap()
+                .tree
+                .insert(id, area);
+        }
+        wm.focused_window = Some(WindowId(7));
+        wm
+    }
+
+    #[test]
+    fn the_nearest_window_is_the_one_straight_ahead() {
+        let from = Rect::new(0, 400, 100, 100);
+        let candidates = [
+            (WindowId(1), Rect::new(1000, 0, 100, 100)),
+            (WindowId(2), Rect::new(1200, 400, 100, 100)),
+            (WindowId(3), Rect::new(2000, 400, 100, 100)),
+        ];
+        // 1 is closer, but off to the side.
+        assert_eq!(
+            super::nearest_window(from, Direction::Right, &candidates),
+            Some(WindowId(2))
+        );
+        assert_eq!(super::nearest_window(from, Direction::Right, &[]), None);
+    }
+
+    #[test]
+    fn focus_carries_on_to_the_next_monitor_at_the_edge() {
+        let mut wm = two_monitors();
+        wm.focus_direction(Direction::Right).unwrap();
+        assert_eq!(wm.focused_window, Some(WindowId(8)), "the nearer tile");
+        assert_eq!(wm.focused_monitor, Some(MonitorId("M1".into())));
+        // Within M1, then nothing beyond its right edge.
+        wm.focus_direction(Direction::Right).unwrap();
+        wm.focus_direction(Direction::Right).unwrap();
+        assert_eq!(wm.focused_window, Some(WindowId(9)));
+    }
+
+    #[test]
+    fn focus_onto_an_empty_monitor_clears_window_focus() {
+        let mut wm = two_monitors();
+        wm.workspaces
+            .get_mut(&WorkspaceId(2))
+            .unwrap()
+            .tree
+            .remove(WindowId(8));
+        wm.workspaces
+            .get_mut(&WorkspaceId(2))
+            .unwrap()
+            .tree
+            .remove(WindowId(9));
+        wm.focus_direction(Direction::Right).unwrap();
+        assert_eq!(wm.focused_monitor, Some(MonitorId("M1".into())));
+        assert_eq!(wm.focused_window, None);
+    }
+
+    #[test]
+    fn move_carries_a_tile_onto_the_next_monitor_beside_the_nearest_tile() {
+        let mut wm = two_monitors();
+        // Moving the fake windows fails, but the layout has changed by then.
+        let _ = wm.move_focused_direction(Direction::Right);
+        assert_eq!(wm.windows[&WindowId(7)].workspace, WorkspaceId(2));
+        assert!(wm.workspaces[&WorkspaceId(1)].tree.is_empty());
+        let area = wm.layout_area_for(WorkspaceId(2));
+        let tiles = wm.workspaces[&WorkspaceId(2)].tree.compute(area, 0);
+        let x = |id| tiles.iter().find(|(w, _)| *w == WindowId(id)).unwrap().1.x;
+        // 7 came in from the left, so it takes the left half of 8's tile.
+        assert_eq!((x(7), x(8), x(9)), (1920, 2400, 2880));
+        assert_eq!(wm.focused_window, Some(WindowId(7)));
+        assert_eq!(wm.focused_monitor, Some(MonitorId("M1".into())));
     }
 }

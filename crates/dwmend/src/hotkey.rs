@@ -364,6 +364,7 @@ pub fn parse_action(s: &str) -> Result<Command> {
             let dir = parse_dir(parts.next())?;
             Ok(Command::FocusMonitor(dir))
         }
+        "move_to_monitor" => Ok(Command::MoveToMonitor(parse_dir(parts.next())?)),
         "toggle_float" => Ok(Command::ToggleFloat),
         "toggle_monocle" => Ok(Command::ToggleMonocle),
         "toggle_fullscreen" => Ok(Command::ToggleFullscreen),

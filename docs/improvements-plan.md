@@ -335,12 +335,17 @@ Fix:
 
 ### C. Navigation and layout
 
-**#20 Move across monitors with the same keys (M).** `focus` and `move` stop at the screen edge, `focus_monitor` isn't bound by default, and there's no `move_to_monitor`.
+**#20 Move across monitors with the same keys (M). Done.** `focus` and `move` stop at the screen edge, `focus_monitor` isn't bound by default, and there's no `move_to_monitor`.
 - At an edge, continue onto the neighbouring monitor: focus its nearest tile, or move the window onto its workspace.
 - Files: `focus_direction` and `move_focused_direction` in [state/commands.rs](../crates/dwmend/src/state/commands.rs), and `focus_monitor_direction` in [state/monitors.rs](../crates/dwmend/src/state/monitors.rs).
 - Needs a second monitor to test. Machine B has two.
 - **Found 2026-12-04 (pre-existing): focus is left behind on an empty monitor.** When `focus_monitor` lands on a monitor whose workspace is empty, `focus_monitor_direction` changes `focused_monitor` but keeps `focused_window`, and keyboard focus, on the window on the other monitor. So `close` would close that window, and `query focused` / `focus_changed` name a window that isn't on the focused workspace. Fix: in that case clear the focus like switching to an empty workspace does, with `apply_focus_borders(None)` and `focused_window = None` (the focus sink takes keyboard focus). **Fixed in batch 3**, with a unit test.
 - **Seen 2026-12-04: focus flicker.** Switching the other monitor to a workspace with a window produced `focus_changed` events Notepad → the terminal on the first monitor → Notepad within 50 ms. Something briefly takes the foreground back mid-switch. Check whether it's DWMend's own activation order.
+- **As built** (batch 4, design agreed 2026-12-04):
+  - **`focus <dir>`:** when the tree has nothing that way (`focus_in_direction` is `None`, which includes an empty workspace), `focus_across_monitors` takes the monitor in `dir` (`monitor_in_direction`, factored out of `focus_monitor_direction`) and focuses the window there nearest the focused one's frame (or the monitor's bounds): tiles and floats, centre distance with sideways distance counted double (`nearest_window`; decided over the workspace's last-focused window). An empty workspace there gets the empty-monitor treatment (focus cleared, sink takes the keyboard).
+  - **`move <dir>`** (tiled): when `move_in_direction` can't swap, `move_window_across_monitors` moves the window to the next monitor's workspace, inserted with the new `BspTree::insert_beside` on the side it came in from of the nearest tile there (decided), or as the only tile. Focus follows (focused before the retiles, so the border lands on the new tile). Floats still stop at the edge with `move`.
+  - **`move_to_monitor <dir>`:** new action, unbound (decided): the same move for the focused window wherever it is; a float is translated by the monitors' offset and then placed within the work area. No monitor that way: no-op.
+  - **Flicker:** `events::handle` ignores a `Foreground` event whose window is no longer `GetForegroundWindow()` (logged at debug as `ignoring a stale foreground change`). Cause, as reasoned: hiding the focused window makes Windows activate another (the terminal) before DWMend's `SetForegroundWindow`, and that event was processed after the command. Unconfirmed live.
 
 **#21 Hyprland-style layout controls (M–L). Done.**
 - Add `toggle_split` (flip the focused split's direction) and `balance` (even out sizes) in [bsp.rs](../crates/dwmend-layout/src/bsp.rs).

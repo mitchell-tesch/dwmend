@@ -23,6 +23,20 @@ pub fn handle(wm: &mut WindowManager, rules: &[Rule], event: WinEvent) -> bool {
         // to this event, or no further location change would get through.
         dwmend_platform::winevent::location_handled();
     }
+    // A foreground change can be overtaken before DWMend reads it: hiding
+    // the focused window makes Windows activate another one for a moment,
+    // and DWMend then focuses the window it meant to. Following the stale
+    // event would flick focus there and back; the current foreground
+    // window has an event of its own coming.
+    if let WinEvent::Foreground(h) = event
+        && dwmend_platform::window::foreground() != Some(Window(h))
+    {
+        tracing::debug!(
+            hwnd = format!("{h:#x}"),
+            "ignoring a stale foreground change"
+        );
+        return false;
+    }
     if wm.paused {
         // While paused, still track foreground (so re-focus works post-resume)
         // and full-screen windows (so the bar keeps out of their way), but
