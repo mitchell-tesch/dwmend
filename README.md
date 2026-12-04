@@ -94,6 +94,8 @@ cargo build --workspace --release
 .\scripts\build-msi.ps1 -AcceptEula      # writes target\wix\dwmend.msi
 ```
 
+To check a build live, run `.\scripts\smoke.ps1` after `cargo build --release`. It starts the build with `DWMEND_HOME` pointing at a temporary folder, so your own config and logs aren't touched. It then checks startup, IPC commands, pause, config reloads, the bar, crash recovery and autostart, and prints PASS or FAIL for each. Quit DWMend first, or pass `-StopRunning` to have the script quit it and start it again afterwards.
+
 ## Run
 
 `dwmend.exe` runs without a console window. `dwmendc.exe` takes the same commands but is a console program, so use it in terminals and scripts: the shell waits for it, sees its exit code and can pipe its output. `dwmend.exe` suits hotkey tools such as AutoHotKey or StreamDeck, where a console window would flash up on every command.
