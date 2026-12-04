@@ -160,6 +160,8 @@ These use `Alt`, the default `$mod`. Set `[general] mod = "SUPER"` (or any modif
 | Bar pill click | switch the clicked bar's monitor to that workspace |
 | Scroll over a bar | next / previous workspace with windows on that bar's monitor (down / up) |
 
+Holding down a `focus`, `move`, `resize` or `focus_stack_next` / `focus_stack_prev` combo repeats it at your keyboard's repeat rate, as do the arrows and Tab in peek. Every other action runs once per press.
+
 Your `[keybindings]` table is layered over these defaults rather than replacing them:
 
 ```toml

@@ -9,7 +9,7 @@ use crate::ids::WorkspaceId;
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use dwmend_platform::Direction;
-use dwmend_platform::keyboard::{Combo, HotkeyId, HotkeyTable, Mods};
+use dwmend_platform::keyboard::{Binding, Combo, HotkeyId, HotkeyTable, Mods};
 use std::collections::HashMap;
 
 /// Owning side of the hotkey table: maps the integer `HotkeyId` produced by
@@ -101,7 +101,8 @@ impl HotkeyRouter {
         let mut combo_names = HashMap::new();
         for (next_id, (key, (name, cmd))) in (1..).zip(resolved) {
             let id = HotkeyId(next_id);
-            table.insert(key, id);
+            let repeat = cmd.repeats_when_held();
+            table.insert(key, Binding { id, repeat });
             id_to_command.insert(id, cmd);
             combo_names.insert(key, name);
         }
@@ -153,12 +154,12 @@ impl HotkeyRouter {
         }
         self.table
             .iter()
-            .filter(|(_, id)| {
+            .filter(|(_, binding)| {
                 self.id_to_command
-                    .get(id)
+                    .get(&binding.id)
                     .is_some_and(Command::allowed_while_paused)
             })
-            .map(|(combo, id)| (*combo, *id))
+            .map(|(combo, binding)| (*combo, *binding))
             .collect()
     }
 }
@@ -187,10 +188,19 @@ fn peek_key_commands() -> [(Combo, Command); 8] {
 }
 
 /// The hotkeys to register while peek is open.
-pub fn peek_keys() -> Vec<(Combo, HotkeyId)> {
+pub fn peek_keys() -> Vec<(Combo, Binding)> {
     (PEEK_KEY_ID_BASE..)
         .zip(peek_key_commands())
-        .map(|(id, (combo, _))| (combo, HotkeyId(id)))
+        .map(|(id, (combo, cmd))| {
+            let repeat = cmd.repeats_when_held();
+            (
+                combo,
+                Binding {
+                    id: HotkeyId(id),
+                    repeat,
+                },
+            )
+        })
         .collect()
 }
 
@@ -744,10 +754,8 @@ mod tests {
     #[test]
     fn peek_keys_map_back_to_their_commands() {
         let keys = peek_keys();
-        let command = |vk: u16, mods: Mods| {
-            let (_, id) = keys.iter().find(|(c, _)| *c == (mods, vk)).unwrap();
-            peek_key_command(*id).unwrap()
-        };
+        let binding = |vk: u16, mods: Mods| keys.iter().find(|(c, _)| *c == (mods, vk)).unwrap().1;
+        let command = |vk: u16, mods: Mods| peek_key_command(binding(vk, mods).id).unwrap();
         assert!(matches!(command(0x1B, Mods::empty()), Command::PeekDismiss));
         assert!(matches!(
             command(0x26, Mods::empty()),
@@ -757,6 +765,33 @@ mod tests {
         // Router ids aren't peek keys.
         assert!(peek_key_command(HotkeyId(1)).is_none());
         assert!(peek_key_command(HotkeyId(PEEK_KEY_ID_BASE + 8)).is_none());
+        // Holding an arrow or Tab keeps stepping; Esc and Enter act once.
+        assert!(binding(0x26, Mods::empty()).repeat);
+        assert!(binding(0x09, Mods::SHIFT).repeat);
+        assert!(!binding(0x1B, Mods::empty()).repeat);
+        assert!(!binding(0x0D, Mods::empty()).repeat);
+    }
+
+    #[test]
+    fn stepping_moving_and_resizing_repeat_while_held() {
+        let bindings = table(&[
+            ("ALT+H", "focus left"),
+            ("ALT+SHIFT+H", "move left"),
+            ("ALT+CTRL+H", "resize left 32"),
+            ("ALT+]", "focus_stack_next"),
+            ("ALT+W", "close"),
+            ("ALT+1", "workspace 1"),
+        ]);
+        let (router, errors) = HotkeyRouter::from_layers(&HashMap::new(), &bindings, "ALT");
+        assert!(errors.is_empty(), "{errors:?}");
+        let mut repeating: Vec<&str> = router
+            .table
+            .iter()
+            .filter(|(_, b)| b.repeat)
+            .map(|(combo, _)| router.combo_names[combo].as_str())
+            .collect();
+        repeating.sort();
+        assert_eq!(repeating, ["ALT+CTRL+H", "ALT+H", "ALT+SHIFT+H", "ALT+]"]);
     }
 
     #[test]
@@ -807,11 +842,11 @@ mod tests {
         let mut out: Vec<String> = router
             .table
             .iter()
-            .map(|(combo, id)| {
+            .map(|(combo, binding)| {
                 format!(
                     "{} = {:?}",
                     router.combo_names[combo],
-                    router.command_for(*id).unwrap()
+                    router.command_for(binding.id).unwrap()
                 )
             })
             .collect();
@@ -922,7 +957,7 @@ mod tests {
         let paused = router.active_table(true);
         let mut kept: Vec<String> = paused
             .values()
-            .map(|id| format!("{:?}", router.command_for(*id).unwrap()))
+            .map(|binding| format!("{:?}", router.command_for(binding.id).unwrap()))
             .collect();
         kept.sort();
         assert_eq!(kept, ["Quit", "ReloadConfig", "TogglePause"]);

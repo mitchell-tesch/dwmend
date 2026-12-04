@@ -69,11 +69,15 @@ bitflags::bitflags! {
 }
 
 impl Mods {
-    fn to_win32(self) -> HOT_KEY_MODIFIERS {
-        // MOD_NOREPEAT: skip auto-repeat events while the key is held down.
-        // Without this, holding `SUPER+H` for half a second would fire focus-left
-        // a dozen times.
-        let mut m = MOD_NOREPEAT;
+    /// The `RegisterHotKey` modifiers. Without `repeat`, `MOD_NOREPEAT`
+    /// skips the auto-repeat presses while the key is held down, so holding
+    /// a key that closes a window or switches workspace acts once.
+    fn to_win32(self, repeat: bool) -> HOT_KEY_MODIFIERS {
+        let mut m = if repeat {
+            HOT_KEY_MODIFIERS(0)
+        } else {
+            MOD_NOREPEAT
+        };
         if self.contains(Mods::SUPER) {
             m |= MOD_WIN;
         }
@@ -90,9 +94,8 @@ impl Mods {
     }
 }
 
-/// A single binding entry: `((Mods, vk), HotkeyId)`. The `HotkeyId` is an
-/// opaque integer the host crate maps back to a `Command`.
-pub type HotkeyTable = HashMap<Combo, HotkeyId>;
+/// The key combos to register, and what each one does.
+pub type HotkeyTable = HashMap<Combo, Binding>;
 
 /// A key combination: modifiers plus a virtual-key code.
 pub type Combo = (Mods, u16);
@@ -100,6 +103,22 @@ pub type Combo = (Mods, u16);
 /// Opaque integer identifying a binding. Owned and assigned by the consumer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HotkeyId(pub u32);
+
+/// What a registered combo reports, and whether it fires again while held.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Binding {
+    pub id: HotkeyId,
+    /// Fire again at the keyboard's repeat rate while the key is held, like
+    /// holding an arrow key in a text box.
+    pub repeat: bool,
+}
+
+impl Binding {
+    /// A binding that fires once per press.
+    pub fn once(id: HotkeyId) -> Self {
+        Self { id, repeat: false }
+    }
+}
 
 /// Message published when a registered hotkey fires.
 #[derive(Debug, Clone, Copy)]
@@ -130,7 +149,7 @@ static LISTENER_ALIVE: AtomicBool = AtomicBool::new(false);
 /// Extra hotkeys registered on top of the table, e.g. Esc and the arrow keys
 /// while an overlay is open. Kept here so a restarted listener registers
 /// them too.
-static EXTRA: Mutex<Vec<(Combo, HotkeyId)>> = Mutex::new(Vec::new());
+static EXTRA: Mutex<Vec<(Combo, Binding)>> = Mutex::new(Vec::new());
 
 /// Thread message asking the listener to re-read [`EXTRA`].
 const WM_SYNC_EXTRA: u32 = WM_APP + 1;
@@ -207,7 +226,7 @@ pub fn restart(table: HotkeyTable) -> Result<Vec<Combo>> {
 /// an empty list releases them. Combos already in the table keep their
 /// table binding. Returns at once: the listener thread registers them
 /// shortly after, and failures are only logged.
-pub fn set_extra(keys: Vec<(Combo, HotkeyId)>) {
+pub fn set_extra(keys: Vec<(Combo, Binding)>) {
     *lock_extra() = keys;
     if let Some(listener) = lock_listener().as_ref() {
         post_sync_extra(listener.tid);
@@ -218,7 +237,7 @@ fn lock_listener() -> MutexGuard<'static, Option<Listener>> {
     LISTENER.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn lock_extra() -> MutexGuard<'static, Vec<(Combo, HotkeyId)>> {
+fn lock_extra() -> MutexGuard<'static, Vec<(Combo, Binding)>> {
     EXTRA.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -316,13 +335,13 @@ fn run_listener_thread(table: HotkeyTable, ready: Sender<Vec<Combo>>) {
     // Map win_id -> (our_id, mods, vk) so WM_HOTKEY can be reverse-mapped.
     let mut index: HashMap<i32, (HotkeyId, Mods, u16)> = HashMap::with_capacity(table.len());
     let mut conflicts: Vec<Combo> = Vec::new();
-    for (win_id, ((mods, vk), our_id)) in (1_i32..).zip(table.iter()) {
-        let modifiers = mods.to_win32();
+    for (win_id, ((mods, vk), binding)) in (1_i32..).zip(table.iter()) {
+        let modifiers = mods.to_win32(binding.repeat);
         // SAFETY: RegisterHotKey is safe with a valid hwnd; vk and modifiers
         // are simple integer parameters.
         match unsafe { RegisterHotKey(Some(hwnd), win_id, modifiers, *vk as u32) } {
             Ok(()) => {
-                index.insert(win_id, (*our_id, *mods, *vk));
+                index.insert(win_id, (binding.id, *mods, *vk));
             }
             Err(e) => {
                 tracing::warn!(
@@ -340,7 +359,7 @@ fn run_listener_thread(table: HotkeyTable, ready: Sender<Vec<Combo>>) {
     );
     let _ = ready.send(conflicts);
 
-    let mut extra_keys: Vec<(Combo, HotkeyId)> = Vec::new();
+    let mut extra_keys: Vec<(Combo, Binding)> = Vec::new();
     let mut extra_index: HashMap<i32, (HotkeyId, Mods, u16)> = HashMap::new();
     sync_extra(hwnd, &table, &mut extra_keys, &mut extra_index);
 
@@ -395,7 +414,7 @@ fn run_listener_thread(table: HotkeyTable, ready: Sender<Vec<Combo>>) {
 fn sync_extra(
     hwnd: HWND,
     table: &HotkeyTable,
-    current: &mut Vec<(Combo, HotkeyId)>,
+    current: &mut Vec<(Combo, Binding)>,
     index: &mut HashMap<i32, (HotkeyId, Mods, u16)>,
 ) {
     let wanted = lock_extra().clone();
@@ -407,14 +426,15 @@ fn sync_extra(
         let _ = unsafe { UnregisterHotKey(Some(hwnd), win_id) };
     }
     index.clear();
-    for (win_id, &((mods, vk), our_id)) in (EXTRA_WIN_ID_BASE..).zip(wanted.iter()) {
+    for (win_id, &((mods, vk), binding)) in (EXTRA_WIN_ID_BASE..).zip(wanted.iter()) {
         if table.contains_key(&(mods, vk)) {
             continue;
         }
+        let modifiers = mods.to_win32(binding.repeat);
         // SAFETY: as for the table's hotkeys.
-        match unsafe { RegisterHotKey(Some(hwnd), win_id, mods.to_win32(), vk as u32) } {
+        match unsafe { RegisterHotKey(Some(hwnd), win_id, modifiers, vk as u32) } {
             Ok(()) => {
-                index.insert(win_id, (our_id, mods, vk));
+                index.insert(win_id, (binding.id, mods, vk));
             }
             Err(e) => tracing::warn!("extra hotkey {mods:?}+{vk:#x} failed to register: {e}"),
         }
@@ -520,8 +540,12 @@ mod tests {
         // one on this thread; if another app holds it, it fails all the same.
         let combo = (Mods::all(), VK_F24.0);
         // SAFETY: no window; the hotkey is tied to this thread.
-        let claimed = unsafe { RegisterHotKey(None, 1, combo.0.to_win32(), combo.1 as u32) };
-        let table = HotkeyTable::from([(combo, HotkeyId(1))]);
+        let claimed = unsafe { RegisterHotKey(None, 1, combo.0.to_win32(false), combo.1 as u32) };
+        let binding = Binding {
+            id: HotkeyId(1),
+            repeat: true,
+        };
+        let table = HotkeyTable::from([(combo, binding)]);
         assert_eq!(restart(table).expect("restart"), vec![combo]);
         if claimed.is_ok() {
             // SAFETY: registered above on this thread.
@@ -534,7 +558,8 @@ mod tests {
         let extra = (Mods::all(), VK_F23.0);
         let taken = || {
             // SAFETY: no window; released straight away if it succeeds.
-            let ok = unsafe { RegisterHotKey(None, 2, extra.0.to_win32(), extra.1 as u32) }.is_ok();
+            let ok =
+                unsafe { RegisterHotKey(None, 2, extra.0.to_win32(false), extra.1 as u32) }.is_ok();
             if ok {
                 // SAFETY: registered just above on this thread.
                 let _ = unsafe { UnregisterHotKey(None, 2) };
@@ -549,7 +574,7 @@ mod tests {
                 std::thread::sleep(Duration::from_millis(5));
             }
         };
-        synced_after(&|| set_extra(vec![(extra, HotkeyId(99))]));
+        synced_after(&|| set_extra(vec![(extra, Binding::once(HotkeyId(99)))]));
         assert!(taken(), "extra hotkey registered");
         synced_after(&|| {
             restart(HotkeyTable::new()).expect("restart");

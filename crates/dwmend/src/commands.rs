@@ -126,6 +126,22 @@ impl Command {
                 | Command::Notify(..)
         )
     }
+
+    /// Whether holding the key down runs the command again at the
+    /// keyboard's repeat rate, like holding an arrow key: stepping focus,
+    /// moving or resizing. Anything else acts once per press.
+    pub fn repeats_when_held(&self) -> bool {
+        matches!(
+            self,
+            Command::FocusDirection(_)
+                | Command::MoveDirection(_)
+                | Command::Resize { .. }
+                | Command::FocusStackNext
+                | Command::FocusStackPrev
+                | Command::PeekNavigate(_)
+                | Command::PeekCycle(_)
+        )
+    }
 }
 
 /// Dispatch a command. The caller must hold the WM mutex.
