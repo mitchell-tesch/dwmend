@@ -1,11 +1,10 @@
 //! Daemon-side IPC: JSON request/response over the named pipe.
 //!
 //! The platform crate's `ipc` module owns the pipe; this module owns the
-//! protocol. We run a dedicated handler thread that drains
-//! `Receiver<IpcRequest>`, parses each line as a JSON request, performs
-//! the action (dispatching a `Command` or building a query snapshot from
-//! the locked `WindowManager`), serialises the response, and sends it
-//! back through the request's one-shot reply channel.
+//! protocol. A dedicated handler thread drains `Receiver<IpcRequest>` and
+//! parses each line as a JSON request. Queries are answered from the locked
+//! `WindowManager`; commands go to the daemon's main loop, which replies
+//! once they've run; subscriptions are registered with [`crate::broadcast`].
 //!
 //! ## Protocol
 //!
@@ -14,11 +13,16 @@
 //! Requests are tagged by `"kind"`:
 //!
 //! * `{"kind":"cmd","action":"<action string>"}` — same grammar as the
-//!   `[keybindings]` section of `config.toml`. Reply: `{"ok":true}` or
-//!   `{"ok":false,"error":"..."}`.
+//!   `[keybindings]` section of `config.toml`. The reply comes once the
+//!   command has run: `{"ok":true}`, or `{"ok":false,"error":"..."}` if it
+//!   failed or DWMend is paused. A successful `reload_config` with
+//!   non-fatal config problems replies `{"ok":true,"warnings":[...]}`.
 //! * `{"kind":"query","topic":"<topic>"}` — read-only snapshot. Topics
 //!   are `state` (everything), `monitors`, `workspaces`, `focused`, and
 //!   `ping`. Reply: `{"ok":true,"data":...}`.
+//! * `{"kind":"subscribe"}`, optionally with `"events":["focus_changed",...]`
+//!   — reply `{"ok":true}`, then one event object per line (see
+//!   [`crate::broadcast::Event`]) until either side closes.
 //!
 //! Anything malformed gets `{"ok":false,"error":"..."}`.
 
@@ -26,7 +30,7 @@ use crate::commands::Command;
 use crate::hotkey::parse_action;
 use crate::state::WindowManager;
 use crossbeam_channel::Sender;
-use dwmend_platform::ipc::IpcRequest;
+use dwmend_platform::ipc::{IpcReply, IpcRequest};
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::sync::Arc;
@@ -36,8 +40,16 @@ use std::sync::Arc;
 #[derive(Debug, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 enum Request {
-    Cmd { action: String },
-    Query { topic: String },
+    Cmd {
+        action: String,
+    },
+    Query {
+        topic: String,
+    },
+    Subscribe {
+        #[serde(default)]
+        events: Option<Vec<String>>,
+    },
 }
 
 #[derive(Debug, Serialize)]
@@ -45,6 +57,7 @@ enum Request {
 enum Response {
     Ok { ok: bool },
     OkData { ok: bool, data: serde_json::Value },
+    OkWarnings { ok: bool, warnings: Vec<String> },
     Err { ok: bool, error: String },
 }
 
@@ -61,6 +74,29 @@ impl Response {
             error: e.to_string(),
         }
     }
+    fn line(&self) -> String {
+        serde_json::to_string(self)
+            .unwrap_or_else(|e| format!(r#"{{"ok":false,"error":"serialize: {e}"}}"#))
+    }
+}
+
+/// A command from an IPC client, for the main loop to run and answer.
+pub struct IpcCommand {
+    pub cmd: Command,
+    reply: Sender<IpcReply>,
+}
+
+impl IpcCommand {
+    /// Answer the client: `Ok(warnings)` once the command has run, or the
+    /// reason it didn't.
+    pub fn finish(self, outcome: Result<Vec<String>, String>) {
+        let response = match outcome {
+            Ok(warnings) if warnings.is_empty() => Response::ok(),
+            Ok(warnings) => Response::OkWarnings { ok: true, warnings },
+            Err(e) => Response::err(e),
+        };
+        let _ = self.reply.try_send(IpcReply::Line(response.line()));
+    }
 }
 
 // ---- query view types -----------------------------------------------------
@@ -73,14 +109,14 @@ struct StateView {
     focused: Option<FocusedView>,
 }
 
-#[derive(Debug, Serialize)]
-struct MonitorView {
-    id: String,
-    primary: bool,
-    dpi: u32,
-    bounds: RectView,
-    work_area: RectView,
-    current_workspace: u32,
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct MonitorView {
+    pub id: String,
+    pub primary: bool,
+    pub dpi: u32,
+    pub bounds: RectView,
+    pub work_area: RectView,
+    pub current_workspace: u32,
 }
 
 #[derive(Debug, Serialize)]
@@ -109,12 +145,12 @@ struct FocusedView {
     title: Option<String>,
 }
 
-#[derive(Debug, Serialize)]
-struct RectView {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct RectView {
+    pub x: i32,
+    pub y: i32,
+    pub w: i32,
+    pub h: i32,
 }
 
 impl From<dwmend_platform::Rect> for RectView {
@@ -131,22 +167,21 @@ impl From<dwmend_platform::Rect> for RectView {
 // ---- public entry point ----------------------------------------------------
 
 /// Spawn the JSON handler thread. Reads `IpcRequest`s from the platform
-/// pipe server, dispatches commands or builds query snapshots, sends the
-/// JSON response back via the request's reply channel.
+/// pipe server; answers queries and subscriptions itself and passes
+/// commands to the main loop on `cmd_tx`, which replies once they've run.
 pub fn start(
     rx: crossbeam_channel::Receiver<IpcRequest>,
     wm: Arc<Mutex<WindowManager>>,
-    cmd_tx: Sender<Command>,
+    cmd_tx: Sender<IpcCommand>,
 ) {
     std::thread::Builder::new()
         .name("dwmend-ipc-handler".into())
         .spawn(move || {
             tracing::info!("ipc handler started");
             while let Ok(req) = rx.recv() {
-                let response = process(&req.line, &wm, &cmd_tx);
-                let serialised = serde_json::to_string(&response)
-                    .unwrap_or_else(|e| format!(r#"{{"ok":false,"error":"serialize: {e}"}}"#));
-                let _ = req.reply.try_send(serialised);
+                if let Some(reply) = process(&req.line, &wm, &cmd_tx, &req.reply) {
+                    let _ = req.reply.try_send(reply);
+                }
             }
             tracing::info!("ipc handler exiting");
         })
@@ -155,43 +190,66 @@ pub fn start(
         .ok();
 }
 
-fn process(line: &str, wm: &Mutex<WindowManager>, cmd_tx: &Sender<Command>) -> Response {
-    let trimmed = line.trim();
-    if trimmed.is_empty() {
-        return Response::err("empty request");
-    }
-    let req: Request = match serde_json::from_str(trimmed) {
-        Ok(r) => r,
-        Err(e) => return Response::err(format!("parse: {e}")),
-    };
-    match req {
-        Request::Cmd { action } => match parse_action(&action) {
-            Ok(cmd) => match cmd_tx.send(cmd) {
-                Ok(()) => Response::ok(),
-                Err(e) => Response::err(format!("send: {e}")),
-            },
+/// Handle one request line. Returns the reply, or `None` if a command was
+/// passed to the main loop, which replies itself.
+fn process(
+    line: &str,
+    wm: &Mutex<WindowManager>,
+    cmd_tx: &Sender<IpcCommand>,
+    reply: &Sender<IpcReply>,
+) -> Option<IpcReply> {
+    let response = match parse_request(line) {
+        Err(e) => Response::err(e),
+        Ok(Request::Cmd { action }) => match parse_action(&action) {
+            Ok(cmd) => {
+                let req = IpcCommand {
+                    cmd,
+                    reply: reply.clone(),
+                };
+                match cmd_tx.send(req) {
+                    Ok(()) => return None,
+                    Err(e) => Response::err(format!("send: {e}")),
+                }
+            }
             Err(e) => Response::err(format!("action: {e}")),
         },
-        Request::Query { topic } => match topic.as_str() {
-            "ping" => Response::ok_data(serde_json::json!("pong")),
-            "state" => match build_state(wm) {
-                Ok(v) => Response::ok_data(v),
-                Err(e) => Response::err(e),
-            },
-            "monitors" => match build_monitors(wm) {
-                Ok(v) => Response::ok_data(v),
-                Err(e) => Response::err(e),
-            },
-            "workspaces" => match build_workspaces(wm) {
-                Ok(v) => Response::ok_data(v),
-                Err(e) => Response::err(e),
-            },
-            "focused" => match build_focused(wm) {
-                Ok(v) => Response::ok_data(v),
-                Err(e) => Response::err(e),
-            },
-            other => Response::err(format!("unknown topic `{other}`")),
-        },
+        Ok(Request::Query { topic }) => query(&topic, wm),
+        Ok(Request::Subscribe { events }) => {
+            let filter = match events.as_deref().map(crate::broadcast::parse_filter) {
+                None => None,
+                Some(Ok(filter)) => Some(filter),
+                Some(Err(e)) => return Some(IpcReply::Line(Response::err(e).line())),
+            };
+            let lines = crate::broadcast::subscribe(&wm.lock(), filter);
+            return Some(IpcReply::Stream {
+                first: Response::ok().line(),
+                lines,
+            });
+        }
+    };
+    Some(IpcReply::Line(response.line()))
+}
+
+fn parse_request(line: &str) -> Result<Request, String> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return Err("empty request".to_string());
+    }
+    serde_json::from_str(trimmed).map_err(|e| format!("parse: {e}"))
+}
+
+fn query(topic: &str, wm: &Mutex<WindowManager>) -> Response {
+    let result = match topic {
+        "ping" => return Response::ok_data(serde_json::json!("pong")),
+        "state" => build_state(wm),
+        "monitors" => build_monitors(wm),
+        "workspaces" => build_workspaces(wm),
+        "focused" => build_focused(wm),
+        other => return Response::err(format!("unknown topic `{other}`")),
+    };
+    match result {
+        Ok(v) => Response::ok_data(v),
+        Err(e) => Response::err(e),
     }
 }
 
@@ -226,7 +284,7 @@ fn build_focused(wm: &Mutex<WindowManager>) -> Result<serde_json::Value, String>
     serde_json::to_value(focused_view(&g)).map_err(|e| format!("serialize: {e}"))
 }
 
-fn monitors_view(g: &WindowManager) -> Vec<MonitorView> {
+pub(crate) fn monitors_view(g: &WindowManager) -> Vec<MonitorView> {
     g.monitors
         .values()
         .map(|m| MonitorView {
@@ -374,5 +432,83 @@ mod tests {
     fn err_response_carries_error_message() {
         let s = serde_json::to_string(&Response::err("boom")).unwrap();
         assert_eq!(s, r#"{"ok":false,"error":"boom"}"#);
+    }
+
+    #[test]
+    fn subscribe_request_parses_with_and_without_a_filter() {
+        match serde_json::from_str::<Request>(r#"{"kind":"subscribe"}"#).unwrap() {
+            Request::Subscribe { events: None } => {}
+            other => panic!("expected Subscribe without a filter, got {other:?}"),
+        }
+        let line = r#"{"kind":"subscribe","events":["focus_changed"]}"#;
+        match serde_json::from_str::<Request>(line).unwrap() {
+            Request::Subscribe { events: Some(e) } => assert_eq!(e, ["focus_changed"]),
+            other => panic!("expected Subscribe with a filter, got {other:?}"),
+        }
+    }
+
+    fn finished(outcome: Result<Vec<String>, String>) -> String {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        IpcCommand {
+            cmd: Command::Quit,
+            reply: tx,
+        }
+        .finish(outcome);
+        match rx.try_recv().unwrap() {
+            IpcReply::Line(line) => line,
+            IpcReply::Stream { .. } => panic!("a command reply is one line"),
+        }
+    }
+
+    #[test]
+    fn command_replies_carry_the_outcome() {
+        assert_eq!(finished(Ok(vec![])), r#"{"ok":true}"#);
+        assert_eq!(
+            finished(Ok(vec!["unknown key general.gapp".to_string()])),
+            r#"{"ok":true,"warnings":["unknown key general.gapp"]}"#
+        );
+        assert_eq!(
+            finished(Err("workspace 42 does not exist".to_string())),
+            r#"{"ok":false,"error":"workspace 42 does not exist"}"#
+        );
+    }
+
+    #[test]
+    fn a_bad_subscribe_filter_is_rejected_with_one_line() {
+        let wm = Mutex::new(test_wm());
+        let (tx, _rx) = crossbeam_channel::bounded(1);
+        let (cmd_tx, _cmd_rx) = crossbeam_channel::unbounded();
+        let line = r#"{"kind":"subscribe","events":["focus"]}"#;
+        match process(line, &wm, &cmd_tx, &tx) {
+            Some(IpcReply::Line(line)) => {
+                assert_eq!(line, r#"{"ok":false,"error":"unknown event `focus`"}"#)
+            }
+            _ => panic!("expected a one-line error"),
+        }
+    }
+
+    fn test_wm() -> WindowManager {
+        let rect = dwmend_platform::Rect {
+            x: 0,
+            y: 0,
+            w: 1920,
+            h: 1080,
+        };
+        let info = dwmend_platform::monitor::MonitorInfo {
+            hmonitor: 1,
+            stable_id: "M1".to_string(),
+            friendly_name: "Fake".to_string(),
+            bounds: rect,
+            work_area: rect,
+            dpi: 96,
+            primary: true,
+        };
+        WindowManager::new(
+            vec![info],
+            2,
+            crate::state::Gaps::default(),
+            crate::state::AlreadyVisibleBehaviour::Swap,
+        )
+        .unwrap()
     }
 }

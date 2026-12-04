@@ -19,7 +19,9 @@
 
 use crate::commands::{Command, admit, dispatch, resync_after_pause};
 use crate::state::{Gaps, WindowManager};
-use crate::{config, events, filter, hotkey, ipc, reaper, recovery, runtime, ui, watcher};
+use crate::{
+    broadcast, config, events, filter, hotkey, ipc, reaper, recovery, runtime, ui, watcher,
+};
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use crossbeam_channel::{Receiver, Sender, select, unbounded};
@@ -207,7 +209,7 @@ pub fn run_daemon() -> Result<()> {
             "Config error, using defaults".to_string(),
         );
         ui::toast::show(ui::toast::ToastLevel::Error, error);
-    } else if let Some(summary) = report_config_problems(&cfg, None) {
+    } else if let Some(summary) = problems_summary(&report_config_problems(&cfg), None) {
         ui::toast::show(ui::toast::ToastLevel::Warn, summary);
     }
     if let Some(warning) = hotkey_warning {
@@ -307,11 +309,12 @@ pub fn run_daemon() -> Result<()> {
     // Push the initial bar state so workspace pills appear at startup.
     wm.lock().publish_bar_state();
 
-    // Spawn the IPC handler thread now that we have the Arc<Mutex<WM>> and
-    // cmd_tx. The handler consumes raw request lines from the pipe server
-    // and turns them into commands / query snapshots.
+    // Spawn the IPC handler thread now that we have the Arc<Mutex<WM>>. It
+    // answers queries and subscriptions itself and passes commands to the
+    // main loop, which replies once they've run.
+    let (ipc_cmd_tx, mut ipc_cmd_rx) = unbounded::<ipc::IpcCommand>();
     if let Some(ipc_rx) = ipc_rx_opt {
-        ipc::start(ipc_rx, wm.clone(), cmd_tx.clone());
+        ipc::start(ipc_rx, wm.clone(), ipc_cmd_tx);
     }
 
     // Single-lock summary. Earlier this had two `wm.lock()` calls inline as
@@ -348,6 +351,8 @@ pub fn run_daemon() -> Result<()> {
     // How far the hotkeys and window layout have caught up with pausing.
     let mut pause_sync = PauseSync::default();
     loop {
+        // A command received this iteration, and the IPC client to answer.
+        let mut pending: Option<(Command, Option<ipc::IpcCommand>)> = None;
         select! {
             recv(alive_tick) -> _ => {
                 // Heartbeat for log-tailing diagnostics. Demoted to debug
@@ -475,183 +480,215 @@ pub fn run_daemon() -> Result<()> {
             }
             recv(cmd_rx) -> cmd => {
                 let Ok(cmd) = cmd else { break };
-                event_count += 1;
-                match cmd {
-                    Command::Quit => {
-                        tracing::info!("Quit received; shutting down");
-                        break;
-                    }
-                    Command::ReloadConfig | Command::ConfigChanged => {
-                        match config::Config::load(&config_path) {
-                            Ok(new_cfg) => match new_cfg.compile_rules() {
-                                Ok(new_rules) => {
-                                    // Hot-reload `[keybindings]` by tearing
-                                    // down the listener and respawning it
-                                    // with a fresh hotkey table. The
-                                    // EVENT_TX channel survives the
-                                    // restart, so `key_rx` keeps working.
-                                    if keybindings_source(&new_cfg) != bindings_source {
-                                        let (new_router, _) =
-                                            hotkey::HotkeyRouter::for_config(&new_cfg);
-                                        let paused = wm.lock().paused;
-                                        match dwmend_platform::keyboard::restart(
-                                            new_router.active_table(paused),
-                                        ) {
-                                            Ok(failed) => {
-                                                pause_sync.hotkeys = paused;
-                                                let n = new_router.id_to_command.len();
-                                                let warning = new_router
-                                                    .registration_failure_message(&failed);
-                                                router = new_router;
-                                                bindings_source = keybindings_source(&new_cfg);
-                                                tracing::info!(
-                                                    count = n,
-                                                    "keybindings hot-reloaded"
-                                                );
+                pending = Some((cmd, None));
+            }
+            recv(ipc_cmd_rx) -> req => {
+                match req {
+                    Ok(req) => pending = Some((req.cmd.clone(), Some(req))),
+                    // The IPC handler is gone. A closed channel is always
+                    // ready, so stop selecting on it.
+                    Err(_) => ipc_cmd_rx = crossbeam_channel::never(),
+                }
+            }
+        }
+
+        // Commands from the two channels above. IPC clients are told the
+        // outcome once the command has run.
+        if let Some((cmd, ipc_req)) = pending {
+            event_count += 1;
+            if let Command::Quit = cmd {
+                tracing::info!("Quit received; shutting down");
+                if let Some(req) = ipc_req {
+                    req.finish(Ok(Vec::new()));
+                }
+                break;
+            }
+            let outcome: std::result::Result<Vec<String>, String> = match cmd {
+                Command::ReloadConfig | Command::ConfigChanged => {
+                    match config::Config::load(&config_path) {
+                        Ok(new_cfg) => match new_cfg.compile_rules() {
+                            Ok(new_rules) => {
+                                let mut warnings = Vec::new();
+                                // Hot-reload `[keybindings]` by tearing
+                                // down the listener and respawning it
+                                // with a fresh hotkey table. The
+                                // EVENT_TX channel survives the
+                                // restart, so `key_rx` keeps working.
+                                if keybindings_source(&new_cfg) != bindings_source {
+                                    let (new_router, _) =
+                                        hotkey::HotkeyRouter::for_config(&new_cfg);
+                                    let paused = wm.lock().paused;
+                                    match dwmend_platform::keyboard::restart(
+                                        new_router.active_table(paused),
+                                    ) {
+                                        Ok(failed) => {
+                                            pause_sync.hotkeys = paused;
+                                            let n = new_router.id_to_command.len();
+                                            let warning =
+                                                new_router.registration_failure_message(&failed);
+                                            router = new_router;
+                                            bindings_source = keybindings_source(&new_cfg);
+                                            tracing::info!(count = n, "keybindings hot-reloaded");
+                                            ui::toast::show(
+                                                ui::toast::ToastLevel::Info,
+                                                format!("Bindings reloaded ({n})"),
+                                            );
+                                            if let Some(warning) = warning {
                                                 ui::toast::show(
-                                                    ui::toast::ToastLevel::Info,
-                                                    format!("Bindings reloaded ({n})"),
-                                                );
-                                                if let Some(warning) = warning {
-                                                    ui::toast::show(
-                                                        ui::toast::ToastLevel::Warn,
-                                                        warning,
-                                                    );
-                                                }
-                                            }
-                                            Err(e) => {
-                                                tracing::error!(error = %e,
-                                                    "keybinding hot-reload failed; \
-                                                     old bindings still active");
-                                                ui::toast::show(
-                                                    ui::toast::ToastLevel::Error,
-                                                    "Keybinding reload failed".to_string(),
+                                                    ui::toast::ToastLevel::Warn,
+                                                    warning,
                                                 );
                                             }
                                         }
+                                        Err(e) => {
+                                            tracing::error!(error = %e,
+                                                    "keybinding hot-reload failed; \
+                                                     old bindings still active");
+                                            ui::toast::show(
+                                                ui::toast::ToastLevel::Error,
+                                                "Keybinding reload failed".to_string(),
+                                            );
+                                            warnings.push(format!(
+                                                "keybinding reload failed, so the old \
+                                                     bindings are still active: {e}"
+                                            ));
+                                        }
                                     }
-                                    // Bar height is hot-reloadable: resize
-                                    // every bar HWND in place, refresh the
-                                    // toast offset, recompose `wm.gaps`.
-                                    // The retile_all at the end of this
-                                    // arm flushes the new gaps into every
-                                    // workspace's tile geometry.
-                                    let new_bar_h = if new_cfg.general.bar_enabled {
-                                        new_cfg.bar.height.max(16)
-                                    } else {
-                                        0
-                                    };
-                                    if new_bar_h != bar_height {
-                                        // Toasts anchor BELOW the bar, so a
-                                        // height change shifts every per-monitor
-                                        // toast work-area. Push a fresh spec
-                                        // list before the new height is folded
-                                        // into `bar_height` so any toast emitted
-                                        // during this reload (including the
-                                        // "Config reloaded" success toast
-                                        // below) lands at the correct anchor.
-                                        let infos = match
-                                            dwmend_platform::monitor::enumerate()
-                                        {
-                                            Ok(v) => v,
-                                            Err(e) => {
-                                                tracing::warn!(error = %e,
+                                }
+                                // Bar height is hot-reloadable: resize
+                                // every bar HWND in place, refresh the
+                                // toast offset, recompose `wm.gaps`.
+                                // The retile_all at the end of this
+                                // arm flushes the new gaps into every
+                                // workspace's tile geometry.
+                                let new_bar_h = if new_cfg.general.bar_enabled {
+                                    new_cfg.bar.height.max(16)
+                                } else {
+                                    0
+                                };
+                                if new_bar_h != bar_height {
+                                    // Toasts anchor BELOW the bar, so a
+                                    // height change shifts every per-monitor
+                                    // toast work-area. Push a fresh spec
+                                    // list before the new height is folded
+                                    // into `bar_height` so any toast emitted
+                                    // during this reload (including the
+                                    // "Config reloaded" success toast
+                                    // below) lands at the correct anchor.
+                                    let infos = match dwmend_platform::monitor::enumerate() {
+                                        Ok(v) => v,
+                                        Err(e) => {
+                                            tracing::warn!(error = %e,
                                                     "monitor enumerate failed during \
                                                      bar-height reload; toast specs \
                                                      stay on previous offset");
-                                                Vec::new()
-                                            }
-                                        };
-                                        // Turning the bar off hides it (rather
-                                        // than shrinking it); turning it on
-                                        // starts it if it was off at launch.
-                                        let applied =
-                                            apply_bar_height(new_bar_h, &infos, &new_cfg.bar);
-                                        if !infos.is_empty() {
-                                            ui::toast::sync_monitors(
-                                                build_toast_specs(&infos, applied),
-                                            );
+                                            Vec::new()
                                         }
-                                        tracing::info!(
-                                            old = bar_height, new = applied,
-                                            "bar height hot-reloaded"
-                                        );
-                                        bar_height = applied;
+                                    };
+                                    // Turning the bar off hides it (rather
+                                    // than shrinking it); turning it on
+                                    // starts it if it was off at launch.
+                                    let applied = apply_bar_height(new_bar_h, &infos, &new_cfg.bar);
+                                    if !infos.is_empty() {
+                                        ui::toast::sync_monitors(build_toast_specs(
+                                            &infos, applied,
+                                        ));
                                     }
-                                    rules = new_rules;
-                                    let mut wm = wm.lock();
-                                    // IMPORTANT: re-add the bar's reserved
-                                    // height. Earlier this dropped it and
-                                    // every workspace switch after the first
-                                    // reload tiled under the bar.
-                                    wm.gaps = compose_gaps(&new_cfg, bar_height);
-                                    // Re-apply the configured layout mode
-                                    // to every workspace. Runtime
-                                    // `toggle_layout` overrides are
-                                    // intentionally lost on reload — the
-                                    // config file is the source of truth
-                                    // for the desired baseline.
-                                    wm.apply_layout_mode_all(map_layout(new_cfg.general.layout));
-                                    dwmend_platform::focus_border::set_color(parse_focus_color(&new_cfg));
-                                    dwmend_platform::focus_border::set_width(new_cfg.general.border_width);
-                                    dwmend_platform::focus_border::set_radius(new_cfg.general.corner_radius);
-                                    // Bar theme + segments are hot-reloadable.
-                                    ui::bar::set_colors(parse_bar_colors(&new_cfg.bar));
-                                    ui::bar::set_segments(bar_segments_from_cfg(&new_cfg.bar));
-                                    // Toast subsystem: colours, TTL,
-                                    // concurrency cap, and the
-                                    // master `enabled` switch flow
-                                    // straight through. In-flight
-                                    // toasts complete with the
-                                    // values they were spawned under.
-                                    ui::toast::set_config(parse_toast_config(&new_cfg.notifications));
-                                    // Peek picker config is hot-reloadable. An
-                                    // already-open session keeps the values it
-                                    // was opened with so colours don't change
-                                    // mid-pick (matches the toast pattern).
-                                    ui::peek::set_config(parse_peek_config(&new_cfg.peek, &new_cfg.general));
-                                    wm.on_already_visible =
-                                        new_cfg.general.on_workspace_already_visible.into();
-                                    wm.on_hidden_activation =
-                                        new_cfg.general.on_hidden_window_activated.into();
-                                    let _ = wm.retile_all();
-                                    wm.publish_bar_state();
-                                    tracing::info!("config reloaded");
-                                    match report_config_problems(&new_cfg, Some("Config reloaded")) {
-                                        Some(summary) => ui::toast::show(
-                                            ui::toast::ToastLevel::Warn,
-                                            summary,
-                                        ),
-                                        None => ui::toast::show(
-                                            ui::toast::ToastLevel::Info,
-                                            "Config reloaded".to_string(),
-                                        ),
-                                    }
-                                }
-                                Err(e) => {
-                                    tracing::error!(error = %e, "bad rules; keeping old");
-                                    ui::toast::show(
-                                        ui::toast::ToastLevel::Error,
-                                        format!("Config rejected: {e}"),
+                                    tracing::info!(
+                                        old = bar_height,
+                                        new = applied,
+                                        "bar height hot-reloaded"
                                     );
+                                    bar_height = applied;
                                 }
-                            },
+                                rules = new_rules;
+                                let mut wm = wm.lock();
+                                // IMPORTANT: re-add the bar's reserved
+                                // height. Earlier this dropped it and
+                                // every workspace switch after the first
+                                // reload tiled under the bar.
+                                wm.gaps = compose_gaps(&new_cfg, bar_height);
+                                // Re-apply the configured layout mode
+                                // to every workspace. Runtime
+                                // `toggle_layout` overrides are
+                                // intentionally lost on reload — the
+                                // config file is the source of truth
+                                // for the desired baseline.
+                                wm.apply_layout_mode_all(map_layout(new_cfg.general.layout));
+                                dwmend_platform::focus_border::set_color(parse_focus_color(
+                                    &new_cfg,
+                                ));
+                                dwmend_platform::focus_border::set_width(
+                                    new_cfg.general.border_width,
+                                );
+                                dwmend_platform::focus_border::set_radius(
+                                    new_cfg.general.corner_radius,
+                                );
+                                // Bar theme + segments are hot-reloadable.
+                                ui::bar::set_colors(parse_bar_colors(&new_cfg.bar));
+                                ui::bar::set_segments(bar_segments_from_cfg(&new_cfg.bar));
+                                // Toast subsystem: colours, TTL,
+                                // concurrency cap, and the
+                                // master `enabled` switch flow
+                                // straight through. In-flight
+                                // toasts complete with the
+                                // values they were spawned under.
+                                ui::toast::set_config(parse_toast_config(&new_cfg.notifications));
+                                // Peek picker config is hot-reloadable. An
+                                // already-open session keeps the values it
+                                // was opened with so colours don't change
+                                // mid-pick (matches the toast pattern).
+                                ui::peek::set_config(parse_peek_config(
+                                    &new_cfg.peek,
+                                    &new_cfg.general,
+                                ));
+                                wm.on_already_visible =
+                                    new_cfg.general.on_workspace_already_visible.into();
+                                wm.on_hidden_activation =
+                                    new_cfg.general.on_hidden_window_activated.into();
+                                let _ = wm.retile_all();
+                                wm.publish_bar_state();
+                                tracing::info!("config reloaded");
+                                let problems = report_config_problems(&new_cfg);
+                                match problems_summary(&problems, Some("Config reloaded")) {
+                                    Some(summary) => {
+                                        ui::toast::show(ui::toast::ToastLevel::Warn, summary)
+                                    }
+                                    None => ui::toast::show(
+                                        ui::toast::ToastLevel::Info,
+                                        "Config reloaded".to_string(),
+                                    ),
+                                }
+                                warnings.extend(problems);
+                                broadcast::emit(broadcast::Event::ConfigReloaded {
+                                    warnings: warnings.clone(),
+                                });
+                                Ok(warnings)
+                            }
                             Err(e) => {
-                                tracing::error!(error = %e, "config reload failed");
+                                tracing::error!(error = %e, "bad rules; keeping old");
                                 ui::toast::show(
                                     ui::toast::ToastLevel::Error,
-                                    format!("Config reload failed: {e}"),
+                                    format!("Config rejected: {e}"),
                                 );
+                                Err(format!("config rejected: {e}"))
                             }
+                        },
+                        Err(e) => {
+                            tracing::error!(error = %e, "config reload failed");
+                            ui::toast::show(
+                                ui::toast::ToastLevel::Error,
+                                format!("Config reload failed: {e}"),
+                            );
+                            Err(format!("config reload failed: {e}"))
                         }
                     }
-                    Command::Reap => {
-                        let mut wm = wm.lock();
-                        // Resuming drops dead windows anyway; reaping now
-                        // would retile windows the user is arranging by hand.
-                        if wm.paused {
-                            continue;
-                        }
+                }
+                Command::Reap => {
+                    let mut wm = wm.lock();
+                    // Resuming drops dead windows anyway; reaping now
+                    // would retile windows the user is arranging by hand.
+                    if !wm.paused {
                         let dead: Vec<_> = wm
                             .windows
                             .keys()
@@ -663,23 +700,31 @@ pub fn run_daemon() -> Result<()> {
                         }
                         wm.publish_bar_state();
                     }
-                    other => {
-                        {
-                            let mut wm = wm.lock();
-                            // Bar clicks and `dwmend cmd` respect pause like
-                            // hotkeys do.
-                            if wm.paused && !other.allowed_while_paused() {
-                                tracing::debug!(cmd = ?other, "ignored while paused");
-                                continue;
-                            }
-                            if let Err(e) = dispatch(&mut wm, other) {
-                                tracing::warn!(error = %e, "command failed");
-                            }
-                            wm.publish_bar_state();
-                        }
-                        apply_pause_change(&wm, &router, &rules, &mut pause_sync);
-                    }
+                    Ok(Vec::new())
                 }
+                other => {
+                    let result = {
+                        let mut wm = wm.lock();
+                        // Bar clicks and `dwmend cmd` respect pause like
+                        // hotkeys do.
+                        if wm.paused && !other.allowed_while_paused() {
+                            tracing::debug!(cmd = ?other, "ignored while paused");
+                            Err("DWMend is paused".to_string())
+                        } else {
+                            let result = dispatch(&mut wm, other).map_err(|e| {
+                                tracing::warn!(error = %e, "command failed");
+                                e.to_string()
+                            });
+                            wm.publish_bar_state();
+                            result.map(|()| Vec::new())
+                        }
+                    };
+                    apply_pause_change(&wm, &router, &rules, &mut pause_sync);
+                    result
+                }
+            };
+            if let Some(req) = ipc_req {
+                req.finish(outcome);
             }
         }
 
@@ -714,6 +759,7 @@ pub fn run_daemon() -> Result<()> {
 
     // ---- shutdown --------------------------------------------------------
     tracing::info!("restoring visibility of all managed windows");
+    broadcast::close_all();
     {
         let mut wm = wm.lock();
         wm.restore_all_managed_windows();
@@ -741,17 +787,17 @@ pub fn run_daemon() -> Result<()> {
 
 // ---- helpers ---------------------------------------------------------------
 
-/// Log each of the config's non-fatal problems and return a one-line
-/// summary for a toast, e.g. `2 config problems: a; b`, or with a `lead`,
-/// `Config reloaded with 1 problem: a`. `None` if there are none.
-fn report_config_problems(cfg: &config::Config, lead: Option<&str>) -> Option<String> {
+/// Log each of the config's non-fatal problems, and return them.
+fn report_config_problems(cfg: &config::Config) -> Vec<String> {
     let problems = cfg.problems();
     for problem in &problems {
         tracing::warn!(%problem, "config problem");
     }
-    problems_summary(&problems, lead)
+    problems
 }
 
+/// One line for a toast: `2 config problems: a; b`, or with a `lead`,
+/// `Config reloaded with 1 problem: a`. `None` if there are none.
 fn problems_summary(problems: &[String], lead: Option<&str>) -> Option<String> {
     if problems.is_empty() {
         return None;

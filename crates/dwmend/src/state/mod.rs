@@ -293,6 +293,9 @@ impl WindowManager {
         if let Some(mid) = &self.focused_monitor {
             crate::ui::toast::set_default_monitor(mid.0.clone());
         }
+
+        // IPC subscribers follow the same refreshes.
+        crate::broadcast::publish(self);
     }
 
     // ---- manage / unmanage ----------------------------------------------

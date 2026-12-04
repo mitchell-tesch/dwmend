@@ -66,6 +66,36 @@ pub fn run_query(topic: &str) -> Result<()> {
     print_response(&resp)
 }
 
+/// `dwmend subscribe [EVENT...]` — print the daemon's events, one JSON
+/// object per line, until it quits. With no events named, prints them all.
+pub fn run_subscribe(events: &[String]) -> Result<()> {
+    let mut req = serde_json::json!({ "kind": "subscribe" });
+    if !events.is_empty() {
+        req["events"] = serde_json::json!(events);
+    }
+    let mut first = true;
+    let mut refused = None;
+    dwmend_platform::ipc::client_stream(&req.to_string(), |line| {
+        if std::mem::take(&mut first) {
+            let reply: serde_json::Value = serde_json::from_str(line).unwrap_or_default();
+            if reply.get("ok").and_then(|v| v.as_bool()) != Some(true) {
+                refused = Some(line.to_string());
+                return false;
+            }
+            return true;
+        }
+        use std::io::Write;
+        let mut out = std::io::stdout().lock();
+        // Stop once nothing is reading our output, e.g. `| Select -First 1`.
+        writeln!(out, "{line}").and_then(|()| out.flush()).is_ok()
+    })?;
+    if let Some(reply) = refused {
+        eprintln!("{reply}");
+        std::process::exit(1);
+    }
+    Ok(())
+}
+
 /// Pretty-print a JSON response and exit non-zero if the daemon reported
 /// `ok = false`.
 fn print_response(resp: &str) -> Result<()> {
@@ -120,6 +150,7 @@ pub fn print_help() {
             dwmend restore               Restore visibility of windows DWMend hid before a crash.\n  \
             dwmend cmd \"<action>\"       Send a command to the running daemon (e.g. \"focus left\").\n  \
             dwmend query <topic>         Print daemon state as JSON (state|monitors|workspaces|focused|ping).\n  \
+            dwmend subscribe [EVENT...]  Print events as JSON lines until DWMend quits (default: all).\n  \
             dwmend autostart enable      Register DWMend to launch on sign-in (HKCU Run key).\n  \
             dwmend autostart disable     Remove the autostart entry.\n  \
             dwmend autostart status      Show whether autostart is enabled.\n  \

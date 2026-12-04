@@ -9,32 +9,38 @@
 //!
 //! ## Protocol
 //!
-//! One newline-terminated request line per connection; one newline-terminated
-//! response line; then the server closes the pipe and accepts the next
-//! client. Both sides are UTF-8 JSON. See `dwmend::ipc` for the schema.
+//! One newline-terminated request line per connection. The reply is either
+//! one newline-terminated line, after which the server closes the pipe, or
+//! (for a subscription) a first line followed by a stream of lines until
+//! either side closes. Both sides are UTF-8 JSON. See `dwmend::ipc` for the
+//! schema.
 //!
 //! ## Threading
 //!
-//! A single dedicated server thread:
-//! 1. Calls [`CreateNamedPipeW`] (max 1 concurrent instance — we serialise).
-//! 2. Blocks on [`ConnectNamedPipe`] until a client opens the pipe.
-//! 3. Reads one line, forwards it onto the `Receiver<IpcRequest>` along
-//!    with a single-shot reply channel.
-//! 4. Waits up to 5 s for a reply from the daemon's handler thread.
-//! 5. Writes the reply + flushes + disconnects.
-//! 6. Loops back to step 1.
+//! A dedicated accept thread:
+//! 1. Calls [`CreateNamedPipeW`] for the next pipe instance (up to
+//!    [`MAX_CONNECTIONS`] at once, so subscribers don't block requests).
+//! 2. Blocks on [`ConnectNamedPipe`] until a client opens it.
+//! 3. Hands the connection to its own thread and loops back to step 1.
 //!
-//! On process exit the thread is reaped by the OS along with the pipe
-//! handle — no explicit shutdown.
+//! Each connection thread reads one line and forwards it onto the
+//! `Receiver<IpcRequest>` with a single-shot reply channel, then waits up to
+//! 5 s for the daemon's [`IpcReply`]. A line is written and the pipe closed;
+//! a stream is forwarded line by line until the daemon drops its sender or
+//! the client goes away.
+//!
+//! On process exit the threads are reaped by the OS along with the pipe
+//! handles — no explicit shutdown.
 
 use crate::Result;
 use color_eyre::eyre::eyre;
-use crossbeam_channel::{Receiver, Sender, bounded, unbounded};
+use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 use windows::Win32::Foundation::{
-    CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, GENERIC_READ, GENERIC_WRITE,
-    GetLastError, HANDLE, HLOCAL, LocalFree,
+    CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ,
+    GENERIC_WRITE, GetLastError, HANDLE, HLOCAL, LocalFree,
 };
 use windows::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
@@ -49,7 +55,7 @@ use windows::Win32::Storage::FileSystem::{
 };
 use windows::Win32::System::Pipes::{
     ConnectNamedPipe, CreateNamedPipeW, DisconnectNamedPipe, PIPE_READMODE_BYTE,
-    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, WaitNamedPipeW,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe, WaitNamedPipeW,
 };
 use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows::core::{PCWSTR, PWSTR};
@@ -58,14 +64,35 @@ use windows::core::{PCWSTR, PWSTR};
 /// breaking older CLIs that try to connect to a newer daemon (or vice versa).
 pub const PIPE_NAME: &str = r"\\.\pipe\DwmendDaemon-v1";
 
+/// Most connections served at once, subscriptions included.
+pub const MAX_CONNECTIONS: u32 = 16;
+
+/// How often an idle stream checks that its client is still connected.
+const STREAM_LIVENESS_CHECK: Duration = Duration::from_secs(2);
+
 /// One request line + a one-shot reply channel. The host (daemon) drains
 /// the receiver, builds a response, and sends it back through `reply`.
 pub struct IpcRequest {
     pub line: String,
-    pub reply: Sender<String>,
+    pub reply: Sender<IpcReply>,
+}
+
+/// The daemon's answer to one request.
+pub enum IpcReply {
+    /// A single line, after which the connection closes.
+    Line(String),
+    /// A first line, then every line received on `lines` until the daemon
+    /// drops the sender or the client disconnects.
+    Stream {
+        first: String,
+        lines: Receiver<String>,
+    },
 }
 
 static EVENT_TX: OnceLock<Sender<IpcRequest>> = OnceLock::new();
+
+/// Connections currently being served.
+static ACTIVE: AtomicUsize = AtomicUsize::new(0);
 
 // ---- public API -------------------------------------------------------------
 
@@ -88,6 +115,36 @@ pub fn start() -> Result<Receiver<IpcRequest>> {
 /// Retries briefly with `WaitNamedPipeW` if the server is busy serving a
 /// previous client, so back-to-back script calls never spuriously fail.
 pub fn client_send(request: &str) -> Result<String> {
+    let handle = client_open_and_send(request)?;
+    let response = read_line(handle).map(Option::unwrap_or_default);
+    // SAFETY: handle came from CreateFileW.
+    let _ = unsafe { CloseHandle(handle) };
+    response
+}
+
+/// Client-side helper for streaming replies: send one request line, then
+/// call `on_line` with each line the daemon writes until it closes the
+/// pipe, or `on_line` returns false. Used by `dwmend subscribe`.
+pub fn client_stream(request: &str, mut on_line: impl FnMut(&str) -> bool) -> Result<()> {
+    let handle = client_open_and_send(request)?;
+    let result = loop {
+        match read_line(handle) {
+            Ok(Some(line)) => {
+                if !on_line(&line) {
+                    break Ok(());
+                }
+            }
+            Ok(None) => break Ok(()),
+            Err(e) => break Err(e),
+        }
+    };
+    // SAFETY: handle came from CreateFileW.
+    let _ = unsafe { CloseHandle(handle) };
+    result
+}
+
+/// Open the pipe and write `request` as one line.
+fn client_open_and_send(request: &str) -> Result<HANDLE> {
     let name = wide(PIPE_NAME);
     let handle = open_client_pipe(&name)?;
 
@@ -100,15 +157,15 @@ pub fn client_send(request: &str) -> Result<String> {
     let mut written = 0u32;
     // SAFETY: handle came from CreateFileW above; payload outlives the
     // call.
-    unsafe { WriteFile(handle, Some(payload.as_bytes()), Some(&mut written), None) }
-        .map_err(|e| eyre!("WriteFile: {e}"))?;
+    if let Err(e) = unsafe { WriteFile(handle, Some(payload.as_bytes()), Some(&mut written), None) }
+    {
+        // SAFETY: handle came from CreateFileW.
+        let _ = unsafe { CloseHandle(handle) };
+        return Err(eyre!("WriteFile: {e}"));
+    }
     // SAFETY: handle valid; flush is a no-arg op.
     let _ = unsafe { FlushFileBuffers(handle) };
-
-    let response = read_line(handle);
-    // SAFETY: handle came from CreateFileW.
-    let _ = unsafe { CloseHandle(handle) };
-    response
+    Ok(handle)
 }
 
 // ---- server -----------------------------------------------------------------
@@ -271,6 +328,11 @@ fn run_server_thread() {
     };
 
     loop {
+        // With every slot taken, hold off creating the next instance:
+        // clients then wait in `WaitNamedPipeW` instead of failing.
+        while ACTIVE.load(Ordering::SeqCst) >= MAX_CONNECTIONS as usize {
+            std::thread::sleep(Duration::from_millis(50));
+        }
         let pipe = match create_pipe(sd.as_ref()) {
             Ok(h) => h,
             Err(e) => {
@@ -279,11 +341,34 @@ fn run_server_thread() {
                 continue;
             }
         };
-        if let Err(e) = handle_one_connection(pipe) {
-            tracing::debug!(error = %e, "ipc: connection ended");
+        if let Err(e) = wait_for_client(pipe) {
+            tracing::debug!(error = %e, "ipc: connection failed");
+            // SAFETY: handle was returned by CreateNamedPipeW above.
+            let _ = unsafe { CloseHandle(pipe) };
+            continue;
         }
-        // SAFETY: handle was returned by CreateNamedPipeW above.
-        let _ = unsafe { CloseHandle(pipe) };
+        ACTIVE.fetch_add(1, Ordering::SeqCst);
+        // HANDLE isn't Send; the connection thread owns it from here on.
+        let raw = pipe.0 as isize;
+        let spawned = std::thread::Builder::new()
+            .name("dwmend-ipc-conn".into())
+            .spawn(move || {
+                let pipe = HANDLE(raw as *mut _);
+                serve_connection(pipe);
+                // SAFETY: the handle came from CreateNamedPipeW and is
+                // owned by this thread.
+                let _ = unsafe { CloseHandle(pipe) };
+                ACTIVE.fetch_sub(1, Ordering::SeqCst);
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "ipc: failed to spawn a connection thread");
+            // SAFETY: the thread never started, so the handle is still ours.
+            unsafe {
+                let _ = DisconnectNamedPipe(pipe);
+                let _ = CloseHandle(pipe);
+            }
+            ACTIVE.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 }
 
@@ -307,7 +392,7 @@ fn create_pipe(sd: Option<&SecurityDescriptor>) -> std::result::Result<HANDLE, S
             PIPE_ACCESS_DUPLEX,
             // Refuse clients connecting over the network (SMB).
             PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT | PIPE_REJECT_REMOTE_CLIENTS,
-            1, // max concurrent instances — we serialise
+            MAX_CONNECTIONS,
             4096,
             4096,
             0,
@@ -322,52 +407,102 @@ fn create_pipe(sd: Option<&SecurityDescriptor>) -> std::result::Result<HANDLE, S
     Ok(h)
 }
 
-fn handle_one_connection(pipe: HANDLE) -> std::result::Result<(), String> {
+/// Block until a client opens this pipe instance.
+fn wait_for_client(pipe: HANDLE) -> std::result::Result<(), String> {
     // SAFETY: pipe is a valid server-side named pipe handle.
-    let connect_result = unsafe { ConnectNamedPipe(pipe, None) };
-    if let Err(e) = connect_result {
+    if let Err(e) = unsafe { ConnectNamedPipe(pipe, None) } {
         // ERROR_PIPE_CONNECTED is benign — it means the client got in
-        // between CreateNamedPipeW and ConnectNamedPipe. We can proceed
-        // to read.
+        // between CreateNamedPipeW and ConnectNamedPipe.
         // SAFETY: GetLastError has no preconditions.
-        let last = unsafe { GetLastError() };
-        if last != ERROR_PIPE_CONNECTED {
+        if unsafe { GetLastError() } != ERROR_PIPE_CONNECTED {
             return Err(format!("ConnectNamedPipe: {e}"));
         }
     }
+    Ok(())
+}
 
+/// Read one request, pass it to the daemon and write back its reply.
+fn serve_connection(pipe: HANDLE) {
     let line = match read_line(pipe) {
-        Ok(s) => s,
+        Ok(Some(line)) => line,
+        Ok(None) => String::new(),
         Err(e) => {
+            tracing::debug!(error = %e, "ipc: reading the request failed");
             // SAFETY: pipe is a valid server-side handle.
             let _ = unsafe { DisconnectNamedPipe(pipe) };
-            return Err(format!("read_line: {e}"));
+            return;
         }
     };
 
-    let (reply_tx, reply_rx) = bounded::<String>(1);
+    let (reply_tx, reply_rx) = bounded::<IpcReply>(1);
     if let Some(tx) = EVENT_TX.get() {
-        // try_send so a clogged channel cannot stall the server thread;
-        // the client will just see the "timeout" response below.
+        // try_send so a clogged channel cannot stall this thread; the
+        // client will just see the "timeout" response below.
         let _ = tx.try_send(IpcRequest {
             line,
             reply: reply_tx,
         });
     }
 
-    let response = match reply_rx.recv_timeout(Duration::from_secs(5)) {
-        Ok(r) => r,
-        Err(_) => r#"{"ok":false,"error":"timeout"}"#.to_string(),
-    };
+    match reply_rx.recv_timeout(Duration::from_secs(5)) {
+        Ok(IpcReply::Line(line)) => {
+            write_line(pipe, &line);
+            // Make sure the client has the reply before disconnecting,
+            // which discards anything unread.
+            // SAFETY: pipe is a valid server-side handle.
+            let _ = unsafe { FlushFileBuffers(pipe) };
+        }
+        Ok(IpcReply::Stream { first, lines }) => {
+            if write_line(pipe, &first) {
+                forward_stream(pipe, &lines);
+            }
+            // No flush or disconnect: either would discard or block on
+            // events the client hasn't read yet. Closing the handle (in the
+            // caller) lets it read them, then see the end of the stream.
+            return;
+        }
+        Err(_) => {
+            write_line(pipe, r#"{"ok":false,"error":"timeout"}"#);
+            // SAFETY: pipe is a valid server-side handle.
+            let _ = unsafe { FlushFileBuffers(pipe) };
+        }
+    }
+    // SAFETY: pipe is a valid server-side handle.
+    let _ = unsafe { DisconnectNamedPipe(pipe) };
+}
 
-    let mut payload = response;
+/// Write each line from `lines` until the daemon drops the sender or the
+/// client goes away. Idle streams check on the client every
+/// [`STREAM_LIVENESS_CHECK`], so a closed client frees its slot even when
+/// nothing is happening.
+fn forward_stream(pipe: HANDLE, lines: &Receiver<String>) {
+    loop {
+        match lines.recv_timeout(STREAM_LIVENESS_CHECK) {
+            Ok(line) => {
+                if !write_line(pipe, &line) {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => {
+                // SAFETY: pipe is a valid server-side handle; a zero-size
+                // peek only reports whether the client end is still open.
+                if unsafe { PeekNamedPipe(pipe, None, 0, None, None, None) }.is_err() {
+                    return;
+                }
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
+    }
+}
+
+/// Write `line` and a newline. False if the client has gone.
+fn write_line(pipe: HANDLE, line: &str) -> bool {
+    let mut payload = String::with_capacity(line.len() + 1);
+    payload.push_str(line);
     payload.push('\n');
     let mut written = 0u32;
-    // SAFETY: pipe is a valid server-side handle; payload outlives the call.
-    let _ = unsafe { WriteFile(pipe, Some(payload.as_bytes()), Some(&mut written), None) };
-    let _ = unsafe { FlushFileBuffers(pipe) };
-    let _ = unsafe { DisconnectNamedPipe(pipe) };
-    Ok(())
+    // SAFETY: pipe is a valid handle; payload outlives the call.
+    unsafe { WriteFile(pipe, Some(payload.as_bytes()), Some(&mut written), None) }.is_ok()
 }
 
 // ---- client -----------------------------------------------------------------
@@ -409,9 +544,12 @@ fn open_client_pipe(name: &[u16]) -> Result<HANDLE> {
 
 // ---- shared -----------------------------------------------------------------
 
-fn read_line(h: HANDLE) -> Result<String> {
+/// Read one line, without its line ending. `None` at the end of the stream
+/// when nothing more was read.
+fn read_line(h: HANDLE) -> Result<Option<String>> {
     let mut out = Vec::with_capacity(256);
     let mut buf = [0u8; 1];
+    let mut got_any = false;
     loop {
         let mut got = 0u32;
         // SAFETY: buf is a valid mutable byte slice; got is a valid
@@ -422,6 +560,7 @@ fn read_line(h: HANDLE) -> Result<String> {
                 if got == 0 {
                     break;
                 }
+                got_any = true;
                 if buf[0] == b'\n' {
                     break;
                 }
@@ -436,14 +575,20 @@ fn read_line(h: HANDLE) -> Result<String> {
             Err(e) => {
                 // SAFETY: GetLastError has no preconditions.
                 let last = unsafe { GetLastError() };
-                if last == ERROR_BROKEN_PIPE {
+                // The other end closed (109) or disconnected (233) the pipe.
+                if last == ERROR_BROKEN_PIPE || last == ERROR_PIPE_NOT_CONNECTED {
                     break;
                 }
                 return Err(eyre!("ReadFile: {e}"));
             }
         }
     }
-    String::from_utf8(out).map_err(|e| eyre!("non-UTF8 input: {e}"))
+    if !got_any {
+        return Ok(None);
+    }
+    String::from_utf8(out)
+        .map(Some)
+        .map_err(|e| eyre!("non-UTF8 input: {e}"))
 }
 
 fn wide(s: &str) -> Vec<u16> {

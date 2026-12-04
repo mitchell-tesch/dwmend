@@ -26,7 +26,7 @@ A lightweight (and opinionated) tiling window manager for Windows 11, inspired b
 - **Window peek** — `Alt+E` opens a sticky-mode picker overlaying live DWM thumbnails of every window on the focused workspace. Cycle with your normal `Alt+H/L` focus keys (the daemon intercepts them while peek is up); `Alt+Enter` commits, `Alt+E` again dismisses. Configurable under `[peek]`.
 - **Notification toasts** — transient pop-ups for config reloads, keybinding failures, pause toggles, and layout mode flips. Click-through, never steal focus. Configurable under `[notifications]`. Scripts can fire their own via `dwmend cmd "notify info 'Build complete'"`.
 - **TOML config + hot reload** — gaps, colours, rules, **keybindings**, bar theme/segments/height (and turning the bar on or off), **notification colours/TTL**, **peek theme** all update on save. If the config has an error when DWMend starts, it runs on the built-in defaults and shows the error; saving a fixed config applies it. Mistakes DWMend can work around, such as misspelt keys, bindings that don't parse or bad colours, are shown in a warning toast and the log whenever the config loads.
-- **IPC** — named-pipe server at `\\.\pipe\DwmendDaemon-v1`. Use `dwmendc cmd "focus left"` from PowerShell, or `dwmend cmd "focus left"` from AutoHotKey / StreamDeck (no console window flashes up), to drive the daemon; `dwmendc query state` introspects it.
+- **IPC** — named-pipe server at `\\.\pipe\DwmendDaemon-v1`. Use `dwmendc cmd "focus left"` from PowerShell, or `dwmend cmd "focus left"` from AutoHotKey / StreamDeck (no console window flashes up), to drive the daemon; `dwmendc query state` introspects it. Commands report whether they worked, and `dwmendc subscribe` streams focus, workspace and window events for scripts and third-party bars (see [IPC](#ipc)).
 - **Crash recovery** — if the daemon crashes or is force-killed, starting it again makes the windows it had hidden visible again; `dwmendc restore` does the same on demand.
 
 ## Install
@@ -102,12 +102,17 @@ cargo wix -p dwmend --no-build --output target\wix\dwmend.msi
 .\target\release\dwmendc.exe autostart status
 .\target\release\dwmendc.exe autostart disable
 
-# Drive the running daemon over IPC
+# Drive the running daemon over IPC. `cmd` waits for the command to run and
+# exits 1 if it failed (e.g. "workspace 42" when there are 10).
 .\target\release\dwmendc.exe cmd "focus left"
 .\target\release\dwmendc.exe cmd "workspace 3"
 .\target\release\dwmendc.exe cmd "notify info 'Build complete'"
 .\target\release\dwmendc.exe query state
 .\target\release\dwmendc.exe query focused
+
+# Print events as JSON lines until DWMend quits (all events, or just those named)
+.\target\release\dwmendc.exe subscribe
+.\target\release\dwmendc.exe subscribe focus_changed workspace_changed
 
 # Check a config for mistakes before (or after) saving it; exits 1 on problems:
 # syntax errors, unknown (misspelt) keys, rules and keybindings that don't
@@ -168,6 +173,37 @@ reload, and logs it. That binding does nothing until the other app lets go
 of it or you pick a different combo.
 
 > **Existing configs**: DWMend only writes the default config on first run. New options (the `[bar]` section, `[notifications]`, `[peek]`, `general.layout`, `general.on_hidden_window_activated`, `general.mod`, the `workspace = N` and `manage` rule actions) won't be present in your existing `%APPDATA%\dwmend\config.toml` — add them manually. The defaults match the previous hard-coded values, so omitting them keeps the old behaviour. New default keybindings need no edits, since your table is layered over the defaults. Keybinding edits ARE picked up by `Alt+Shift+R` (the listener thread is torn down and respawned with the new table).
+
+## IPC
+
+`dwmendc cmd`, `query` and `subscribe` talk to the daemon over the named pipe `\\.\pipe\DwmendDaemon-v1`, which other programs can use directly. Each connection sends one JSON request on one line, and gets JSON lines back:
+
+| Request | Reply |
+|---|---|
+| `{"kind":"cmd","action":"workspace 3"}` | Sent once the command has run. `{"ok":true}` if it ran, otherwise `{"ok":false,"error":"..."}`: for example `"workspace 42 does not exist"`, or `"DWMend is paused"` for commands that pause blocks. `reload_config` replies `{"ok":true,"warnings":[...]}` when the config loaded with problems. Actions use the `[keybindings]` grammar. |
+| `{"kind":"query","topic":"state"}` | `{"ok":true,"data":...}`. Topics: `state`, `monitors`, `workspaces`, `focused`, `ping`. |
+| `{"kind":"subscribe"}`, optionally with `"events":["focus_changed",...]` | `{"ok":true}`, then one event per line until either side closes the pipe. |
+
+Events are flat JSON objects tagged by `"event"`:
+
+```json
+{"event":"focus_changed","hwnd":132456,"title":"README.md - Code","exe":"Code.exe","workspace":1,"monitor_id":"..."}
+{"event":"title_changed","hwnd":132456,"title":"..."}
+{"event":"workspace_changed","monitor_id":"...","workspace":3,"previous":1}
+{"event":"window_managed","hwnd":132456,"title":"...","class":"...","exe":"...","workspace":1,"mode":"tiled"}
+{"event":"window_unmanaged","hwnd":132456}
+{"event":"window_moved","hwnd":132456,"workspace":3,"previous":1}
+{"event":"pause_changed","paused":true}
+{"event":"monitors_changed","monitors":[...]}
+{"event":"config_reloaded","warnings":[...]}
+```
+
+- **`focus_changed`** fires when the focused window, workspace or monitor changes. Its window fields are `null` when the focused workspace is empty.
+- **`title_changed`** is for the focused window only.
+- **`monitors_changed`** carries the same objects as `query monitors`.
+- **Coalescing:** events describe the net change since the last update, so a quick burst of changes may arrive as one event.
+- **Slow subscribers:** one that stops reading is disconnected once 256 events are waiting. Resubscribe, and use `query state` to catch up.
+- **Connections:** up to 16 can be open at once.
 
 ## Privacy
 
