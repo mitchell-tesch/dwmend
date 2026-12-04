@@ -73,9 +73,9 @@ const NONE: NodeIdx = u32::MAX;
 ///   alternative offered by every other BSP tiler.
 ///
 /// Both modes share the same insertion mechanics — only the `axis`
-/// decision differs — so users can flip per-workspace at runtime
-/// without a tree rebuild. The new policy applies to subsequent inserts
-/// only; existing splits keep their axes.
+/// decision differs. [`BspTree::set_layout_mode`] changes the policy for
+/// subsequent inserts only; [`BspTree::relayout`] also re-arranges the
+/// existing tiles.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum LayoutMode {
     #[default]
@@ -144,10 +144,8 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
         self.mode
     }
 
-    /// Replace the layout mode. Affects future inserts only; existing
-    /// splits retain their axes so toggling never reflows the workspace
-    /// (matching i3's `layout` semantics: it's a "what comes next?"
-    /// switch, not a destructive remap).
+    /// Replace the layout mode for future inserts; existing splits keep
+    /// their axes. See [`Self::relayout`] to re-arrange them too.
     pub fn set_layout_mode(&mut self, mode: LayoutMode) {
         self.mode = mode;
     }
@@ -980,6 +978,140 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
         *ratio = (*ratio + sign * delta_ratio).clamp(0.1, 0.9);
     }
 
+    /// Flip the axis of the split holding `t`'s tile, so it and its sibling
+    /// go from side by side to one above the other, or back. Returns
+    /// `false` for a lone tile.
+    pub fn toggle_split(&mut self, t: T) -> bool {
+        let Some(&idx) = self.index_of.get(&t) else {
+            return false;
+        };
+        let parent = self.nodes[idx as usize].parent;
+        if parent == NONE {
+            return false;
+        }
+        match &mut self.nodes[parent as usize].kind {
+            NodeKind::Split { axis, .. } => {
+                *axis = axis.flip();
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Give every tile the same area: each split's ratio follows how many
+    /// tiles (a stack counts as one) are on each side of it.
+    pub fn balance(&mut self) {
+        if self.root != NONE {
+            self.balance_node(self.root);
+        }
+    }
+
+    /// Balance the subtree at `idx`; returns how many tiles it holds.
+    fn balance_node(&mut self, idx: NodeIdx) -> usize {
+        let NodeKind::Split { left, right, .. } = self.nodes[idx as usize].kind else {
+            return 1;
+        };
+        let l = self.balance_node(left);
+        let r = self.balance_node(right);
+        if let NodeKind::Split { ratio, .. } = &mut self.nodes[idx as usize].kind {
+            *ratio = l as f32 / (l + r) as f32;
+        }
+        l + r
+    }
+
+    /// Switch to `mode` and re-arrange the existing tiles as if they'd been
+    /// opened in it: every split's axis is chosen again, top down, the way
+    /// [`Self::insert`] would. The tree's shape, stacks and ratios stay.
+    pub fn relayout(&mut self, mode: LayoutMode, work_area: Rect) {
+        self.mode = mode;
+        if self.root != NONE {
+            self.relayout_node(self.root, work_area, None);
+        }
+    }
+
+    fn relayout_node(&mut self, idx: NodeIdx, area: Rect, parent_axis: Option<Axis>) {
+        let NodeKind::Split {
+            ratio, left, right, ..
+        } = self.nodes[idx as usize].kind
+        else {
+            return;
+        };
+        let by_aspect = if area.w >= area.h {
+            Axis::Vertical
+        } else {
+            Axis::Horizontal
+        };
+        let new_axis = match self.mode {
+            LayoutMode::Dwindle => by_aspect,
+            LayoutMode::Spiral => parent_axis.map_or(by_aspect, Axis::flip),
+        };
+        if let NodeKind::Split { axis, .. } = &mut self.nodes[idx as usize].kind {
+            *axis = new_axis;
+        }
+        let (l, r) = match new_axis {
+            Axis::Vertical => area.split_vertical(ratio),
+            Axis::Horizontal => area.split_horizontal(ratio),
+        };
+        self.relayout_node(left, l, Some(new_axis));
+        self.relayout_node(right, r, Some(new_axis));
+    }
+
+    /// Move the split along `t`'s `edge` so that edge of its tile (as
+    /// [`Self::compute`] places it with `gap`) ends up at `coord`, e.g.
+    /// after the user dragged the window's right edge to x = `coord`.
+    /// Returns `false` if that edge is on the work area's border.
+    pub fn drag_edge(
+        &mut self,
+        t: T,
+        edge: Direction,
+        coord: i32,
+        work_area: Rect,
+        gap: i32,
+    ) -> bool {
+        let Some(&leaf) = self.index_of.get(&t) else {
+            return false;
+        };
+        let want_axis = Axis::from_direction(edge);
+        // The tile's right or bottom edge is the split it's the first
+        // child of; its left or top edge the split it's the second child of.
+        let want_first = matches!(edge, Direction::Right | Direction::Down);
+        let mut cur = leaf;
+        let split = loop {
+            let parent = self.nodes[cur as usize].parent;
+            if parent == NONE {
+                return false;
+            }
+            if let NodeKind::Split { axis, left, .. } = self.nodes[parent as usize].kind
+                && axis == want_axis
+                && (left == cur) == want_first
+            {
+                break parent;
+            }
+            cur = parent;
+        };
+        // Undo the gap: a first child's tile stops `trail` short of the
+        // split, a second child's starts `lead` past it.
+        let half = GapHalves::of(gap);
+        let boundary = if want_first {
+            coord + half.trail
+        } else {
+            coord - half.lead
+        };
+        let area = work_area.inset_each(half.trail, half.trail, half.lead, half.lead);
+        let rect = work_area_in_subtree(self, split, area);
+        let (start, len) = match want_axis {
+            Axis::Vertical => (rect.x, rect.w),
+            Axis::Horizontal => (rect.y, rect.h),
+        };
+        if len <= 0 {
+            return false;
+        }
+        if let NodeKind::Split { ratio, .. } = &mut self.nodes[split as usize].kind {
+            *ratio = ((boundary - start) as f32 / len as f32).clamp(0.1, 0.9);
+        }
+        true
+    }
+
     /// Compute every leaf's screen-space rect within `work_area`: tiles are
     /// `gap` pixels apart, and `gap` pixels in from every edge of
     /// `work_area`. The work area is inset by half the gap and each leaf by
@@ -1180,6 +1312,81 @@ mod tests {
 
     fn fhd() -> Rect {
         Rect::new(0, 0, 1920, 1080)
+    }
+
+    fn rect_of(t: &BspTree<u32>, area: Rect, gap: i32, id: u32) -> Rect {
+        t.compute(area, gap)
+            .into_iter()
+            .find(|(w, _)| *w == id)
+            .unwrap()
+            .1
+    }
+
+    #[test]
+    fn relayout_rearranges_existing_tiles_and_keeps_sizes() {
+        // On an ultrawide, dwindle keeps splitting side by side while the
+        // halves stay wide: three columns. Spiral alternates: 2 above 3.
+        let wide = Rect::new(0, 0, 3440, 1440);
+        let mut t = BspTree::<u32>::new();
+        for i in 1..=3 {
+            t.insert(i, wide);
+        }
+        t.resize(1, Direction::Left, 344, wide);
+        let r1 = rect_of(&t, wide, 0, 1);
+        assert_eq!(rect_of(&t, wide, 0, 3).y, 0, "three columns");
+
+        t.relayout(LayoutMode::Spiral, wide);
+        assert_eq!(t.layout_mode(), LayoutMode::Spiral);
+        let (r2, r3) = (rect_of(&t, wide, 0, 2), rect_of(&t, wide, 0, 3));
+        assert_eq!(r2.x, r3.x, "2 and 3 share a column");
+        assert_eq!(r3.y, r2.bottom());
+        assert_eq!(rect_of(&t, wide, 0, 1), r1, "the resized split stays");
+
+        t.relayout(LayoutMode::Dwindle, wide);
+        assert_eq!(rect_of(&t, wide, 0, 3).y, 0, "back to three columns");
+    }
+
+    #[test]
+    fn toggle_split_flips_the_focused_tiles_split() {
+        let mut t = BspTree::<u32>::new();
+        t.insert(1, fhd());
+        assert!(!t.toggle_split(1), "a lone tile has no split");
+        t.insert(2, fhd());
+        assert!(t.toggle_split(2));
+        let (r1, r2) = (rect_of(&t, fhd(), 0, 1), rect_of(&t, fhd(), 0, 2));
+        assert_eq!((r1.x, r2.x), (0, 0));
+        assert_eq!(r2.y, r1.bottom());
+    }
+
+    #[test]
+    fn balance_gives_every_tile_the_same_area() {
+        // 1 on the left; 2 above 3 on the right.
+        let mut t = BspTree::<u32>::new();
+        for i in 1..=3 {
+            t.insert(i, fhd());
+        }
+        t.balance();
+        for id in 1..=3 {
+            assert_eq!(rect_of(&t, fhd(), 0, id).area(), 1920 * 1080 / 3);
+        }
+    }
+
+    #[test]
+    fn dragging_an_edge_moves_the_split_beside_it() {
+        let mut t = BspTree::<u32>::new();
+        t.insert(1, fhd());
+        t.insert(2, fhd());
+        assert!(t.drag_edge(1, Direction::Right, 1200, fhd(), 8));
+        assert_eq!(rect_of(&t, fhd(), 8, 1).right(), 1200);
+        assert_eq!(rect_of(&t, fhd(), 8, 2).left(), 1208);
+        assert!(t.drag_edge(2, Direction::Left, 700, fhd(), 8));
+        assert_eq!(rect_of(&t, fhd(), 8, 2).left(), 700);
+        // The outer edges have no split to move.
+        assert!(!t.drag_edge(1, Direction::Left, 100, fhd(), 8));
+        assert!(!t.drag_edge(1, Direction::Down, 900, fhd(), 8));
+        // Too far is clamped, so neither tile disappears.
+        assert!(t.drag_edge(1, Direction::Right, 1910, fhd(), 8));
+        assert!(rect_of(&t, fhd(), 8, 2).w > 100);
     }
 
     #[test]

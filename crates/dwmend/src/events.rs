@@ -130,20 +130,16 @@ pub fn handle(wm: &mut WindowManager, rules: &[Rule], event: WinEvent) -> bool {
         }
         WinEvent::MoveSizeEnd(h) => {
             let id = WindowId(h);
-            let Some((mode, ws_id)) = wm.windows.get(&id).map(|mw| (mw.mode, mw.workspace)) else {
+            let Some(mode) = wm.windows.get(&id).map(|mw| mw.mode) else {
                 return false;
             };
             let bar_changed = if mode == WindowMode::Floating {
                 // Keep the floating window where the user dropped it.
                 wm.floating_window_moved(id).unwrap_or(false)
             } else {
-                // A tiled window snaps back to its assigned rect (the BSP
-                // tree still owns the layout). Retile doesn't change which
-                // workspace/window is focused, so no bar republish is needed.
-                if wm.workspaces.get(&ws_id).is_some_and(|ws| ws.is_visible()) {
-                    let _ = wm.retile_workspace(ws_id);
-                }
-                false
+                // Swap with the tile it was dropped on, move a split, or
+                // snap back into its tile.
+                wm.tiled_window_dropped(id).unwrap_or(false)
             };
             wm.refresh_focus_border();
             bar_changed

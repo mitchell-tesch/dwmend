@@ -25,7 +25,7 @@ impl WindowManager {
     }
 
     /// The inner gap in physical pixels on `ws_id`'s monitor.
-    fn inner_gap(&self, ws_id: WorkspaceId) -> i32 {
+    pub(super) fn inner_gap(&self, ws_id: WorkspaceId) -> i32 {
         let dpi = self
             .monitor_of_workspace(ws_id)
             .and_then(|mid| self.monitors.get(&mid))
@@ -187,12 +187,19 @@ impl WindowManager {
 
     /// Apply `mode` to every workspace's BSP tree. Used at startup and on
     /// config reload so the configured layout takes effect everywhere.
-    /// Runtime per-workspace toggles via [`Self::toggle_layout_mode`]
-    /// will be reset by the next reload — same semantics i3 / Hyprland
-    /// expose for their layout flags.
+    /// A workspace already in `mode` is left alone (so a reload doesn't undo
+    /// `toggle_split`); others are re-arranged in it. Runtime toggles via
+    /// [`Self::toggle_layout_mode`] are reset by the next reload — same
+    /// semantics i3 / Hyprland expose for their layout flags.
     pub fn apply_layout_mode_all(&mut self, mode: dwmend_layout::bsp::LayoutMode) {
-        for ws in self.workspaces.values_mut() {
-            ws.tree.set_layout_mode(mode);
+        let ids: Vec<WorkspaceId> = self.workspaces.keys().copied().collect();
+        for ws_id in ids {
+            let area = self.layout_area_for(ws_id);
+            if let Some(ws) = self.workspaces.get_mut(&ws_id)
+                && ws.tree.layout_mode() != mode
+            {
+                ws.tree.relayout(mode, area);
+            }
         }
     }
 

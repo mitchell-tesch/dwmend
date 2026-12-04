@@ -2,12 +2,12 @@
 //! monocle and stack toggles, float toggle, and close.
 
 use super::{FALLBACK_FLOAT_RECT, WindowManager};
-use crate::ids::WindowId;
+use crate::ids::{WindowId, WorkspaceId};
 use crate::window::WindowMode;
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use dwmend_layout::bsp::LayoutMode;
-use dwmend_platform::Direction;
+use dwmend_platform::{Direction, Rect};
 
 impl WindowManager {
     pub fn focus_direction(&mut self, dir: Direction) -> Result<()> {
@@ -201,25 +201,20 @@ impl WindowManager {
         self.retile_workspace(ws_id)
     }
 
-    /// Cycle the focused workspace's BSP layout mode (Dwindle ↔ Spiral).
-    ///
-    /// Layout mode controls how `BspTree::insert` chooses a split axis;
-    /// flipping it leaves existing splits untouched and only affects
-    /// future inserts. No retile is required because no rect changed,
-    /// but we publish a debug log so users can confirm the toggle fired.
+    /// Cycle the focused workspace's BSP layout mode (Dwindle ↔ Spiral),
+    /// re-arranging its existing tiles as if they'd been opened in it.
     pub fn toggle_layout_mode(&mut self) -> Result<()> {
         let ws_id = self
             .focused_workspace_id()
             .ok_or_else(|| eyre!("no focused workspace"))?;
+        let area = self.layout_area_for(ws_id);
         if let Some(ws) = self.workspaces.get_mut(&ws_id) {
             let new_mode = match ws.tree.layout_mode() {
                 LayoutMode::Dwindle => LayoutMode::Spiral,
                 LayoutMode::Spiral => LayoutMode::Dwindle,
             };
-            ws.tree.set_layout_mode(new_mode);
-            tracing::info!(workspace = ws_id.0, mode = ?new_mode, "layout mode toggled"); // Surface the change as a quick toast so the user gets
-            // feedback even when the action is invisible (no existing
-            // tile reflows) until the next insert.
+            ws.tree.relayout(new_mode, area);
+            tracing::info!(workspace = ws_id.0, mode = ?new_mode, "layout mode toggled");
             crate::ui::toast::show(
                 crate::ui::toast::ToastLevel::Info,
                 format!(
@@ -232,7 +227,36 @@ impl WindowManager {
                 ),
             );
         }
+        self.retile_workspace(ws_id)
+    }
+
+    /// Flip the split holding the focused tile (side by side ↔ stacked).
+    pub fn toggle_split(&mut self) -> Result<()> {
+        let ws_id = self
+            .focused_workspace_id()
+            .ok_or_else(|| eyre!("no focused workspace"))?;
+        let Some(focused) = self.focused_window else {
+            return Ok(());
+        };
+        let flipped = self
+            .workspaces
+            .get_mut(&ws_id)
+            .is_some_and(|ws| ws.tree.toggle_split(focused));
+        if flipped {
+            self.retile_workspace(ws_id)?;
+        }
         Ok(())
+    }
+
+    /// Give every tile on the focused workspace the same area.
+    pub fn balance(&mut self) -> Result<()> {
+        let ws_id = self
+            .focused_workspace_id()
+            .ok_or_else(|| eyre!("no focused workspace"))?;
+        if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+            ws.tree.balance();
+        }
+        self.retile_workspace(ws_id)
     }
 
     /// Toggle stack mode on the focused tile. Smart by design: when the
@@ -443,6 +467,95 @@ impl WindowManager {
         }
     }
 
+    /// The user let go of a tiled window after dragging or resizing it with
+    /// the mouse (or a snap). A move drops it on the tile under the pointer:
+    /// the two swap, or on another monitor it joins that workspace there. A
+    /// drag of an edge or corner moves the split(s) on that side. A window
+    /// left maximised stays so until the layout next changes. Anything else
+    /// snaps back. Returns whether the bar may need repainting.
+    pub fn tiled_window_dropped(&mut self, id: WindowId) -> Result<bool> {
+        let Some(ws_id) = self.workspace_of_window(id) else {
+            return Ok(false);
+        };
+        let Some(work_area) = self.workspace_work_area(ws_id) else {
+            return Ok(false); // not on screen
+        };
+        let win = dwmend_platform::window::Window(id.0);
+        if win.is_maximized() {
+            return Ok(false);
+        }
+        let gap = self.inner_gap(ws_id);
+        let tile = self.workspaces.get(&ws_id).and_then(|ws| {
+            (!ws.monocle)
+                .then(|| ws.tree.compute(work_area, gap))
+                .and_then(|tiles| tiles.into_iter().find(|(w, _)| *w == id))
+                .map(|(_, r)| r)
+        });
+        let (Some(tile), Ok(now)) = (tile, win.visual_rect()) else {
+            self.retile_workspace(ws_id)?;
+            return Ok(false);
+        };
+        match classify_drag(tile, now) {
+            Drag::Moved => {
+                if let Some((x, y)) = dwmend_platform::window::cursor_pos() {
+                    return self.drop_tile_at(id, ws_id, x, y);
+                }
+            }
+            Drag::Edges(edges) => {
+                if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+                    for (edge, coord) in edges {
+                        ws.tree.drag_edge(id, edge, coord, work_area, gap);
+                    }
+                }
+            }
+            Drag::Other => {}
+        }
+        self.retile_workspace(ws_id)?;
+        Ok(false)
+    }
+
+    /// Drop tiled window `id` (from `src`) at screen point (`x`, `y`).
+    fn drop_tile_at(&mut self, id: WindowId, src: WorkspaceId, x: i32, y: i32) -> Result<bool> {
+        let Some(dest) = self
+            .monitor_at_point(x, y)
+            .and_then(|mid| self.monitors.get(&mid))
+            .map(|m| m.current_workspace)
+        else {
+            self.retile_workspace(src)?;
+            return Ok(false);
+        };
+        let under = self.tile_at(dest, x, y).filter(|w| *w != id);
+        if dest == src {
+            if let Some(other) = under
+                && let Some(ws) = self.workspaces.get_mut(&src)
+            {
+                ws.tree.swap(id, other);
+            }
+            self.retile_workspace(src)?;
+            return Ok(false);
+        }
+        // Another monitor: split the tile it was dropped on.
+        if let Some(other) = under
+            && let Some(ws) = self.workspaces.get_mut(&dest)
+        {
+            ws.tree.focus(other);
+        }
+        self.transfer_window(id, dest)?;
+        self.focus_window(id);
+        Ok(true)
+    }
+
+    /// The tile of `ws_id` (on screen, not in monocle) under a point.
+    fn tile_at(&self, ws_id: WorkspaceId, x: i32, y: i32) -> Option<WindowId> {
+        let ws = self.workspaces.get(&ws_id).filter(|ws| !ws.monocle)?;
+        let area = self.workspace_work_area(ws_id)?;
+        ws.tree
+            .compute(area, self.inner_gap(ws_id))
+            .into_iter()
+            .find(|(_, r)| r.contains(x, y))
+            .map(|(w, _)| w)
+    }
+
     /// Re-read the on-screen rect of every visible floating window. Called
     /// on resume, so windows the user moved by hand while paused stay put.
     pub fn refresh_floating_rects(&mut self) {
@@ -551,5 +664,94 @@ impl WindowManager {
             );
         }
         Ok(())
+    }
+}
+
+/// What the user did to a tiled window, judged by where its visible frame
+/// ended up compared with its tile.
+#[derive(Debug, PartialEq, Eq)]
+enum Drag {
+    /// Same size, somewhere else: a drag by the title bar.
+    Moved,
+    /// Dragged edges, at most one per axis (a side or a corner), with where
+    /// each ended up.
+    Edges(Vec<(Direction, i32)>),
+    /// Unchanged, or reshaped some other way, e.g. snapped to half the
+    /// screen.
+    Other,
+}
+
+/// Slack for rounding and DPI scaling when comparing a frame to its tile.
+const DRAG_SLACK: i32 = 4;
+
+fn classify_drag(tile: Rect, now: Rect) -> Drag {
+    let moved = |a: i32, b: i32| (a - b).abs() > DRAG_SLACK;
+    if !moved(tile.w, now.w) && !moved(tile.h, now.h) {
+        return if moved(tile.x, now.x) || moved(tile.y, now.y) {
+            Drag::Moved
+        } else {
+            Drag::Other
+        };
+    }
+    let left = moved(tile.left(), now.left());
+    let right = moved(tile.right(), now.right());
+    let top = moved(tile.top(), now.top());
+    let bottom = moved(tile.bottom(), now.bottom());
+    if (left && right) || (top && bottom) {
+        return Drag::Other;
+    }
+    let edges = [
+        (left, Direction::Left, now.left()),
+        (right, Direction::Right, now.right()),
+        (top, Direction::Up, now.top()),
+        (bottom, Direction::Down, now.bottom()),
+    ];
+    Drag::Edges(
+        edges
+            .into_iter()
+            .filter(|(dragged, ..)| *dragged)
+            .map(|(_, edge, coord)| (edge, coord))
+            .collect(),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TILE: Rect = Rect::new(8, 36, 948, 1036);
+
+    #[test]
+    fn a_title_bar_drag_is_a_move() {
+        assert_eq!(
+            classify_drag(TILE, Rect::new(900, 300, 948, 1036)),
+            Drag::Moved
+        );
+        // Within the slack, it's where it was.
+        assert_eq!(
+            classify_drag(TILE, Rect::new(10, 34, 947, 1037)),
+            Drag::Other
+        );
+    }
+
+    #[test]
+    fn an_edge_or_corner_drag_reports_the_dragged_edges() {
+        let right = Rect::from_ltrb(TILE.left(), TILE.top(), 1200, TILE.bottom());
+        assert_eq!(
+            classify_drag(TILE, right),
+            Drag::Edges(vec![(Direction::Right, 1200)])
+        );
+        let top_left = Rect::from_ltrb(300, 400, TILE.right(), TILE.bottom());
+        assert_eq!(
+            classify_drag(TILE, top_left),
+            Drag::Edges(vec![(Direction::Left, 300), (Direction::Up, 400)])
+        );
+    }
+
+    #[test]
+    fn a_snap_that_moves_opposite_edges_is_neither() {
+        // Win+Right: the window moves to the other half at another size.
+        let snapped = Rect::new(1928, 0, 1912, 1080);
+        assert_eq!(classify_drag(TILE, snapped), Drag::Other);
     }
 }

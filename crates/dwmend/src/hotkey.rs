@@ -369,6 +369,8 @@ pub fn parse_action(s: &str) -> Result<Command> {
         "toggle_fullscreen" => Ok(Command::ToggleFullscreen),
         "toggle_stack" => Ok(Command::ToggleStack),
         "toggle_layout" => Ok(Command::ToggleLayoutMode),
+        "toggle_split" => Ok(Command::ToggleSplit),
+        "balance" => Ok(Command::Balance),
         "stack_swallow" => {
             let dir = parse_dir(parts.next())?;
             Ok(Command::StackSwallow(dir))

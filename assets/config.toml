@@ -38,7 +38,8 @@ bar_enabled = true
 # Initial BSP layout mode applied to every workspace at startup:
 #   "dwindle" -> aspect-ratio driven splits (default; like i3 / Hyprland)
 #   "spiral"  -> alternating axis splits (canonical BSP spiral)
-# Use the `toggle_layout` action below to flip a single workspace at runtime.
+# Use the `toggle_layout` action below to flip a single workspace at runtime;
+# a reload re-arranges any workspace not already in this layout.
 layout = "dwindle"
 # What to do when an app brings forward a window that lives on a hidden
 # workspace (e.g. clicking a link opens your browser on another workspace,
@@ -185,7 +186,15 @@ highlight     = ""
 #                              if the sibling is a Leaf or Stack; falls back
 #                              to a 1-member stack when the sibling is a
 #                              subtree or there is no sibling)
-#   toggle_layout            (Dwindle <-> Spiral on the focused workspace)
+#   toggle_layout            (Dwindle <-> Spiral on the focused workspace,
+#                              re-arranging its tiles; sizes are kept)
+#   toggle_split             (flip the split holding the focused tile: side
+#                              by side <-> one above the other)
+#   balance                  (give every tile on the focused workspace the
+#                              same area)
+#                            These three ship unbound; e.g.
+#                            "$mod+SHIFT+T" = "toggle_layout",
+#                            "$mod+S" = "toggle_split", "$mod+=" = "balance".
 #   stack_swallow <left|right|up|down>
 #                            (pull the neighbour in <dir> into the focused tile's
 #                              stack; useful when toggle_stack chose the wrong

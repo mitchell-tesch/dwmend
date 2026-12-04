@@ -367,6 +367,15 @@ pub fn foreground() -> Option<Window> {
     }
 }
 
+/// The mouse pointer's position in physical screen pixels.
+pub fn cursor_pos() -> Option<(i32, i32)> {
+    let mut pt = windows::Win32::Foundation::POINT::default();
+    // SAFETY: `pt` is a valid out-param.
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetCursorPos(&mut pt) }
+        .ok()
+        .map(|()| (pt.x, pt.y))
+}
+
 /// Kernel handle closed on drop.
 struct OwnedHandle(HANDLE);
 

@@ -27,9 +27,12 @@ pub enum Command {
     ToggleFullscreen,
     ToggleStack,
     /// Cycle the focused workspace through layout modes
-    /// (Dwindle → Spiral → Dwindle…). Affects future inserts on the
-    /// workspace; existing splits keep their axes.
+    /// (Dwindle → Spiral → Dwindle…), re-arranging its tiles.
     ToggleLayoutMode,
+    /// Flip the split holding the focused tile.
+    ToggleSplit,
+    /// Give every tile on the focused workspace the same area.
+    Balance,
     StackSwallow(Direction),
     StackPop,
     FocusStackNext,
@@ -133,6 +136,8 @@ pub fn dispatch(wm: &mut WindowManager, cmd: Command) -> Result<()> {
         ToggleFullscreen => wm.toggle_fullscreen(),
         ToggleStack => wm.toggle_stack(),
         ToggleLayoutMode => wm.toggle_layout_mode(),
+        ToggleSplit => wm.toggle_split(),
+        Balance => wm.balance(),
         StackSwallow(d) => wm.stack_swallow(d),
         StackPop => wm.stack_pop(),
         FocusStackNext => wm.focus_stack_next(),
