@@ -18,6 +18,11 @@ use std::time::Instant;
 /// or animations. Snapshot equality in `bar::update` is the second line of
 /// defense; this is the first.
 pub fn handle(wm: &mut WindowManager, rules: &[Rule], event: WinEvent) -> bool {
+    if let WinEvent::LocationChanged(_) = event {
+        // Re-arm the hook before reading the window's rect, whatever happens
+        // to this event, or no further location change would get through.
+        dwmend_platform::winevent::location_handled();
+    }
     if wm.paused {
         // While paused, still track foreground (so re-focus works post-resume)
         // but skip everything structural; resuming rescans the desktop.
@@ -110,14 +115,9 @@ pub fn handle(wm: &mut WindowManager, rules: &[Rule], event: WinEvent) -> bool {
             wm.set_foreground(id);
             true
         }
-        WinEvent::MoveSizeStart(h) => {
-            // DWMend doesn't follow a window while it's being dragged or
-            // resized (it skips per-pixel location events), so hide the
-            // focus border rather than leave it at the old bounds; the end
-            // of the drag puts it back. No bar change.
-            if wm.focused_window == Some(WindowId(h)) {
-                dwmend_platform::focus_border::hide();
-            }
+        WinEvent::MoveSizeStart(_) => {
+            // The focus border follows the window through the drag via its
+            // location changes; the end of the drag settles the layout.
             false
         }
         WinEvent::MoveSizeEnd(h) => {
@@ -163,14 +163,18 @@ pub fn handle(wm: &mut WindowManager, rules: &[Rule], event: WinEvent) -> bool {
             // follows the restore admits it.)
             admit(wm, rules, Window(h))
         }
-        WinEvent::LocationChanged(_h) => {
-            // The platform crate's `winevent` callback now drops
-            // `EVENT_OBJECT_LOCATIONCHANGE` before it reaches the channel
-            // (see comment there for why). This arm is retained as a
-            // defensive no-op so a future feature that re-enables the
-            // event source — e.g. drag-to-tile — doesn't accidentally
-            // trigger a `wm.lock()` per pixel of mouse motion. Bar
-            // state is unchanged.
+        WinEvent::LocationChanged(h) => {
+            // Only the focused window's location changes reach here (see
+            // `winevent::watch_location`): it was maximised, snapped,
+            // dragged, or resized itself. Keep the border on it. A window
+            // being minimised or hidden is about to lose focus anyway.
+            let id = WindowId(h);
+            if wm.focused_window == Some(id)
+                && wm.windows.get(&id).is_some_and(|mw| !mw.hidden_by_us)
+                && !Window(h).is_minimized()
+            {
+                wm.refresh_focus_border();
+            }
             false
         }
         WinEvent::NameChanged(h) => {

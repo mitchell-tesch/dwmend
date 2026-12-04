@@ -204,10 +204,15 @@ Fix:
 - Register each bar with `SHAppBarMessage` (`ABM_NEW`, `ABM_SETPOS`), and unregister it when the bar hides or DWMend exits.
 - The OS work area then already excludes the bar, so stop reserving the bar's height in `compose_gaps` ([daemon.rs](../crates/dwmend/src/daemon.rs)). Otherwise it's counted twice.
 
-**N1 Border follows the focused window (S–M).** Today the border hides during a mouse drag or resize and is redrawn on drop. It still goes stale when the focused window changes size any other way: maximise, Win+Arrow snapping, FancyZones moving it after a drop, or the app resizing itself.
+**N1 Border follows the focused window (S–M). Done.** Today the border hides during a mouse drag or resize and is redrawn on drop. It still goes stale when the focused window changes size any other way: maximise, Win+Arrow snapping, FancyZones moving it after a drop, or the app resizing itself.
 - **Cause:** `EVENT_OBJECT_LOCATIONCHANGE` is dropped at the source in [winevent.rs](../crates/dwmend-platform/src/winevent.rs), because it fires on every pixel of movement.
 - **Fix:** forward it for the focused window only. The daemon stores that window's handle in an atomic when focus changes, and the hook callback checks it. Then redraw the border on each event; during a drag the border can follow the window live instead of hiding.
 - Depends on D4. It is also the basis for #13.
+- **Done** (batch 3). **As built:**
+  - The hook forwards `EVENT_OBJECT_LOCATIONCHANGE` (`OBJID_WINDOW` only) for one window, held in `winevent::WATCHED`. A `LOCATION_PENDING` flag keeps at most one `LocationChanged` in the channel; `events::handle` clears it before reading the rect, so a drag can't flood the loop and no movement is missed.
+  - The daemon sets the watched window at the top of each main-loop iteration from `wm.focused_window` (none while paused): one choke point instead of the ~15 places focus changes. The handler re-checks focus, so a stale value is harmless.
+  - The border follows a drag live (decided 2026-12-04) instead of hiding; the drop still retiles or keeps the float.
+  - On a side where the window reaches its monitor's work area (maximised, or a tile with no gap) the ring is pulled inside the window, so it never spills onto the neighbouring monitor (`ring_bounds` in [focus_border.rs](../crates/dwmend-platform/src/focus_border.rs), with unit tests). A window already hanging off the monitor is left alone. Uses the new `monitor::rects_for`.
 
 ### B. Configuration and feedback
 
@@ -344,7 +349,7 @@ No security advisories affected the lockfile at review time. The `cargo deny` or
 1. ~~Commit the bug-fix work and settle D1–D6.~~ Done: committed as `f3b6e26`; decisions settled on 2026-12-04.
 2. ~~**Batch 1, quick wins:** Q1–Q12, plus notify 9 if D1 allows it.~~ Done on 2026-12-04 (see section 1).
 3. ~~**Batch 2, configuration and feedback:** #16, #17, #18.~~ Done on 2026-12-04 (see section 1).
-4. **Batch 3, look and feel:** N1 first, since #13 builds on it; then #12, #14, #15, #11.
+4. **Batch 3, look and feel:** N1 first, since #13 builds on it; then #13, #12, #14, #15, #11.
 5. **Batch 4, navigation:** #22, #21, #20, #23.
 6. **Batch 5, background and polish:** #24 and the rest of #26.
 7. **Batch 6, packaging:** WiX v7, winget and Scoop; then the verification debt in G.

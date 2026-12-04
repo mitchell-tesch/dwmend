@@ -114,13 +114,14 @@ pub fn start(width: i32, color: u32, radius: i32) -> Result<()> {
 }
 
 /// Reposition and show the border around `target`. `target` is in screen
-/// coordinates — typically the focused tile's rect.
+/// coordinates — typically the focused window's visual rect.
 pub fn show_around(target: Rect) {
     let Some(&h) = OVERLAY.get() else { return };
     let hwnd = HWND(h as *mut _);
     let w = WIDTH.load(Ordering::SeqCst).max(1);
     let r = RADIUS.load(Ordering::SeqCst).max(0);
-    place_overlay(hwnd, target, w, r);
+    let work_area = crate::monitor::rects_for(target).map(|(_, work)| work);
+    place_overlay(hwnd, ring_bounds(target, w, work_area), w, r);
     if !VISIBLE.swap(true, Ordering::SeqCst) {
         // Coming back from hidden — make sure SW_SHOWNOACTIVATE goes through.
         // SAFETY: HWND from our own CreateWindow.
@@ -305,22 +306,51 @@ unsafe extern "system" fn wnd_proc(
     }
 }
 
-/// Reposition the overlay so its outer bounds hug `target` with `w` pixels
-/// of frame around it, then rebuild its region to be a roundrect ring with
-/// inner corner radius `inner_r`. The outer radius is `inner_r + w` so the
-/// inner and outer curves are concentric and the frame thickness is uniform
-/// around the corner.
+/// The overlay's outer bounds for a ring `w` pixels thick around `target`.
+///
+/// Normally that is `target` grown by `w` on every side. On a side where
+/// the window reaches the edge of its monitor's `work_area` (a maximised
+/// window, or a tile with no gap), the ring would spill onto the next
+/// monitor or off-screen, so it is pulled inside the window on that side
+/// instead. A window that already hangs past the edge is left alone, so a
+/// float straddling two monitors doesn't get a line drawn across it.
+fn ring_bounds(target: Rect, w: i32, work_area: Option<Rect>) -> Rect {
+    let mut left = target.left() - w;
+    let mut top = target.top() - w;
+    let mut right = target.right() + w;
+    let mut bottom = target.bottom() + w;
+    if let Some(area) = work_area {
+        if target.left() >= area.left() {
+            left = left.max(area.left());
+        }
+        if target.top() >= area.top() {
+            top = top.max(area.top());
+        }
+        if target.right() <= area.right() {
+            right = right.min(area.right());
+        }
+        if target.bottom() <= area.bottom() {
+            bottom = bottom.min(area.bottom());
+        }
+    }
+    Rect::from_ltrb(left, top, right, bottom)
+}
+
+/// Move the overlay to `outer` and rebuild its region as a roundrect ring
+/// `w` pixels thick with inner corner radius `inner_r`. The outer radius is
+/// `inner_r + w` so the inner and outer curves are concentric and the frame
+/// thickness is uniform around the corner.
 ///
 /// The region rebuild step is skipped when `(outer_w, outer_h, w, inner_r)`
 /// match the most recently installed region — i.e. the user moved focus
 /// between two tiles of identical dimensions. Regions are window-relative,
 /// so `SetWindowPos` carries the existing region with the window for free
 /// in that case.
-fn place_overlay(hwnd: HWND, target: Rect, w: i32, inner_r: i32) {
-    let outer_x = target.x - w;
-    let outer_y = target.y - w;
-    let outer_w = target.w + 2 * w;
-    let outer_h = target.h + 2 * w;
+fn place_overlay(hwnd: HWND, outer: Rect, w: i32, inner_r: i32) {
+    let outer_x = outer.x;
+    let outer_y = outer.y;
+    let outer_w = outer.w;
+    let outer_h = outer.h;
 
     // 1. Move + re-assert TOPMOST so a focus change on the underlying app
     //    can't bury us. SWP_NOACTIVATE keeps the foreground stable.
@@ -365,7 +395,7 @@ fn place_overlay(hwnd: HWND, target: Rect, w: i32, inner_r: i32) {
     // that downstream calls treat as a no-op.
     let outer_rgn = unsafe { CreateRoundRectRgn(0, 0, outer_w, outer_h, outer_r * 2, outer_r * 2) };
     let inner_rgn =
-        unsafe { CreateRoundRectRgn(w, w, w + target.w, w + target.h, inner_r * 2, inner_r * 2) };
+        unsafe { CreateRoundRectRgn(w, w, outer_w - w, outer_h - w, inner_r * 2, inner_r * 2) };
     // SAFETY: CreateRectRgn(0,0,0,0) yields an empty destination we fill via
     // CombineRgn below.
     let ring = unsafe { CreateRectRgn(0, 0, 0, 0) };
@@ -382,4 +412,41 @@ fn place_overlay(hwnd: HWND, target: Rect, w: i32, inner_r: i32) {
 
 fn utf16(bytes: &[u8]) -> Vec<u16> {
     bytes.iter().map(|&b| b as u16).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const AREA: Rect = Rect::new(0, 0, 1920, 1040);
+
+    #[test]
+    fn ring_surrounds_a_window_clear_of_the_edges() {
+        let tile = Rect::new(8, 8, 944, 1024);
+        assert_eq!(ring_bounds(tile, 3, Some(AREA)), Rect::new(5, 5, 950, 1030));
+    }
+
+    #[test]
+    fn ring_moves_inside_a_maximised_window() {
+        assert_eq!(ring_bounds(AREA, 3, Some(AREA)), AREA);
+    }
+
+    #[test]
+    fn ring_is_only_pulled_in_on_the_sides_that_touch_the_edge() {
+        // Right half with no gap: left side is free, the rest touch.
+        let tile = Rect::new(960, 0, 960, 1040);
+        assert_eq!(
+            ring_bounds(tile, 3, Some(AREA)),
+            Rect::new(957, 0, 963, 1040)
+        );
+    }
+
+    #[test]
+    fn ring_spills_where_the_window_already_hangs_off_the_monitor() {
+        let float = Rect::new(1800, 100, 400, 300);
+        assert_eq!(
+            ring_bounds(float, 3, Some(AREA)),
+            Rect::new(1797, 97, 406, 306)
+        );
+    }
 }

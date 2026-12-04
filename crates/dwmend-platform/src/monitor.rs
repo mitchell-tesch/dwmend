@@ -10,7 +10,7 @@ use color_eyre::eyre::eyre;
 use windows::Win32::Foundation::{LPARAM, RECT};
 use windows::Win32::Graphics::Gdi::{
     DISPLAY_DEVICEW, EnumDisplayDevicesW, EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR,
-    MONITORINFO, MONITORINFOEXW,
+    MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromRect,
 };
 use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
 use windows::core::BOOL;
@@ -124,6 +124,26 @@ fn query_one(hmonitor: HMONITOR) -> Result<MonitorInfo> {
         dpi: dpi_x,
         primary,
     })
+}
+
+/// The `(bounds, work_area)` of the monitor `rect` mostly lies on (the
+/// nearest one if it's on none). `None` if the monitor can't be queried.
+pub fn rects_for(rect: Rect) -> Option<(Rect, Rect)> {
+    let r = RECT {
+        left: rect.left(),
+        top: rect.top(),
+        right: rect.right(),
+        bottom: rect.bottom(),
+    };
+    // SAFETY: `r` is a valid RECT; MONITOR_DEFAULTTONEAREST always yields a monitor.
+    let hmonitor = unsafe { MonitorFromRect(&r, MONITOR_DEFAULTTONEAREST) };
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: `info` has cbSize set; a stale HMONITOR makes the call fail.
+    unsafe { GetMonitorInfoW(hmonitor, &mut info) }.ok().ok()?;
+    Some((info.rcMonitor.to_rect(), info.rcWork.to_rect()))
 }
 
 /// `(friendly_name, pnp_id)` for the GDI device name, both best-effort.

@@ -351,6 +351,13 @@ pub fn run_daemon() -> Result<()> {
     // How far the hotkeys and window layout have caught up with pausing.
     let mut pause_sync = PauseSync::default();
     loop {
+        // Point the location-change filter at whatever is focused now, so
+        // the border follows it (none while paused: the border is hidden).
+        {
+            let wm = wm.lock();
+            let watched = wm.focused_window.filter(|_| !wm.paused);
+            dwmend_platform::winevent::watch_location(watched.map(|w| w.0));
+        }
         // A command received this iteration, and the IPC client to answer.
         let mut pending: Option<(Command, Option<ipc::IpcCommand>)> = None;
         select! {
