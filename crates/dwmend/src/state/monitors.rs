@@ -31,7 +31,11 @@ fn nearest_window(from: Rect, dir: Direction, candidates: &[(WindowId, Rect)]) -
 
 impl WindowManager {
     /// The nearest monitor in `dir` from `from`, by centre.
-    pub(super) fn monitor_in_direction(&self, from: &MonitorId, dir: Direction) -> Option<MonitorId> {
+    pub(super) fn monitor_in_direction(
+        &self,
+        from: &MonitorId,
+        dir: Direction,
+    ) -> Option<MonitorId> {
         let cur = self.monitors.get(from)?;
         let cur_center = (cur.info.bounds.center_x(), cur.info.bounds.center_y());
 
@@ -181,8 +185,13 @@ impl WindowManager {
                 }
             }
         }
-        tracing::debug!(hwnd = format!("{:#x}", id.0), from = src.0, to = dest.0, ?dir,
-            "moved a window across monitors");
+        tracing::debug!(
+            hwnd = format!("{:#x}", id.0),
+            from = src.0,
+            to = dest.0,
+            ?dir,
+            "moved a window across monitors"
+        );
         // Focus first: the retile then puts the border round its new tile.
         self.focus_window(id);
         self.retile_workspace(src)?;
