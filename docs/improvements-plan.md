@@ -4,7 +4,7 @@ Handoff from the review and bug-fix session of 2026-12-03, for continuing in a f
 
 ## 1. Where things stand
 
-**Code state:** the bug-fix work (39 files) is committed as `f3b6e26` on `main`, on top of `505ae4e`. Each improvement since then lands as its own commit; batch 5 ends at `132dd73`, plus its docs commit, and batch 6 (packaging) at `25e2a4d`, plus its docs commit.
+**Code state:** the bug-fix work (39 files) is committed as `f3b6e26` on `main`, on top of `505ae4e`. Each improvement since then lands as its own commit; batch 5 ends at `132dd73`, plus its docs commit, and batch 6 (packaging) at `25e2a4d`, plus its docs commit; batch 7 is under way (`4f3abd2` so far).
 
 That commit fixes the ten bugs from the review and the problems found while fixing them:
 
@@ -190,6 +190,16 @@ Live MSI checks on machine A, all silent (`/qn`, as winget runs them), with test
 Found:
 - **`wix convert` skips windows-1252 files silently:** it exits 0 and changes nothing. Switching the declaration to UTF-8 made it work. The v7 source was then written by hand from its output, because the converter puts each element on one line.
 
+**Batch 7 (verification tooling), 2026-12-04, on machine A:** toast logging (`5d29206`), `DWMEND_HOME` (`cbc60fb`) and the smoke test (`4f3abd2`). Each design was agreed before coding (see section 5G). Checks:
+- fmt, clippy and tests (158 + 51 + 14, unchanged) passed.
+- `scripts\smoke.ps1` passed all 30 checks against the release build in about 15 s. On this machine startup gives `registered=43 failed=1` and a pause `registered=2 failed=1`.
+- It refused to run beside a running DWMend. With `-StopRunning` it quit that copy, passed again and restarted it. The restarted copy logged to the usual `%LOCALAPPDATA%\dwmend`, so the environment had been restored.
+- The machine was left with no DWMend running, no `Run` value, no test window and no temp folders.
+
+Found while writing it:
+- **WinForms `ShowDialog` ends when DWMend hides the dialog:** a modal form's loop returns once the form is hidden, so the test window's process exited as soon as its rule moved it to workspace 9. `Application.Run` keeps it alive. Apps that use modal dialogs as their main window would do the same. That's a WinForms trait, not a DWMend bug.
+- **PowerShell's `-match` ignores case:** "config reloaded" also matched the toast's "Config reloaded", which looked like a double reload. The script matches `daemon: config reloaded`.
+
 **Not yet verified:**
 - The Notepad fallback for "Open Config File" (Q9). It needs a machine where nothing handles `.toml`, VS Code included. Machine B has VS Code too.
 - The MSI with its full UI (a double-click). An upgrade over a running DWMend should show Restart Manager's files-in-use dialog. Silent installs, upgrades and uninstalls were checked in batch 6.
@@ -218,6 +228,7 @@ cargo deny check                    # needs `cargo install cargo-deny --locked`
 cargo +1.91 check --workspace --all-targets --locked   # MSRV; needs `rustup toolchain install 1.91`
 cargo build --workspace --release   # quit the daemon first: Windows locks the running exe
 .\scripts\build-msi.ps1 -AcceptEula # MSI into target\wix\; needs the .NET 8+ SDK; -Version 0.2.9 for upgrade tests
+.\scripts\smoke.ps1 -StopRunning    # live smoke test of target\release in a temp DWMEND_HOME (-KeepHome keeps its log)
 .\scripts\update-scoop-manifest.ps1 -Tag v0.3.0   # rewrite bucket\dwmend.json (the release workflow does this)
 ```
 
@@ -256,7 +267,9 @@ cargo build --workspace --release   # quit the daemon first: Windows locks the r
 - PowerShell passes `$null` to a P/Invoke `string` parameter as `""`. To find DWMend's windows, use `EnumWindows` filtered by process rather than `FindWindowW(class, $null)`.
 - Don't run cargo in the same parallel batch as file edits.
 - `dwmend.exe` is a GUI-subsystem app, so the detached shell that starts it exits at once; the daemon keeps running. Check it with `dwmendc query ping`.
-- Toasts aren't logged, so ask the user whether one appeared, or add logging (see G).
+- Every toast is logged since batch 7, as `toast level="…" text="…" shown=…`, so look for that line rather than asking the user. Whether a toast was legible or placed right still needs the user's eye or a screenshot.
+- Set `DWMEND_HOME` to a temp folder for live checks that edit the config or need a crash, so the user's config, logs and snapshot stay untouched (the smoke test does this). It doesn't change the pipe or the single-instance mutex, so the user's own DWMend still has to be quit first.
+- For a throwaway test window, use a WinForms form run with `Application.Run`, not `ShowDialog`, which closes when DWMend hides it. A rule such as `match.title = "^DWMend smoke test$"` with `action = "workspace"` puts it on a hidden workspace without switching away from the user's.
 - `Copy-Item` keeps the source's modification time. Copying an older file back over a source file can leave cargo thinking the crate is fresh, so touch the file afterwards.
 - rustfmt writes LF line endings into files it reformats, while the checkout is CRLF (`core.autocrlf=true`). Git normalises both, so the "LF will be replaced by CRLF" warnings are harmless.
 - Run `cargo fmt --all -- --check` before each commit; #20's commit went in unformatted.
@@ -615,7 +628,29 @@ No security advisories affected the lockfile at review time. The `cargo deny` or
   - A window running as administrator, which should stay untiled.
   - Multi-monitor hot-plug (docking and undocking) and mixed DPI. Basic two-monitor behaviour was checked on 2026-12-04.
 - **Smoke-test script:** add `scripts/smoke.ps1` to automate the live checks done on 2026-12-03 and 2026-12-04 against `target\release`: pause hotkey counts, a half-written save, the bar toggle, crash recovery, a broken config at startup, autostart, `send_to_workspace`, and `config check` exit codes.
+  - **Done in batch 7.** **As built** (decisions agreed 2026-12-04; every recommendation accepted):
+    - [scripts/smoke.ps1](../scripts/smoke.ps1) runs the release exes with `DWMEND_HOME` set to a temp folder and `RUST_LOG=info`. Each check prints PASS or FAIL. It exits 1 if any failed, and then keeps the folder (as does `-KeepHome`).
+    - It refuses to run beside a running DWMend unless `-StopRunning` is passed. That flag quits it with `cmd quit` and starts the same exe again at the end, once the environment is restored.
+    - **The 30 checks:**
+      - `--version`; `config check` on a good config (exit 0), an unknown key (exit 1) and a syntax error.
+      - Startup, with a non-zero `registered=`.
+      - A second `dwmend.exe` exits 0 and the running copy toasts; a second `dwmendc.exe` exits 1.
+      - `cmd "workspace 42"` exits 1; `notify` logs its toast.
+      - Pause keeps 3 hotkeys (registered plus failed), `workspace 2` is refused while paused, and resuming restores the startup count.
+      - A save written in two halves 50 ms apart reloads exactly once.
+      - An unknown key is logged and toasted.
+      - The bar (found by its `DwmendStatusBar` class) hides and shows with `bar_enabled`.
+      - **Crash recovery:** a WinForms window titled "DWMend smoke test" is pinned to workspace 9 by a rule, so none of the user's windows are hidden. It's hidden and in `hwnds.json`; it stays hidden after `Stop-Process -Force`; the next start logs `shown=1`.
+      - A broken config at startup logs the fallback and an error toast, and saving a fixed one reloads.
+      - `autostart enable`, `status` and `disable --if-this` against the real `Run` key, with the user's existing `Run` and `StartupApproved` values saved and put back.
+      - A clean quit logs `DWMend exited cleanly`, removes the snapshot and shows the test window.
+    - **`send_to_workspace` isn't covered:** it needs the test window focused, and DWMend may not be allowed to take the foreground from a script (batch 4's focus-sink finding). The rule-based `workspace` action covers the same hiding.
+    - **[DWMEND_HOME](../crates/dwmend/src/config.rs)** (decided over backing up the real files) makes `config::default_path` `<home>\config.toml` and `config::data_dir` `<home>\logs`, so the logs and snapshot follow. An empty value is ignored, and a relative one is made absolute. The README documents it for testing and portable setups. It doesn't separate the pipe or the mutex, and the autostart entry doesn't carry it.
 - **Log toasts:** `ui::toast::show` doesn't log, so a script can't confirm a toast appeared (Q11's had to be confirmed by eye). Log each toast's level and text at `debug`, or at `info` for warnings and errors.
+  - **Done in batch 7:**
+    - `show` / `show_on` log every toast at info (decided over debug for info toasts, because the smoke test runs at info), as `toast level="info" text="…" shown=true`.
+    - The line is logged when the toast is requested, so `shown=false` marks one dropped because notifications are off or the toast thread isn't running.
+    - The monitor isn't logged; its id is a long device path.
 - **Platform crate tests:** it has one test. Add focused tests where behaviour doesn't need a desktop, e.g. the process start-time and integrity-level helpers run against DWMend's own process.
 
 ## 6. Suggested order
@@ -627,6 +662,9 @@ No security advisories affected the lockfile at review time. The `cargo deny` or
 5. ~~**Batch 4, navigation:** #22, #21, #20, #23.~~ Done on 2026-12-04, with a crash-recovery fix (see section 1). Two-monitor checks are still owed.
 6. ~~**Batch 5, background and polish:** #24 and the rest of #26.~~ Done on 2026-12-04 (see section 1). Two-monitor and physical-keyboard checks are still owed.
 7. ~~**Batch 6, packaging:** WiX v7, winget and Scoop.~~ Done on 2026-12-04 (see section 1). The first winget submission and the `WINGET_TOKEN` secret are owed by the maintainer after the next release (see section 5F).
-8. **Batch 7:** the verification debt in G, and the `RegisterApplicationRestart` idea in 5F if wanted.
+8. **Batch 7, verification debt (in progress):**
+   - Done: toast logging, `DWMEND_HOME` and `scripts/smoke.ps1` (see section 1).
+   - Next: the remaining live checks in section 1's "Not yet verified" list that machine A can do, then platform crate tests.
+   - Still owed: the machine B checks, and the `RegisterApplicationRestart` idea in 5F if wanted.
 
 After each batch, run fmt, clippy and the tests, do a live check with the commands in section 2, and update the README and [assets/config.toml](../assets/config.toml) for any new option or action.
