@@ -630,15 +630,33 @@ impl Config {
     }
 }
 
-/// Resolve the canonical config path: `%APPDATA%\dwmend\config.toml`.
+/// The environment variable that moves DWMend's files into one folder, for
+/// test runs and portable setups: the config is `<DWMEND_HOME>\config.toml`
+/// and the logs and crash snapshot go in `<DWMEND_HOME>\logs`.
+pub const HOME_ENV: &str = "DWMEND_HOME";
+
+fn home_override() -> Option<std::path::PathBuf> {
+    let home = std::env::var_os(HOME_ENV).filter(|v| !v.is_empty())?;
+    std::path::absolute(home).ok()
+}
+
+/// Resolve the canonical config path: `%APPDATA%\dwmend\config.toml`, or
+/// `<DWMEND_HOME>\config.toml`.
 pub fn default_path() -> Result<std::path::PathBuf> {
+    if let Some(home) = home_override() {
+        return Ok(home.join("config.toml"));
+    }
     let appdata =
         dirs::config_dir().ok_or_else(|| eyre!("could not resolve %APPDATA% (config_dir)"))?;
     Ok(appdata.join("dwmend").join("config.toml"))
 }
 
-/// Resolve the data dir for logs / hwnd snapshots: `%LOCALAPPDATA%\dwmend`.
+/// Resolve the data dir for logs / hwnd snapshots: `%LOCALAPPDATA%\dwmend`,
+/// or `<DWMEND_HOME>\logs`.
 pub fn data_dir() -> Result<std::path::PathBuf> {
+    if let Some(home) = home_override() {
+        return Ok(home.join("logs"));
+    }
     let local = dirs::data_local_dir()
         .ok_or_else(|| eyre!("could not resolve %LOCALAPPDATA% (data_local_dir)"))?;
     Ok(local.join("dwmend"))

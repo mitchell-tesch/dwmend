@@ -172,7 +172,8 @@ pub fn print_help() {
             dwmend autostart disable     Remove the autostart entry (--if-this: only if it\n  \
                                          starts this copy; the MSI uses it on uninstall).\n  \
             dwmend autostart status      Show whether autostart is enabled.\n  \
-            dwmend config check [PATH]   Check the config (default: %APPDATA%\\dwmend\\config.toml).\n  \
+            dwmend config check [PATH]   Check the config (default: %APPDATA%\\dwmend\\config.toml,\n  \
+                                         or %DWMEND_HOME%\\config.toml when DWMEND_HOME is set).\n  \
             dwmend --version             Print the version.\n  \
             dwmend help                  Show this message.\n\n\
         In terminals and scripts, use dwmendc.exe: it is the console build, so the\n\

@@ -152,6 +152,12 @@ On first launch a default config is emitted to
 newest 14 are kept. Every toast is logged too, as a `toast` line with its
 level and text, even with notifications switched off.
 
+To keep everything in one folder instead, for a test run or a portable
+setup, set `DWMEND_HOME`. The config is then `%DWMEND_HOME%\config.toml`,
+and the logs and crash-recovery snapshot go in `%DWMEND_HOME%\logs`. It
+doesn't let two copies run at once, and the autostart entry doesn't carry
+it, so a copy started at sign-in uses the usual folders.
+
 ## Default hotkeys
 
 These use `Alt`, the default `$mod`. Set `[general] mod = "SUPER"` (or any modifiers, such as `"ALT+SHIFT"`) to move them all at once.
