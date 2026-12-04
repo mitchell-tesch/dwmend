@@ -120,19 +120,14 @@ pub fn run_daemon() -> Result<()> {
     // built-in defaults and report the problem once toasts are up. Saving a
     // fixed config hot-reloads it.
     let (cfg, mut rules, config_error) = load_startup_config(&config_path);
-    // Bar height drives both the bar HWND geometry and the top outer
-    // gap reservation. Made `mut` so the config-reload path can
-    // hot-resize the bar (`ui::bar::set_height`) and recompose the
-    // workspace gaps without a daemon restart — closes the audit's
-    // Tier-3 "static bar height" callout. Persist the live value
-    // across reloads in this single binding so the reconcile arm and
-    // toast-spec rebuild always read the current height.
+    // The bar's height is tracked so a config reload can tell when it
+    // changes (0 while the bar is off) and resize or toggle the bars.
     let mut bar_height = if cfg.general.bar_enabled {
         cfg.bar.height.max(16)
     } else {
         0
     };
-    let gaps = compose_gaps(&cfg, bar_height);
+    let gaps = compose_gaps(&cfg);
     let border_color = parse_focus_color(&cfg);
     let bar_colors = parse_bar_colors(&cfg.bar);
     let bar_segments = bar_segments_from_cfg(&cfg.bar);
@@ -186,14 +181,15 @@ pub fn run_daemon() -> Result<()> {
     }
 
     // ---- initial state ---------------------------------------------------
-    let monitor_infos = dwmend_platform::monitor::enumerate()?;
+    let mut monitor_infos = dwmend_platform::monitor::enumerate()?;
     if monitor_infos.is_empty() {
         return Err(eyre!("no monitors detected"));
     }
 
     // ---- status bars ----------------------------------------------------
-    // Start one bar per monitor BEFORE constructing the WindowManager so we
-    // can reserve `bar_height` pixels at the top of every monitor's work area.
+    // Start one bar per monitor BEFORE constructing the WindowManager: each
+    // registers as an app bar, so the shell takes it out of its monitor's
+    // work area, and the monitors are read again for the first layout.
     if cfg.general.bar_enabled {
         let specs: Vec<ui::bar::BarSpec> = monitor_infos
             .iter()
@@ -206,6 +202,12 @@ pub fn run_daemon() -> Result<()> {
             tracing::warn!(error = %e, "status bar init failed; continuing without bar");
         } else {
             ui::bar::set_segments(bar_segments);
+            match dwmend_platform::monitor::enumerate() {
+                Ok(infos) if !infos.is_empty() => monitor_infos = infos,
+                Ok(_) => {}
+                Err(e) => tracing::warn!(error = %e,
+                    "re-reading monitors after starting the bar failed"),
+            }
         }
     }
 
@@ -213,7 +215,7 @@ pub fn run_daemon() -> Result<()> {
     // Failure is non-fatal: a missing toast subsystem only loses the
     // pop-up feedback; everything still logs as before.
     let toast_cfg = parse_toast_config(&cfg.notifications);
-    let toast_specs = build_toast_specs(&monitor_infos, bar_height);
+    let toast_specs = build_toast_specs(&monitor_infos);
     if let Err(e) = ui::toast::start(toast_specs, toast_cfg) {
         tracing::warn!(error = %e, "toast subsystem init failed; logs are the only feedback");
     }
@@ -480,7 +482,7 @@ pub fn run_daemon() -> Result<()> {
                 // Resync the toast subsystem to the new topology BEFORE
                 // the WM lock is taken so toasts emitted during the
                 // reconcile can target the correct monitor list.
-                ui::toast::sync_monitors(build_toast_specs(&infos, bar_height));
+                ui::toast::sync_monitors(build_toast_specs(&infos));
                 let mut wm = wm.lock();
                 if let Err(e) = wm.reconcile_monitors(infos) {
                     tracing::warn!(error = %e, "reconcile_monitors failed");
@@ -579,33 +581,23 @@ pub fn run_daemon() -> Result<()> {
                                         }
                                     }
                                 }
-                                // Bar height is hot-reloadable: resize
-                                // every bar HWND in place, refresh the
-                                // toast offset, recompose `wm.gaps`.
-                                // The retile_all at the end of this
-                                // arm flushes the new gaps into every
-                                // workspace's tile geometry.
+                                // Bar height is hot-reloadable: resize or
+                                // toggle the bars. The shell then changes
+                                // the work area, which arrives as a display
+                                // change and reconciles the monitors, so
+                                // tiles and toasts move with the bar.
                                 let new_bar_h = if new_cfg.general.bar_enabled {
                                     new_cfg.bar.height.max(16)
                                 } else {
                                     0
                                 };
                                 if new_bar_h != bar_height {
-                                    // Toasts anchor BELOW the bar, so a
-                                    // height change shifts every per-monitor
-                                    // toast work-area. Push a fresh spec
-                                    // list before the new height is folded
-                                    // into `bar_height` so any toast emitted
-                                    // during this reload (including the
-                                    // "Config reloaded" success toast
-                                    // below) lands at the correct anchor.
                                     let infos = match dwmend_platform::monitor::enumerate() {
                                         Ok(v) => v,
                                         Err(e) => {
                                             tracing::warn!(error = %e,
                                                     "monitor enumerate failed during \
-                                                     bar-height reload; toast specs \
-                                                     stay on previous offset");
+                                                     bar-height reload");
                                             Vec::new()
                                         }
                                     };
@@ -614,9 +606,7 @@ pub fn run_daemon() -> Result<()> {
                                     // starts it if it was off at launch.
                                     let applied = apply_bar_height(new_bar_h, &infos, &new_cfg.bar);
                                     if !infos.is_empty() {
-                                        ui::toast::sync_monitors(build_toast_specs(
-                                            &infos, applied,
-                                        ));
+                                        ui::toast::sync_monitors(build_toast_specs(&infos));
                                     }
                                     tracing::info!(
                                         old = bar_height,
@@ -627,11 +617,7 @@ pub fn run_daemon() -> Result<()> {
                                 }
                                 rules = new_rules;
                                 let mut wm = wm.lock();
-                                // IMPORTANT: re-add the bar's reserved
-                                // height. Earlier this dropped it and
-                                // every workspace switch after the first
-                                // reload tiled under the bar.
-                                wm.gaps = compose_gaps(&new_cfg, bar_height);
+                                wm.gaps = compose_gaps(&new_cfg);
                                 // Re-apply the configured layout mode
                                 // to every workspace. Runtime
                                 // `toggle_layout` overrides are
@@ -940,12 +926,13 @@ fn apply_bar_height(
     }
 }
 
-/// Build a `Gaps` from the config plus the bar's reserved pixel height.
-/// Used at startup AND on config reload so the bar reservation is never lost.
-fn compose_gaps(cfg: &config::Config, bar_height: i32) -> Gaps {
+/// Build a `Gaps` from the config. The bar needs no room here: the shell
+/// keeps it out of the work area (see `ui::appbar`), and
+/// `bar::layout_reserve` covers the case where it couldn't.
+fn compose_gaps(cfg: &config::Config) -> Gaps {
     Gaps {
         inner: cfg.general.gap,
-        top: cfg.general.outer_gap_top + bar_height,
+        top: cfg.general.outer_gap_top,
         right: cfg.general.outer_gap_right,
         bottom: cfg.general.outer_gap_bottom,
         left: cfg.general.outer_gap_left,
@@ -1079,24 +1066,19 @@ fn parse_toast_config(cfg: &config::Notifications) -> ui::toast::ToastConfig {
     }
 }
 
-/// Build per-monitor `ToastSpec`s from a fresh `MonitorInfo` list and
-/// the current bar height. Toast `work_area` starts BELOW the bar
-/// reservation so toasts and the clock zone never overlap.
-fn build_toast_specs(
-    infos: &[dwmend_platform::monitor::MonitorInfo],
-    bar_height: i32,
-) -> Vec<ui::toast::ToastSpec> {
+/// Build per-monitor `ToastSpec`s from a fresh `MonitorInfo` list. Toasts
+/// sit inside the work area, which the shell already shrinks for the bar;
+/// only a bar that couldn't register as an app bar is subtracted here, so
+/// toasts and the clock zone never overlap.
+fn build_toast_specs(infos: &[dwmend_platform::monitor::MonitorInfo]) -> Vec<ui::toast::ToastSpec> {
     infos
         .iter()
         .map(|m| {
             let mut wa = m.work_area;
-            // Subtract the bar reservation from the top of the work
-            // area. `work_area` already excludes the OS taskbar; we
-            // additionally exclude DWMend's bar so the toast never
-            // covers the focused-title or clock zones.
-            if bar_height > 0 && wa.h > bar_height {
-                wa.y += bar_height;
-                wa.h -= bar_height;
+            let reserve = ui::bar::layout_reserve(&m.stable_id);
+            if reserve > 0 && wa.h > reserve {
+                wa.y += reserve;
+                wa.h -= reserve;
             }
             ui::toast::ToastSpec {
                 monitor_id: m.stable_id.clone(),

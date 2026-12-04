@@ -223,6 +223,15 @@ Fix:
 **#15 Register the bar as a Windows app bar (M).** Maximised windows DWMend doesn't manage (such as Spotify, which the default rules ignore) slide under the bar.
 - Register each bar with `SHAppBarMessage` (`ABM_NEW`, `ABM_SETPOS`), and unregister it when the bar hides or DWMend exits.
 - The OS work area then already excludes the bar, so stop reserving the bar's height in `compose_gaps` ([daemon.rs](../crates/dwmend/src/daemon.rs)). Otherwise it's counted twice.
+- **Done** (batch 3). **As built:**
+  - New [appbar.rs](../crates/dwmend/src/ui/appbar.rs): each bar is registered (`ABM_NEW`, callback `WM_USER+10`) and placed with `ABM_QUERYPOS` + `ABM_SETPOS` on `ABE_TOP` of its monitor; the window goes where the shell says. It's re-placed on height reloads, bar syncs and `ABN_POSCHANGED`. It's removed (`ABM_REMOVE`) when bars are turned off, when its monitor goes, and at quit. "TaskbarCreated" re-registers it, removing first in case Explorer still knew it. `ABM_SETPOS` is skipped when the shell's rect is unchanged, which stops ping-pong between the two bars. It also sends `ABM_ACTIVATE` / `ABM_WINDOWPOSCHANGED`, as the docs ask.
+  - Hiding for a full-screen window (#13) keeps the registration, so tiles don't reflow.
+  - **Re-entrancy:** `SHAppBarMessage` waits on Explorer, and the bar's wnd_proc can run inside it. So the bar thread never calls it with its `BARS` lock held; create/sync/resize/visibility/cleanup were restructured to collect under the lock and act after.
+  - **Layout:** `compose_gaps` no longer adds the bar. `bar::layout_reserve(monitor)` is 0 for a registered bar. It's the bar height when registration failed (no Explorer) or the monitor's bar isn't created yet (hot-plug), so nothing is laid out under the bar meanwhile. `monitor_layout_area` in state adds it. Startup re-reads the monitors after the bars register, so the first layout already uses the reduced work area. Later changes arrive as `SPI_SETWORKAREA`, which already reconciled the monitors.
+  - **Toasts:** `build_toast_specs` subtracts `layout_reserve` instead of the bar height.
+  - **Quit:** `bar::stop` now waits up to 1 s for the bar thread, so `ABM_REMOVE` runs before the process exits.
+  - **Reviewed:** a code review checked the lock order and the work-area feedback loop and found no problems there. It found the two fallback bugs fixed above (a redundant TaskbarCreated, and hot-plug without Explorer).
+  - **To check live:** whether a hard kill leaves the reserved strip until Explorer notices.
 
 **N1 Border follows the focused window (S–M). Done.** Today the border hides during a mouse drag or resize and is redrawn on drop. It still goes stale when the focused window changes size any other way: maximise, Win+Arrow snapping, FancyZones moving it after a drop, or the app resizing itself.
 - **Cause:** `EVENT_OBJECT_LOCATIONCHANGE` is dropped at the source in [winevent.rs](../crates/dwmend-platform/src/winevent.rs), because it fires on every pixel of movement.

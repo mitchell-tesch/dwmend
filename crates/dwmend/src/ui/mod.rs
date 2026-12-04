@@ -7,6 +7,7 @@
 //! (`BarSnapshot::workspaces`, `TrayAction::TogglePause`) and would
 //! pollute platform's "thin Win32 wrappers" mandate.
 
+pub mod appbar;
 pub mod bar;
 pub mod peek;
 pub mod toast;

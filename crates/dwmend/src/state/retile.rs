@@ -10,16 +10,23 @@ use dwmend_platform::defer_pos;
 use dwmend_platform::{HWND, Rect};
 
 impl WindowManager {
+    /// The area a monitor's tiles go in: its work area (which the shell
+    /// already shrinks for the bar, an app bar) minus the outer gaps, and
+    /// minus the bar's height only if it couldn't register as an app bar.
+    pub(super) fn monitor_layout_area(&self, m: &crate::monitor::Monitor) -> Rect {
+        m.work_area_with_gap(
+            self.gaps.top + crate::ui::bar::layout_reserve(&m.id.0),
+            self.gaps.right,
+            self.gaps.bottom,
+            self.gaps.left,
+        )
+    }
+
     pub(super) fn workspace_work_area(&self, ws_id: WorkspaceId) -> Option<Rect> {
         let ws = self.workspaces.get(&ws_id)?;
         let mid = ws.active_monitor.as_ref()?;
         let m = self.monitors.get(mid)?;
-        Some(m.work_area_with_gap(
-            self.gaps.top,
-            self.gaps.right,
-            self.gaps.bottom,
-            self.gaps.left,
-        ))
+        Some(self.monitor_layout_area(m))
     }
 
     /// Recompute every position for `ws_id` and apply them in a single

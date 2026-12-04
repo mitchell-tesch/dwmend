@@ -38,7 +38,7 @@ use parking_lot::Mutex;
 use std::collections::{BTreeSet, HashMap};
 use std::sync::Arc;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
@@ -58,19 +58,22 @@ use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
+use windows::Win32::UI::Shell::ABN_POSCHANGED;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyWindow, DispatchMessageW, DrawIconEx,
-    GetMessageW, GetWindowRect, HICON, HWND_TOPMOST, IDC_ARROW, IMAGE_ICON, LR_DEFAULTCOLOR,
-    LR_SHARED, LoadCursorW, LoadImageW, MSG, PostMessageW, PostThreadMessageW, RegisterClassExW,
-    SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_SHOWWINDOW, SetTimer,
-    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_CLOSE, WM_DESTROY,
-    WM_ERASEBKGND, WM_LBUTTONUP, WM_PAINT, WM_QUIT, WM_TIMER, WM_USER, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    ChangeWindowMessageFilterEx, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, DrawIconEx, GetMessageW, HICON, HWND_TOPMOST, IDC_ARROW, IMAGE_ICON,
+    LR_DEFAULTCOLOR, LR_SHARED, LoadCursorW, LoadImageW, MSG, MSGFLT_ALLOW, PostMessageW,
+    PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW, SET_WINDOW_POS_FLAGS, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
+    WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_ERASEBKGND, WM_LBUTTONUP, WM_PAINT,
+    WM_QUIT, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 
 use crate::commands::Command;
 use crate::ids::{MonitorId, WorkspaceId};
+use crate::ui::appbar;
 
 /// Default bar height in pixels.
 pub const DEFAULT_HEIGHT: i32 = 28;
@@ -207,6 +210,8 @@ type BarMap = HashMap<String, BarHandle>;
 struct BarHandle {
     /// HWND as `isize` so it's Send.
     hwnd: isize,
+    /// Bounds of the monitor the bar sits at the top of.
+    monitor: Rect,
     snapshot: Arc<Mutex<BarSnapshot>>,
     /// `wMinute` of the last `WM_TIMER`-driven invalidate, or `-1` before
     /// the first tick. Used to skip the per-second `InvalidateRect` when
@@ -241,6 +246,9 @@ static LISTENER_TID: AtomicIsize = AtomicIsize::new(0);
 /// Whether bars should be on screen. False after `bar_enabled = false` is
 /// hot-reloaded; bar HWNDs stay alive (hidden) so re-enabling is instant.
 static VISIBLE: AtomicBool = AtomicBool::new(true);
+/// The registered `TaskbarCreated` message: Explorer restarted and forgot
+/// every app bar.
+static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
 /// Monitors whose bar is hidden because a full-screen window covers them.
 static FULLSCREEN_MONITORS: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 /// Pending spec list for the next WM_WTM_BAR_SYNC. The host writes,
@@ -502,6 +510,8 @@ pub fn update(monitor_id: &str, snapshot: BarSnapshot) {
 }
 
 /// Cooperative shutdown — destroy every bar window and end the thread.
+/// Waits up to a second for it, so the bars' app-bar space is handed back
+/// to the work area before the process exits.
 pub fn stop() {
     let tid = LISTENER_TID.load(Ordering::SeqCst) as u32;
     if tid == 0 {
@@ -510,6 +520,10 @@ pub fn stop() {
     // SAFETY: posting to a thread ID is always safe.
     unsafe {
         let _ = PostThreadMessageW(tid, WM_QUIT, WPARAM(0), LPARAM(0));
+    }
+    let deadline = Instant::now() + Duration::from_secs(1);
+    while LISTENER_TID.load(Ordering::SeqCst) != 0 && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -712,11 +726,25 @@ fn run_bar_thread(specs: Vec<BarSpec>, init_tx: Sender<std::result::Result<(), S
 
     let height = HEIGHT.load(Ordering::SeqCst) as i32;
     let class_name_ptr = class_name.as_ptr();
+    // SAFETY: RegisterWindowMessageW takes a static, NUL-terminated name.
+    let taskbar_created = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+    TASKBAR_CREATED.store(taskbar_created, Ordering::SeqCst);
+    let mut created = Vec::new();
     if let Some(bars) = BARS.get() {
         let mut bars = bars.lock();
         for spec in &specs {
-            create_bar_hwnd(&mut bars, spec, hinst, class_name_ptr, height);
+            created.extend(create_bar_hwnd(
+                &mut bars,
+                spec,
+                hinst,
+                class_name_ptr,
+                height,
+            ));
         }
+    }
+    // Registering an app bar waits on Explorer: do it with the map unlocked.
+    for (hwnd, monitor) in created {
+        place_bar(hwnd, monitor, height);
     }
 
     let _ = init_tx.send(Ok(()));
@@ -762,13 +790,11 @@ fn run_bar_thread(specs: Vec<BarSpec>, init_tx: Sender<std::result::Result<(), S
         }
     }
 
-    // Cleanup: destroy every bar window.
-    if let Some(bars) = BARS.get() {
-        let bars = bars.lock();
-        for handle in bars.values() {
-            // SAFETY: HWND from our own CreateWindow.
-            let _ = unsafe { DestroyWindow(HWND(handle.hwnd as *mut _)) };
-        }
+    // Cleanup: give the bars' space back to the work area and destroy them.
+    for hwnd in bar_hwnds() {
+        appbar::forget(hwnd);
+        // SAFETY: HWND from our own CreateWindow.
+        let _ = unsafe { DestroyWindow(hwnd) };
     }
     // Free the cached GDI font / brushes / pen so the daemon doesn't leak
     // them across a soft restart inside the same process (relevant for
@@ -782,13 +808,15 @@ fn run_bar_thread(specs: Vec<BarSpec>, init_tx: Sender<std::result::Result<(), S
 /// Create a bar HWND for `spec` and insert a `BarHandle` into `bars`. Used
 /// by both the initial startup pass and `sync_bars_on_thread`. Must run on
 /// the bar listener thread so the new HWND's WM_PAINT routes back here.
+/// Returns the window and its monitor's bounds for [`place_bar`], which the
+/// caller runs once the map is unlocked.
 fn create_bar_hwnd(
     bars: &mut BarMap,
     spec: &BarSpec,
     hinst: HINSTANCE,
     class_name_ptr: *const u16,
     height: i32,
-) {
+) -> Option<(HWND, Rect)> {
     let ex = WINDOW_EX_STYLE(WS_EX_TOOLWINDOW.0 | WS_EX_TOPMOST.0 | WS_EX_NOACTIVATE.0);
     let class_name = PCWSTR(class_name_ptr);
     // SAFETY: class_name pointer outlives the call (kept alive on the bar
@@ -813,8 +841,19 @@ fn create_bar_hwnd(
         Ok(h) => h,
         Err(e) => {
             tracing::error!(error = %e, monitor = %spec.monitor_id, "bar window creation failed");
-            return;
+            return None;
         }
+    };
+    // Let Explorer's restart broadcast through if DWMend runs elevated.
+    // SAFETY: `hwnd` is our own window; the message id came from
+    // RegisterWindowMessageW.
+    let _ = unsafe {
+        ChangeWindowMessageFilterEx(
+            hwnd,
+            TASKBAR_CREATED.load(Ordering::SeqCst),
+            MSGFLT_ALLOW,
+            None,
+        )
     };
     let snapshot = Arc::new(Mutex::new(BarSnapshot {
         workspaces: Vec::new(),
@@ -825,6 +864,7 @@ fn create_bar_hwnd(
         spec.monitor_id.clone(),
         BarHandle {
             hwnd: hwnd.0 as isize,
+            monitor: spec.bounds,
             snapshot,
             last_painted_minute: AtomicI32::new(-1),
             pill_rects: Mutex::new(Vec::new()),
@@ -837,6 +877,60 @@ fn create_bar_hwnd(
     // 1 Hz clock tick; auto-killed by DestroyWindow.
     // SAFETY: hwnd valid; TIMERPROC=None routes to WM_TIMER.
     let _ = unsafe { SetTimer(Some(hwnd), TIMER_ID_CLOCK, 1000, None) };
+    Some((hwnd, spec.bounds))
+}
+
+/// Put a bar at the top of `monitor`: registered as an app bar while bars
+/// are switched on, otherwise just moved there (it's hidden anyway).
+fn place_bar(hwnd: HWND, monitor: Rect, height: i32) {
+    if VISIBLE.load(Ordering::SeqCst) {
+        appbar::place(hwnd, monitor, height);
+        return;
+    }
+    // SAFETY: hwnd is from our own CreateWindow; the flags are documented
+    // constants.
+    let _ = unsafe {
+        SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            monitor.x,
+            monitor.y,
+            monitor.w,
+            height,
+            SET_WINDOW_POS_FLAGS(SWP_NOACTIVATE.0),
+        )
+    };
+}
+
+/// Every bar window, read under the map's lock and returned without it.
+fn bar_hwnds() -> Vec<HWND> {
+    BARS.get()
+        .map(|bars| {
+            bars.lock()
+                .values()
+                .map(|h| HWND(h.hwnd as *mut _))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// How many pixels at the top of `monitor_id`'s work area DWMend's layout
+/// must leave for the bar itself: none when bars are off or the shell
+/// already keeps the bar out of the work area (it's an app bar), and the
+/// bar's height otherwise: registering failed (Explorer not running), or
+/// the monitor's bar hasn't been created yet (just plugged in).
+pub fn layout_reserve(monitor_id: &str) -> i32 {
+    if !is_running() || !VISIBLE.load(Ordering::SeqCst) {
+        return 0;
+    }
+    let hwnd = BARS
+        .get()
+        .and_then(|bars| bars.lock().get(monitor_id).map(|h| h.hwnd));
+    if hwnd.is_some_and(appbar::reserves) {
+        0
+    } else {
+        HEIGHT.load(Ordering::SeqCst) as i32
+    }
 }
 
 /// Reconcile the live BarMap with `specs`. Destroys any HWND whose
@@ -849,121 +943,72 @@ fn sync_bars_on_thread(
     height: i32,
 ) {
     let Some(bars) = BARS.get() else { return };
-    let mut bars = bars.lock();
-    let wanted: std::collections::HashSet<&str> =
-        specs.iter().map(|s| s.monitor_id.as_str()).collect();
+    // Map changes happen under the lock; the window and app-bar work after.
+    let mut removed = Vec::new();
+    let mut to_place = Vec::new();
+    {
+        let mut bars = bars.lock();
+        let wanted: std::collections::HashSet<&str> =
+            specs.iter().map(|s| s.monitor_id.as_str()).collect();
 
-    // 1. Destroy bars for monitors no longer present.
-    let stale: Vec<String> = bars
-        .keys()
-        .filter(|k| !wanted.contains(k.as_str()))
-        .cloned()
-        .collect();
-    for mid in stale {
-        if let Some(handle) = bars.remove(&mid) {
-            // SAFETY: HWND from our own CreateWindow.
-            let _ = unsafe { DestroyWindow(HWND(handle.hwnd as *mut _)) };
-            tracing::info!(monitor = %mid, "bar HWND destroyed (monitor removed)");
-        }
-    }
-
-    // 2. Create bars for new monitors AND reposition surviving bars.
-    //    The reposition pass matters because Windows can shift a
-    //    surviving monitor's bounds after an unplug (e.g. a secondary
-    //    monitor at (3440, 624) often relocates to (0, 0) once it is the
-    //    only display). Without this, the bar HWND stays pinned at the
-    //    pre-unplug coordinates and the user sees it "disappear" because
-    //    it's now off-screen.
-    for spec in specs {
-        if let Some(handle) = bars.get(&spec.monitor_id) {
-            let hwnd = HWND(handle.hwnd as *mut _);
-            // SWP_SHOWWINDOW is defensive: if the OS hid the bar during
-            // the topology change (it sometimes does for off-screen
-            // top-most windows), show it again — unless bars are switched
-            // off or a full-screen window has it hidden. SWP_NOACTIVATE
-            // preserves focus. HWND_TOPMOST keeps the
-            // bar above app windows even if the OS dropped its topmost flag
-            // during the transition.
-            let show = if is_shown(&spec.monitor_id) {
-                SWP_SHOWWINDOW.0
-            } else {
-                0
-            };
-            // SAFETY: hwnd is from our own CreateWindow; the SET_WINDOW_POS_FLAGS
-            // bitset is constructed from documented constants.
-            let r = unsafe {
-                SetWindowPos(
-                    hwnd,
-                    Some(HWND_TOPMOST),
-                    spec.bounds.x,
-                    spec.bounds.y,
-                    spec.bounds.w,
-                    height,
-                    SET_WINDOW_POS_FLAGS(SWP_NOACTIVATE.0 | show),
-                )
-            };
-            if let Err(e) = r {
-                tracing::warn!(monitor = %spec.monitor_id, error = %e,
-                    "bar reposition failed after topology change");
+        // 1. Drop bars for monitors no longer present.
+        let stale: Vec<String> = bars
+            .keys()
+            .filter(|k| !wanted.contains(k.as_str()))
+            .cloned()
+            .collect();
+        for mid in stale {
+            if let Some(handle) = bars.remove(&mid) {
+                removed.push((mid, HWND(handle.hwnd as *mut _)));
             }
-        } else {
-            create_bar_hwnd(&mut bars, spec, hinst, class_name_ptr, height);
-            tracing::info!(monitor = %spec.monitor_id, "bar HWND created (monitor added)");
+        }
+
+        // 2. Create bars for new monitors AND reposition surviving bars.
+        //    The reposition pass matters because Windows can shift a
+        //    surviving monitor's bounds after an unplug (e.g. a secondary
+        //    monitor at (3440, 624) often relocates to (0, 0) once it is the
+        //    only display). Without this, the bar HWND stays pinned at the
+        //    pre-unplug coordinates and the user sees it "disappear" because
+        //    it's now off-screen.
+        for spec in specs {
+            if let Some(handle) = bars.get_mut(&spec.monitor_id) {
+                handle.monitor = spec.bounds;
+                to_place.push((HWND(handle.hwnd as *mut _), spec.bounds));
+            } else if let Some(created) =
+                create_bar_hwnd(&mut bars, spec, hinst, class_name_ptr, height)
+            {
+                tracing::info!(monitor = %spec.monitor_id, "bar HWND created (monitor added)");
+                to_place.push(created);
+            }
         }
     }
+
+    for (mid, hwnd) in removed {
+        appbar::forget(hwnd);
+        // SAFETY: HWND from our own CreateWindow.
+        let _ = unsafe { DestroyWindow(hwnd) };
+        tracing::info!(monitor = %mid, "bar HWND destroyed (monitor removed)");
+    }
+    for (hwnd, monitor) in to_place {
+        place_bar(hwnd, monitor, height);
+    }
+    // The OS sometimes hides top-most windows during a topology change;
+    // show each bar again unless it's meant to be hidden.
+    apply_visibility_on_thread();
 }
 
-/// Resize every existing bar HWND to `height` while preserving its current
-/// `(x, y, width)`. Called from the bar listener thread in response to a
-/// `WM_WTM_BAR_HEIGHT` posted by [`set_height`].
-///
-/// Reading the current bounds back from each HWND (rather than re-using a
-/// cached `BarSpec`) keeps the operation independent of whether a
-/// [`sync_monitors`] has happened since startup; both code paths converge
-/// on whatever the OS currently reports for the bar's position.
+/// Resize every bar to `height`, at the top of its monitor. Called from the
+/// bar listener thread in response to a `WM_WTM_BAR_HEIGHT` posted by
+/// [`set_height`].
 fn resize_bars_on_thread(height: i32) {
     let Some(bars) = BARS.get() else { return };
-    let bars = bars.lock();
-    for (mid, handle) in bars.iter() {
-        let hwnd = HWND(handle.hwnd as *mut _);
-
-        // Pull the bar's current rect back from the OS so we can preserve
-        // its x / y / width while substituting the new height. A stored
-        // BarSpec would also work, but reading the live rect avoids a
-        // race with any in-flight `sync_monitors` and keeps `resize` and
-        // `sync` from having to share a cache.
-        let mut rect = windows::Win32::Foundation::RECT::default();
-        // SAFETY: hwnd is from our own CreateWindow; rect is a valid
-        // out-param.
-        let got = unsafe { GetWindowRect(hwnd, &mut rect) };
-        let (x, y, w) = match got {
-            Ok(()) => (rect.left, rect.top, rect.right - rect.left),
-            Err(e) => {
-                tracing::warn!(monitor = %mid, error = %e,
-                    "GetWindowRect failed during bar resize; skipping");
-                continue;
-            }
-        };
-
-        // SAFETY: hwnd is from our own CreateWindow; flag bitset uses
-        // documented constants.
-        let r = unsafe {
-            SetWindowPos(
-                hwnd,
-                Some(HWND_TOPMOST),
-                x,
-                y,
-                w,
-                height,
-                SET_WINDOW_POS_FLAGS(SWP_NOACTIVATE.0),
-            )
-        };
-        if let Err(e) = r {
-            tracing::warn!(monitor = %mid, error = %e,
-                "SetWindowPos failed during bar resize");
-            continue;
-        }
-
+    let targets: Vec<(HWND, Rect)> = bars
+        .lock()
+        .values()
+        .map(|h| (HWND(h.hwnd as *mut _), h.monitor))
+        .collect();
+    for (hwnd, monitor) in targets {
+        place_bar(hwnd, monitor, height);
         // Force a repaint so the new height is filled even if the OS
         // didn't deliver an automatic WM_PAINT for the resize (it
         // sometimes elides them when only one dimension changes).
@@ -975,19 +1020,29 @@ fn resize_bars_on_thread(height: i32) {
 }
 
 /// Show or hide every bar HWND to match `VISIBLE` and the monitors hidden
-/// for a full-screen window. Runs on the bar thread in response to
-/// `WM_WTM_BAR_VISIBILITY` posted by [`set_visible`] or
+/// for a full-screen window, registering or removing the app bars as bars
+/// are switched on or off. (A bar hidden for a full-screen window stays
+/// registered, so the layout doesn't reflow.) Runs on the bar thread in
+/// response to `WM_WTM_BAR_VISIBILITY` posted by [`set_visible`] or
 /// [`set_fullscreen_monitors`].
 fn apply_visibility_on_thread() {
     let Some(bars) = BARS.get() else { return };
-    for (monitor_id, handle) in bars.lock().iter() {
-        let cmd = if is_shown(monitor_id) {
-            SW_SHOWNOACTIVATE
-        } else {
-            SW_HIDE
-        };
+    let targets: Vec<(HWND, Rect, bool)> = bars
+        .lock()
+        .iter()
+        .map(|(mid, h)| (HWND(h.hwnd as *mut _), h.monitor, is_shown(mid)))
+        .collect();
+    let on = VISIBLE.load(Ordering::SeqCst);
+    let height = HEIGHT.load(Ordering::SeqCst) as i32;
+    for (hwnd, monitor, shown) in targets {
+        if !on {
+            appbar::remove(hwnd);
+        } else if !appbar::reserves(hwnd.0 as isize) {
+            appbar::place(hwnd, monitor, height);
+        }
+        let cmd = if shown { SW_SHOWNOACTIVATE } else { SW_HIDE };
         // SAFETY: hwnd is from our own CreateWindow.
-        let _ = unsafe { ShowWindow(HWND(handle.hwnd as *mut _), cmd) };
+        let _ = unsafe { ShowWindow(hwnd, cmd) };
     }
 }
 
@@ -1006,6 +1061,31 @@ unsafe extern "system" fn wnd_proc(
         // A close request aimed at a bar must not destroy it; the display
         // listener turns it into a daemon shutdown (`dwmend_platform::shutdown`).
         WM_CLOSE => LRESULT(0),
+        // The taskbar or another app bar moved: the shell may want this bar
+        // elsewhere.
+        appbar::CALLBACK => {
+            if wparam.0 as u32 == ABN_POSCHANGED && VISIBLE.load(Ordering::SeqCst) {
+                appbar::reposition(hwnd);
+            }
+            LRESULT(0)
+        }
+        m if m != 0 && m == TASKBAR_CREATED.load(Ordering::SeqCst) => {
+            if VISIBLE.load(Ordering::SeqCst) {
+                tracing::info!("re-registering the bar as an app bar after Explorer restarted");
+                appbar::reregister(hwnd);
+            }
+            LRESULT(0)
+        }
+        WM_ACTIVATE => {
+            appbar::notify(hwnd, true);
+            // SAFETY: DefWindowProcW is the documented fallback handler.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_WINDOWPOSCHANGED => {
+            appbar::notify(hwnd, false);
+            // SAFETY: DefWindowProcW is the documented fallback handler.
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_WTM_BAR_REFRESH => {
             // bErase=FALSE — our WM_PAINT handler fills every pixel via the
             // double-buffer, so we don't want the OS to wipe the bar first

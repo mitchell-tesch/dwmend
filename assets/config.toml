@@ -49,7 +49,8 @@ on_hidden_window_activated = "switch"
 mod = "ALT"
 
 [bar]
-# Bar height in pixels.
+# Bar height in pixels. The bar registers with Windows as an app bar, so
+# the work area (and maximised windows) leave room for it.
 height = 28
 # Per-zone toggles. Disabling a zone collapses it; the surrounding zones
 # reflow to fill the freed space rather than leaving an empty slot.

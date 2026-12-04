@@ -599,12 +599,7 @@ impl WindowManager {
         self.workspace_work_area(ws_id)
             .or_else(|| {
                 let m = self.monitors.get(self.focused_monitor.as_ref()?)?;
-                Some(m.work_area_with_gap(
-                    self.gaps.top,
-                    self.gaps.right,
-                    self.gaps.bottom,
-                    self.gaps.left,
-                ))
+                Some(self.monitor_layout_area(m))
             })
             .unwrap_or(Rect::new(0, 0, 1920, 1080))
     }
