@@ -603,11 +603,89 @@ impl WindowManager {
     }
 
     /// Whether `id` currently occupies a tile or floating slot on its
-    /// workspace (soft-removed windows don't).
+    /// workspace (soft-removed windows don't). An away tile still does.
     pub fn is_in_layout(&self, id: WindowId) -> bool {
         self.workspace_of_window(id)
             .and_then(|ws_id| self.workspaces.get(&ws_id))
             .is_some_and(|ws| ws.tree.contains(&id) || ws.floating.iter().any(|(w, _)| *w == id))
+    }
+
+    /// A tiled window went to another virtual desktop (or the user switched
+    /// desktops). It keeps its tile, which gives up its space until the
+    /// window is back; see [`BspTree::set_away`]. Returns `false` if `id`
+    /// isn't a tile here, e.g. a float, which the caller soft-removes
+    /// instead (a float keeps its own rect anyway).
+    ///
+    /// [`BspTree::set_away`]: dwmend_layout::bsp::BspTree::set_away
+    pub fn window_left_desktop(&mut self, id: WindowId) -> Result<bool> {
+        let Some(ws_id) = self.workspace_of_window(id) else {
+            return Ok(false);
+        };
+        let (newly_away, next) = match self.workspaces.get_mut(&ws_id) {
+            Some(ws) if ws.tree.contains(&id) => (ws.tree.set_away(id, true), ws.tree.focused()),
+            _ => return Ok(false),
+        };
+        if !newly_away {
+            return Ok(true);
+        }
+        tracing::debug!(hwnd = format!("{:#x}", id.0), "window left this desktop");
+        if self.focused_window == Some(id) {
+            match next {
+                Some(w) => self.show_border_around(w),
+                None => dwmend_platform::focus_border::hide(),
+            }
+            self.focused_window = next;
+            // On a desktop switch Windows activates a window on the new
+            // desktop itself. Only a window moved away on its own leaves the
+            // foreground behind, so hand it on then.
+            if let Some(w) = next
+                && dwmend_platform::window::foreground()
+                    == Some(dwmend_platform::window::Window(id.0))
+            {
+                let _ = dwmend_platform::window::Window(w.0).focus();
+            }
+        }
+        self.retile_workspace(ws_id)?;
+        Ok(true)
+    }
+
+    /// A window that [left the desktop](Self::window_left_desktop) is back:
+    /// it takes its old tile again. Returns `false` if it wasn't away.
+    pub fn window_back_on_desktop(&mut self, id: WindowId) -> Result<bool> {
+        let Some(ws_id) = self.workspace_of_window(id) else {
+            return Ok(false);
+        };
+        let back = self
+            .workspaces
+            .get_mut(&ws_id)
+            .is_some_and(|ws| ws.tree.set_away(id, false));
+        if !back {
+            return Ok(false);
+        }
+        tracing::debug!(hwnd = format!("{:#x}", id.0), "window back on this desktop");
+        self.keep_tree_focus(ws_id);
+        self.retile_workspace(ws_id)?;
+        Ok(true)
+    }
+
+    /// Point `ws_id`'s tree focus back at the focused window, if it's there.
+    /// A stack member coming back from another desktop would otherwise
+    /// take the tile from the member the user moved on to, hiding it.
+    pub(super) fn keep_tree_focus(&mut self, ws_id: WorkspaceId) {
+        if let Some(f) = self.focused_window
+            && let Some(ws) = self.workspaces.get_mut(&ws_id)
+            && ws.tree.contains(&f)
+            && !ws.tree.is_away(&f)
+        {
+            ws.tree.focus(f);
+        }
+    }
+
+    /// Whether `id` is a tile that's away on another virtual desktop.
+    pub fn is_away(&self, id: WindowId) -> bool {
+        self.workspace_of_window(id)
+            .and_then(|ws_id| self.workspaces.get(&ws_id))
+            .is_some_and(|ws| ws.tree.is_away(&id))
     }
 
     /// The area a workspace's layout is computed in: its monitor's work

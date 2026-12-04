@@ -407,8 +407,16 @@ pub fn resync_after_pause(wm: &mut WindowManager, rules: &[Rule]) {
             continue;
         }
         let in_layout = wm.is_in_layout(id);
+        if wm.is_away(id) {
+            // On another virtual desktop: it keeps its tile. One that came
+            // back during the pause is reclaimed by the retile below.
+            continue;
+        }
         if win.is_minimized() || !win.is_visible() || win.is_cloaked() {
-            if in_layout {
+            // A tile moved to another virtual desktop keeps its place.
+            if in_layout
+                && !(win.is_cloaked_by_shell() && wm.window_left_desktop(id).unwrap_or(false))
+            {
                 let _ = wm.soft_remove(id);
             }
         } else if !in_layout {

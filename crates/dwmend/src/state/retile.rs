@@ -56,6 +56,7 @@ impl WindowManager {
             tracing::debug!(workspace = ws_id.0, "retile skipped: workspace not visible");
             return Ok(());
         };
+        self.reclaim_returned_tiles(ws_id);
 
         // Compute everything we need while the workspace borrow is alive,
         // then drop it so we can mutate `self.windows` for visibility flips
@@ -93,7 +94,7 @@ impl WindowManager {
                 // by the gap like a lone tile. The focused window's Z-order
                 // keeps it visually on top; we do not currently hide
                 // non-focused monocle members.
-                let tiled = ws.tree.windows();
+                let tiled = ws.tree.present_windows();
                 let area = work_area.inset(gap);
                 let moves: Vec<(HWND, Rect)> =
                     tiled.iter().filter_map(|id| place(*id, area)).collect();
@@ -169,6 +170,34 @@ impl WindowManager {
             let _ = self.retile_workspace(ws_id);
         }
         Ok(())
+    }
+
+    /// Tiles away on another virtual desktop whose window is showing on
+    /// this one again take their place back, even if the uncloak that said
+    /// so is still queued. A desktop switch uncloaks its windows one event
+    /// at a time, so this also lays them all out in the first retile.
+    fn reclaim_returned_tiles(&mut self, ws_id: WorkspaceId) {
+        let Some(ws) = self.workspaces.get(&ws_id) else {
+            return;
+        };
+        let back: Vec<WindowId> = ws
+            .tree
+            .windows()
+            .into_iter()
+            .filter(|w| ws.tree.is_away(w))
+            .filter(|w| !self.windows.get(w).is_some_and(|mw| mw.hidden_by_us))
+            .filter(|w| !dwmend_platform::window::Window(w.0).is_cloaked_by_shell())
+            .collect();
+        if back.is_empty() {
+            return;
+        }
+        if let Some(ws) = self.workspaces.get_mut(&ws_id) {
+            for w in back {
+                ws.tree.set_away(w, false);
+                tracing::debug!(hwnd = format!("{:#x}", w.0), "window back on this desktop");
+            }
+        }
+        self.keep_tree_focus(ws_id);
     }
 
     /// Hold retiles back until [`Self::retile_deferred`], collecting which

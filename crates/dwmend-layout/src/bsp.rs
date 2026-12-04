@@ -31,7 +31,7 @@
 //! to the stack instead.
 
 use crate::rect::{Axis, Direction, Rect};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
 /// Index into the arena. We use `u32` to keep `Node` compact; in practice you
@@ -119,6 +119,10 @@ pub struct BspTree<T: Copy + Eq + Hash> {
     /// How `insert` chooses the split axis. See [`LayoutMode`] for the
     /// semantics; runtime swaps via [`Self::set_layout_mode`].
     mode: LayoutMode,
+    /// Windows that are away (e.g. on another virtual desktop): they keep
+    /// their place in the tree, but take no space and can't be focused
+    /// until they're back. See [`Self::set_away`].
+    away: HashSet<T>,
 }
 
 impl<T: Copy + Eq + Hash> Default for BspTree<T> {
@@ -130,6 +134,7 @@ impl<T: Copy + Eq + Hash> Default for BspTree<T> {
             focus: NONE,
             index_of: HashMap::new(),
             mode: LayoutMode::default(),
+            away: HashSet::new(),
         }
     }
 }
@@ -158,25 +163,31 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
         self.index_of.len()
     }
 
-    /// Currently-focused leaf (or the focused member of the focused stack).
+    /// Currently-focused leaf (or the shown member of the focused stack).
+    /// Never an away window.
     pub fn focused(&self) -> Option<T> {
         if self.focus == NONE {
             return None;
         }
         match &self.nodes[self.focus as usize].kind {
-            NodeKind::Leaf { value } => Some(*value),
-            NodeKind::Stack { children, focused } => children.get(*focused).copied(),
+            NodeKind::Leaf { value } => (!self.away.contains(value)).then_some(*value),
+            NodeKind::Stack { children, focused } => {
+                self.shown_in_stack(children, *focused).map(|i| children[i])
+            }
             NodeKind::Split { .. } => None,
         }
     }
 
     /// Set focus to a particular window. If `t` is a stack member, also
     /// updates the stack's internal focused index so the next render shows
-    /// `t`. No-op if `t` is not in the tree.
+    /// `t`. No-op if `t` is not in the tree, or is away.
     pub fn focus(&mut self, t: T) {
         let Some(&idx) = self.index_of.get(&t) else {
             return;
         };
+        if self.away.contains(&t) {
+            return;
+        }
         self.focus = idx;
         if let NodeKind::Stack { children, focused } = &mut self.nodes[idx as usize].kind
             && let Some(pos) = children.iter().position(|c| *c == t)
@@ -188,6 +199,130 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
     /// Whether the tree currently contains `t`.
     pub fn contains(&self, t: &T) -> bool {
         self.index_of.contains_key(t)
+    }
+
+    /// Whether `t` is in the tree but away. See [`Self::set_away`].
+    pub fn is_away(&self, t: &T) -> bool {
+        self.away.contains(t)
+    }
+
+    /// Mark `t` as away or back. An away window keeps its place in the
+    /// tree, splits and ratios included, but takes no space: wherever a
+    /// split has nothing but away windows on one side, the other side gets
+    /// the split's whole area. Focus, moves, resizes and `balance` pass
+    /// over it. When it's back it gets its old tile again, whatever order
+    /// windows come back in.
+    ///
+    /// Focus leaves a window as it goes away, for the nearest tile still
+    /// here; a window coming back takes the focus only if nothing has it.
+    /// Returns `false` if `t` isn't in the tree or was already so marked.
+    pub fn set_away(&mut self, t: T, away: bool) -> bool {
+        if !self.index_of.contains_key(&t) {
+            return false;
+        }
+        if away {
+            if !self.away.insert(t) {
+                return false;
+            }
+            if self.focus != NONE && !self.present(self.focus) {
+                self.focus = self.nearest_present(self.focus);
+            }
+        } else {
+            if !self.away.remove(&t) {
+                return false;
+            }
+            if self.focus == NONE {
+                self.focus(t);
+            }
+        }
+        true
+    }
+
+    /// The index of the stack member shown in its tile: the focused one,
+    /// or the first that isn't away if it is. `None` if all are away.
+    fn shown_in_stack(&self, children: &[T], focused: usize) -> Option<usize> {
+        if children
+            .get(focused)
+            .is_some_and(|c| !self.away.contains(c))
+        {
+            return Some(focused);
+        }
+        children.iter().position(|c| !self.away.contains(c))
+    }
+
+    /// Whether the subtree at `idx` has a window that isn't away, and so
+    /// takes up space.
+    fn present(&self, idx: NodeIdx) -> bool {
+        match &self.nodes[idx as usize].kind {
+            NodeKind::Leaf { value } => !self.away.contains(value),
+            NodeKind::Stack { children, .. } => children.iter().any(|c| !self.away.contains(c)),
+            NodeKind::Split { left, right, .. } => self.present(*left) || self.present(*right),
+        }
+    }
+
+    /// The first leaf or stack under `idx` that isn't away, or `NONE`.
+    fn leftmost_present(&self, idx: NodeIdx) -> NodeIdx {
+        match &self.nodes[idx as usize].kind {
+            NodeKind::Leaf { .. } | NodeKind::Stack { .. } => {
+                if self.present(idx) {
+                    idx
+                } else {
+                    NONE
+                }
+            }
+            NodeKind::Split { left, right, .. } => match self.leftmost_present(*left) {
+                NONE => self.leftmost_present(*right),
+                found => found,
+            },
+        }
+    }
+
+    /// The leaf or stack nearest `idx` in the tree that isn't away: the
+    /// closest sibling subtree with one, walking up. `NONE` if all are away.
+    fn nearest_present(&self, idx: NodeIdx) -> NodeIdx {
+        let mut cur = idx;
+        loop {
+            let parent = self.nodes[cur as usize].parent;
+            if parent == NONE {
+                return NONE;
+            }
+            let found = self.leftmost_present(self.sibling_of(parent, cur));
+            if found != NONE {
+                return found;
+            }
+            cur = parent;
+        }
+    }
+
+    /// The areas of a split's two children within its `area`. A side with
+    /// nothing but away windows takes no space, so the other gets it all.
+    fn child_areas(&self, split: NodeIdx, area: Rect) -> (Rect, Rect) {
+        let NodeKind::Split {
+            axis,
+            ratio,
+            left,
+            right,
+        } = &self.nodes[split as usize].kind
+        else {
+            return (area, area);
+        };
+        if !self.present(*left) || !self.present(*right) {
+            return (area, area);
+        }
+        match axis {
+            Axis::Vertical => area.split_vertical(*ratio),
+            Axis::Horizontal => area.split_horizontal(*ratio),
+        }
+    }
+
+    /// Whether the split at `split` divides its area, i.e. both sides have
+    /// a window that isn't away. Resizing a collapsed split changes nothing
+    /// on screen.
+    fn is_active_split(&self, split: NodeIdx) -> bool {
+        match &self.nodes[split as usize].kind {
+            NodeKind::Split { left, right, .. } => self.present(*left) && self.present(*right),
+            _ => false,
+        }
     }
 
     /// If `t` is part of a stack, return `(its 0-based position, stack size)`.
@@ -218,7 +353,8 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
         }
     }
 
-    /// Every window in the tree (visible + hidden stack members).
+    /// Every window in the tree (visible + hidden stack members), away ones
+    /// included.
     pub fn windows(&self) -> Vec<T> {
         let mut out = Vec::with_capacity(self.index_of.len());
         if self.root != NONE {
@@ -227,8 +363,16 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
         out
     }
 
-    /// Members of any stack that are NOT the currently-focused stack member,
-    /// i.e. the windows that should be hidden by the caller.
+    /// Every window in the tree that isn't away, stack members included.
+    pub fn present_windows(&self) -> Vec<T> {
+        let mut out = self.windows();
+        out.retain(|t| !self.away.contains(t));
+        out
+    }
+
+    /// Members of any stack that aren't the one shown in its tile, i.e.
+    /// the windows that should be hidden by the caller. Away members aren't
+    /// included: they're not on screen anyway.
     pub fn hidden_in_stacks(&self) -> Vec<T> {
         let mut out = Vec::new();
         if self.root != NONE {
@@ -251,8 +395,9 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
     fn collect_hidden(&self, idx: NodeIdx, out: &mut Vec<T>) {
         match &self.nodes[idx as usize].kind {
             NodeKind::Stack { children, focused } => {
+                let shown = self.shown_in_stack(children, *focused);
                 for (i, c) in children.iter().enumerate() {
-                    if i != *focused {
+                    if Some(i) != shown && !self.away.contains(c) {
                         out.push(*c);
                     }
                 }
@@ -311,13 +456,20 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
             return;
         }
 
-        // If the focused node is a Stack, append rather than split.
-        let focus_idx = if self.focus == NONE {
-            self.first_leaf()
-        } else {
+        // If the focused node is a Stack, append rather than split. With
+        // nothing focused (every window is away), split a tile that's still
+        // here if there is one; a stack that's away is split, not joined.
+        let focus_idx = if self.focus != NONE {
             self.focus
+        } else {
+            match self.leftmost_present(self.root) {
+                NONE => self.first_leaf(),
+                found => found,
+            }
         };
-        if matches!(self.nodes[focus_idx as usize].kind, NodeKind::Stack { .. }) {
+        if matches!(self.nodes[focus_idx as usize].kind, NodeKind::Stack { .. })
+            && self.present(focus_idx)
+        {
             if let NodeKind::Stack { children, focused } = &mut self.nodes[focus_idx as usize].kind
             {
                 children.push(t);
@@ -452,6 +604,7 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
         let Some(idx) = self.index_of.remove(&t) else {
             return false;
         };
+        self.away.remove(&t);
 
         // Stack-member fast path: remove from children. If at least one
         // child remains the stack node persists; otherwise we fall through
@@ -465,8 +618,11 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
                 if *focused >= children.len() {
                     *focused = children.len() - 1;
                 }
-                // self.focus still points at this stack node, which still
-                // has at least one valid child.
+                // The stack is still there, but may now hold only away
+                // windows.
+                if self.focus == idx && !self.present(idx) {
+                    self.focus = self.nearest_present(idx);
+                }
                 return true;
             }
         }
@@ -498,10 +654,13 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
         self.free(idx);
         self.free(parent);
 
-        // Move focus to the promoted sibling's leftmost leaf-like node if
-        // the removed leaf was focused.
+        // Move focus to the promoted sibling's first tile that isn't away
+        // (or the nearest one elsewhere) if the removed leaf was focused.
         if self.focus == idx || self.focus == parent {
-            self.focus = self.leftmost_leaf(sibling);
+            self.focus = match self.leftmost_present(sibling) {
+                NONE => self.nearest_present(sibling),
+                found => found,
+            };
         }
         true
     }
@@ -591,16 +750,18 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
                     self.nodes[focus_idx as usize].kind = NodeKind::Leaf { value: children[0] };
                     true
                 } else {
-                    self.expand_stack(focus_idx, children, focused);
+                    let shown = self.shown_in_stack(&children, focused).unwrap_or(focused);
+                    self.expand_stack(focus_idx, children, shown);
                     true
                 }
             }
             NodeKind::Leaf { value } => {
                 // Try to merge with the immediate sibling first — that's
                 // what makes a single press of `Alt+G` actually produce a
-                // visible change in the common 2-tile case.
+                // visible change in the common 2-tile case. A sibling that's
+                // away isn't on screen to merge with.
                 let parent = self.nodes[focus_idx as usize].parent;
-                if parent != NONE {
+                if parent != NONE && self.present(self.sibling_of(parent, focus_idx)) {
                     let sibling_idx = self.sibling_of(parent, focus_idx);
                     let sibling_kind = self.nodes[sibling_idx as usize].kind.clone();
                     match sibling_kind {
@@ -693,16 +854,20 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
             return false;
         }
         let stack_idx = self.focus;
+        let shown = match &self.nodes[stack_idx as usize].kind {
+            NodeKind::Stack { children, focused } if children.len() > 1 => {
+                self.shown_in_stack(children, *focused)
+            }
+            _ => None,
+        };
+        let Some(shown) = shown else {
+            return false;
+        };
         let popped = if let NodeKind::Stack { children, focused } =
             &mut self.nodes[stack_idx as usize].kind
         {
-            if children.len() <= 1 {
-                return false;
-            }
-            let v = children.remove(*focused);
-            if *focused >= children.len() {
-                *focused = children.len() - 1;
-            }
+            let v = children.remove(shown);
+            *focused = shown.min(children.len() - 1);
             v
         } else {
             return false;
@@ -853,36 +1018,40 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
     /// Cycle focus forward within the currently-focused stack. Returns the
     /// new focused member, or `None` if the focus isn't on a stack.
     pub fn focus_stack_next(&mut self) -> Option<T> {
-        if self.focus == NONE {
-            return None;
-        }
-        if let NodeKind::Stack { children, focused } = &mut self.nodes[self.focus as usize].kind {
-            if children.is_empty() {
-                return None;
-            }
-            *focused = (*focused + 1) % children.len();
-            return children.get(*focused).copied();
-        }
-        None
+        self.cycle_stack(true)
     }
 
     /// Cycle focus backward within the currently-focused stack.
     pub fn focus_stack_prev(&mut self) -> Option<T> {
+        self.cycle_stack(false)
+    }
+
+    /// Step the focused stack's shown member forward or back, wrapping and
+    /// passing over members that are away.
+    fn cycle_stack(&mut self, forward: bool) -> Option<T> {
         if self.focus == NONE {
             return None;
         }
-        if let NodeKind::Stack { children, focused } = &mut self.nodes[self.focus as usize].kind {
-            if children.is_empty() {
-                return None;
-            }
-            *focused = if *focused == 0 {
-                children.len() - 1
+        let NodeKind::Stack { children, focused } = &self.nodes[self.focus as usize].kind else {
+            return None;
+        };
+        let n = children.len();
+        let mut i = self.shown_in_stack(children, *focused)?;
+        for _ in 0..n {
+            i = if forward {
+                (i + 1) % n
             } else {
-                *focused - 1
+                (i + n - 1) % n
             };
-            return children.get(*focused).copied();
+            if !self.away.contains(&children[i]) {
+                break;
+            }
         }
-        None
+        let value = children[i];
+        if let NodeKind::Stack { focused, .. } = &mut self.nodes[self.focus as usize].kind {
+            *focused = i;
+        }
+        Some(value)
     }
 
     /// Expand a multi-child stack node at `stack_idx` into a right-leaning
@@ -988,6 +1157,7 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
             }
             if let NodeKind::Split { axis, .. } = self.nodes[parent as usize].kind
                 && axis == want_axis
+                && self.is_active_split(parent)
             {
                 cur = parent;
                 break;
@@ -1019,27 +1189,33 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
     }
 
     /// Flip the axis of the split holding `t`'s tile, so it and its sibling
-    /// go from side by side to one above the other, or back. Returns
-    /// `false` for a lone tile.
+    /// go from side by side to one above the other, or back. Splits with
+    /// only away windows on the other side are passed over, as they don't
+    /// divide anything on screen. Returns `false` for a lone tile.
     pub fn toggle_split(&mut self, t: T) -> bool {
         let Some(&idx) = self.index_of.get(&t) else {
             return false;
         };
-        let parent = self.nodes[idx as usize].parent;
-        if parent == NONE {
-            return false;
-        }
-        match &mut self.nodes[parent as usize].kind {
-            NodeKind::Split { axis, .. } => {
-                *axis = axis.flip();
-                true
+        let mut cur = idx;
+        loop {
+            let parent = self.nodes[cur as usize].parent;
+            if parent == NONE {
+                return false;
             }
-            _ => false,
+            if self.is_active_split(parent) {
+                if let NodeKind::Split { axis, .. } = &mut self.nodes[parent as usize].kind {
+                    *axis = axis.flip();
+                }
+                return true;
+            }
+            cur = parent;
         }
     }
 
     /// Give every tile the same area: each split's ratio follows how many
-    /// tiles (a stack counts as one) are on each side of it.
+    /// tiles (a stack counts as one) are on each side of it. Away tiles
+    /// don't count, and a split with only away tiles on one side keeps its
+    /// ratio for when they're back.
     pub fn balance(&mut self) {
         if self.root != NONE {
             self.balance_node(self.root);
@@ -1049,11 +1225,14 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
     /// Balance the subtree at `idx`; returns how many tiles it holds.
     fn balance_node(&mut self, idx: NodeIdx) -> usize {
         let NodeKind::Split { left, right, .. } = self.nodes[idx as usize].kind else {
-            return 1;
+            return usize::from(self.present(idx));
         };
         let l = self.balance_node(left);
         let r = self.balance_node(right);
-        if let NodeKind::Split { ratio, .. } = &mut self.nodes[idx as usize].kind {
+        if l > 0
+            && r > 0
+            && let NodeKind::Split { ratio, .. } = &mut self.nodes[idx as usize].kind
+        {
             *ratio = l as f32 / (l + r) as f32;
         }
         l + r
@@ -1070,10 +1249,7 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
     }
 
     fn relayout_node(&mut self, idx: NodeIdx, area: Rect, parent_axis: Option<Axis>) {
-        let NodeKind::Split {
-            ratio, left, right, ..
-        } = self.nodes[idx as usize].kind
-        else {
+        let NodeKind::Split { left, right, .. } = self.nodes[idx as usize].kind else {
             return;
         };
         let by_aspect = if area.w >= area.h {
@@ -1088,10 +1264,7 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
         if let NodeKind::Split { axis, .. } = &mut self.nodes[idx as usize].kind {
             *axis = new_axis;
         }
-        let (l, r) = match new_axis {
-            Axis::Vertical => area.split_vertical(ratio),
-            Axis::Horizontal => area.split_horizontal(ratio),
-        };
+        let (l, r) = self.child_areas(idx, area);
         self.relayout_node(left, l, Some(new_axis));
         self.relayout_node(right, r, Some(new_axis));
     }
@@ -1124,6 +1297,7 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
             if let NodeKind::Split { axis, left, .. } = self.nodes[parent as usize].kind
                 && axis == want_axis
                 && (left == cur) == want_first
+                && self.is_active_split(parent)
             {
                 break parent;
             }
@@ -1173,27 +1347,21 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
         let leaf = |area: Rect| area.inset_each(gap.lead, gap.lead, gap.trail, gap.trail);
         match &self.nodes[idx as usize].kind {
             NodeKind::Leaf { value } => {
-                out.push((*value, leaf(area)));
+                if !self.away.contains(value) {
+                    out.push((*value, leaf(area)));
+                }
             }
             NodeKind::Stack { children, focused } => {
-                // Only the focused stack member is emitted — the others
+                // Only the shown stack member is emitted — the others
                 // share the same rect but are hidden by the host (see
                 // `hidden_in_stacks`). This keeps drag-into-stack swaps
                 // working without painting overlapped windows.
-                if let Some(v) = children.get(*focused) {
-                    out.push((*v, leaf(area)));
+                if let Some(i) = self.shown_in_stack(children, *focused) {
+                    out.push((children[i], leaf(area)));
                 }
             }
-            NodeKind::Split {
-                axis,
-                ratio,
-                left,
-                right,
-            } => {
-                let (l, r) = match axis {
-                    Axis::Vertical => area.split_vertical(*ratio),
-                    Axis::Horizontal => area.split_horizontal(*ratio),
-                };
+            NodeKind::Split { left, right, .. } => {
+                let (l, r) = self.child_areas(idx, area);
                 self.layout_node(*left, l, gap, out);
                 self.layout_node(*right, r, gap, out);
             }
@@ -1233,16 +1401,10 @@ impl<T: Copy + Eq + Hash> BspTree<T> {
         let mut area = area;
         for window in path.windows(2) {
             let (parent, child) = (window[0], window[1]);
-            let NodeKind::Split {
-                axis, ratio, left, ..
-            } = &self.nodes[parent as usize].kind
-            else {
+            let NodeKind::Split { left, .. } = &self.nodes[parent as usize].kind else {
                 return None;
             };
-            let (l, r) = match axis {
-                Axis::Vertical => area.split_vertical(*ratio),
-                Axis::Horizontal => area.split_horizontal(*ratio),
-            };
+            let (l, r) = self.child_areas(parent, area);
             area = if *left == child { l } else { r };
         }
         Some(area)
@@ -1289,17 +1451,8 @@ fn work_area_in_subtree<T: Copy + Eq + Hash>(
         if cur == target {
             return Some(area);
         }
-        if let NodeKind::Split {
-            axis,
-            ratio,
-            left,
-            right,
-        } = &tree.nodes[cur as usize].kind
-        {
-            let (l, r) = match axis {
-                Axis::Vertical => area.split_vertical(*ratio),
-                Axis::Horizontal => area.split_horizontal(*ratio),
-            };
+        if let NodeKind::Split { left, right, .. } = &tree.nodes[cur as usize].kind {
+            let (l, r) = tree.child_areas(cur, area);
             walk(tree, *left, target, l).or_else(|| walk(tree, *right, target, r))
         } else {
             None
@@ -1409,6 +1562,110 @@ mod tests {
 
         t.relayout(LayoutMode::Dwindle, wide);
         assert_eq!(rect_of(&t, wide, 0, 3).y, 0, "back to three columns");
+    }
+
+    #[test]
+    fn away_tiles_give_up_their_space_and_get_it_back() {
+        let mut t = BspTree::<u32>::new();
+        for i in 1..=4 {
+            t.insert(i, fhd());
+        }
+        t.resize(1, Direction::Right, 192, fhd());
+        let before: Vec<(u32, Rect)> = t.compute(fhd(), 8);
+
+        // 2 and 4 leave; 1 and 3 share the screen between them.
+        assert!(t.set_away(2, true));
+        assert!(t.set_away(4, true));
+        assert!(!t.set_away(4, true), "already away");
+        assert!(!t.set_away(9, true), "not in the tree");
+        let here = t.compute(fhd(), 8);
+        assert_eq!(here.iter().map(|(w, _)| *w).collect::<Vec<_>>(), [1, 3]);
+        let (r1, r3) = (rect_of(&t, fhd(), 8, 1), rect_of(&t, fhd(), 8, 3));
+        assert_eq!((r1.x, r3.right()), (8, 1912), "they fill the width");
+        assert_eq!((r1.h, r3.h), (1064, 1064), "and the height");
+        assert_eq!(t.present_windows(), [1, 3]);
+        assert_eq!(t.windows().len(), 4);
+
+        // Back in either order, every tile is where it was.
+        assert!(t.set_away(4, false));
+        assert!(t.set_away(2, false));
+        assert_eq!(t.compute(fhd(), 8), before);
+    }
+
+    #[test]
+    fn focus_passes_over_away_tiles() {
+        let mut t = BspTree::<u32>::new();
+        for i in 1..=3 {
+            t.insert(i, fhd());
+        }
+        // 3 is focused; going away hands focus to its neighbour.
+        t.set_away(3, true);
+        assert_eq!(t.focused(), Some(2));
+        t.focus(3);
+        assert_eq!(t.focused(), Some(2), "an away tile can't take focus");
+        // Navigation and moves only see tiles that are here.
+        assert_eq!(t.focus_in_direction(Direction::Right, fhd()), None);
+        assert_eq!(t.focus_in_direction(Direction::Left, fhd()), Some(1));
+        // Coming back doesn't take the focus...
+        t.set_away(3, false);
+        assert_eq!(t.focused(), Some(1));
+        // ...unless nothing has it.
+        for i in 1..=3 {
+            t.set_away(i, true);
+        }
+        assert_eq!(t.focused(), None);
+        t.set_away(2, false);
+        assert_eq!(t.focused(), Some(2));
+    }
+
+    #[test]
+    fn a_window_opened_while_the_rest_are_away_shares_when_they_return() {
+        let mut t = BspTree::<u32>::new();
+        t.insert(1, fhd());
+        t.insert(2, fhd());
+        t.set_away(1, true);
+        t.set_away(2, true);
+        t.insert(3, fhd());
+        assert_eq!(t.focused(), Some(3));
+        assert_eq!(rect_of(&t, fhd(), 0, 3), fhd(), "alone on screen");
+        t.set_away(1, false);
+        t.set_away(2, false);
+        let total: i32 = t.compute(fhd(), 0).iter().map(|(_, r)| r.w * r.h).sum();
+        assert_eq!(total, fhd().w * fhd().h, "three tiles fill the screen");
+        assert_eq!(t.compute(fhd(), 0).len(), 3);
+    }
+
+    #[test]
+    fn resize_and_balance_leave_collapsed_splits_alone() {
+        let mut t = BspTree::<u32>::new();
+        for i in 1..=3 {
+            t.insert(i, fhd());
+        }
+        let before = t.compute(fhd(), 0);
+        t.set_away(1, true);
+        // 2 and 3 are one above the other; nothing is beside them now.
+        t.resize(2, Direction::Right, 200, fhd());
+        t.balance();
+        t.set_away(1, false);
+        assert_eq!(t.compute(fhd(), 0), before);
+    }
+
+    #[test]
+    fn stacks_show_a_member_that_is_here() {
+        let mut t = BspTree::<u32>::new();
+        t.insert(1, fhd());
+        t.toggle_stack_focused();
+        t.insert(2, fhd());
+        t.insert(3, fhd());
+        // 3 is shown; it leaves and another member takes the tile.
+        t.set_away(3, true);
+        assert_eq!(t.focused(), Some(1));
+        assert_eq!(t.compute(fhd(), 0), [(1, fhd())]);
+        assert_eq!(t.hidden_in_stacks(), [2], "the away member isn't hidden");
+        // Cycling passes over it.
+        assert_eq!(t.focus_stack_next(), Some(2));
+        assert_eq!(t.focus_stack_next(), Some(1));
+        assert_eq!(t.focus_stack_prev(), Some(2));
     }
 
     #[test]

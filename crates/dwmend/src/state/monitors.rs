@@ -665,6 +665,24 @@ mod tests {
     }
 
     #[test]
+    fn a_stack_member_back_from_another_desktop_leaves_the_focused_one_shown() {
+        let mut wm = two_monitors();
+        let ws2 = wm.workspaces.get_mut(&WorkspaceId(2)).unwrap();
+        ws2.tree.focus(WindowId(8));
+        ws2.tree.toggle_stack_focused();
+        // 8 was shown; it went to another desktop and the user moved on to 9.
+        ws2.tree.set_away(WindowId(8), true);
+        assert_eq!(ws2.tree.focused(), Some(WindowId(9)));
+        wm.focused_window = Some(WindowId(9));
+
+        // Retiling the fake windows fails, but the layout has changed by then.
+        let _ = wm.window_back_on_desktop(WindowId(8));
+        let tree = &wm.workspaces[&WorkspaceId(2)].tree;
+        assert_eq!(tree.focused(), Some(WindowId(9)));
+        assert_eq!(tree.hidden_in_stacks(), [WindowId(8)]);
+    }
+
+    #[test]
     fn move_carries_a_tile_onto_the_next_monitor_beside_the_nearest_tile() {
         let mut wm = two_monitors();
         // Moving the fake windows fails, but the layout has changed by then.

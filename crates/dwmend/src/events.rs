@@ -102,20 +102,31 @@ pub fn handle(wm: &mut WindowManager, rules: &[Rule], event: WinEvent) -> bool {
             }
         }
         WinEvent::Cloaked(h) => {
+            let id = WindowId(h);
+            if !wm.windows.contains_key(&id) {
+                return false;
+            }
+            // The shell cloaks the windows of a virtual desktop the user
+            // switched away from (or moved the window to). A tile keeps its
+            // place for when it's back.
+            if Window(h).is_cloaked_by_shell() && wm.window_left_desktop(id).unwrap_or(false) {
+                return true;
+            }
             // Another way to tray-minimise on modern Win11 (some apps cloak
             // via DWM rather than calling ShowWindow). Same handling as
             // Hidden: yield the slot + transfer focus.
-            let id = WindowId(h);
-            if wm.windows.contains_key(&id) {
-                let _ = wm.soft_remove(id);
-                return true;
-            }
-            false
+            let _ = wm.soft_remove(id);
+            true
         }
         WinEvent::Uncloaked(h) => {
             let id = WindowId(h);
             if wm.windows.contains_key(&id) {
-                let _ = wm.soft_restore(id);
+                if wm.is_away(id) {
+                    let _ = wm.window_back_on_desktop(id);
+                    wm.check_fullscreen(id);
+                } else {
+                    let _ = wm.soft_restore(id);
+                }
                 return true;
             }
             // OS uncloaked a window we don't know about — it may now be
