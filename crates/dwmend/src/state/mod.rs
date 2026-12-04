@@ -96,6 +96,12 @@ pub struct WindowManager {
     /// Workspaces waiting for a retile while a scan admits many windows at
     /// once (see [`Self::defer_retiles`]); `None` when retiles run at once.
     deferred_retiles: Option<BTreeSet<WorkspaceId>>,
+    /// Write the crash-recovery snapshot before hiding a window it doesn't
+    /// list yet (see [`Self::record_before_hiding`]). Off until the daemon
+    /// has dealt with the previous session's snapshot, and in tests.
+    pub snapshot_ahead: bool,
+    /// The windows the snapshot on disk lists, sorted.
+    recorded_hidden: Vec<isize>,
 }
 
 impl WindowManager {
@@ -154,6 +160,8 @@ impl WindowManager {
             on_hidden_activation: HiddenActivationBehaviour::default(),
             paused: false,
             deferred_retiles: None,
+            snapshot_ahead: false,
+            recorded_hidden: Vec::new(),
         })
     }
 

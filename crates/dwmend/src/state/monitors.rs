@@ -455,6 +455,7 @@ impl WindowManager {
                         .get(ws_id)
                         .map(|w| w.all_windows())
                         .unwrap_or_default();
+                    self.record_before_hiding(&ids);
                     for id in &ids {
                         self.hide_managed(*id);
                     }
@@ -500,6 +501,7 @@ impl WindowManager {
                         .get(orphan_ws)
                         .map(|w| w.all_windows())
                         .unwrap_or_default();
+                    self.record_before_hiding(&ids);
                     for id in &ids {
                         self.hide_managed(*id);
                     }

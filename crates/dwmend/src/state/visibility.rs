@@ -13,6 +13,36 @@ use color_eyre::Result;
 use std::time::Instant;
 
 impl WindowManager {
+    /// Make sure the crash-recovery snapshot lists `ids` before they're
+    /// hidden, writing it now if it doesn't. The periodic snapshot runs
+    /// after each command, so without this a crash or hang partway through
+    /// a workspace switch would leave the windows it had just hidden out of
+    /// the snapshot, and the next start couldn't show them again. Callers
+    /// about to hide several windows pass them all, for a single write.
+    pub(super) fn record_before_hiding(&mut self, ids: &[WindowId]) {
+        if !self.snapshot_ahead
+            || ids
+                .iter()
+                .all(|id| self.recorded_hidden.binary_search(&id.0).is_ok())
+        {
+            return;
+        }
+        let mut all = self.hidden_window_ids();
+        all.extend(ids.iter().map(|id| id.0));
+        all.sort_unstable();
+        all.dedup();
+        match crate::recovery::save_ahead(&all) {
+            Ok(()) => self.recorded_hidden = all,
+            Err(e) => tracing::warn!(error = %e, "recovery snapshot write failed"),
+        }
+    }
+
+    /// The periodic snapshot has queued `ids` (sorted), the exact hidden
+    /// set, which replaces what's on disk.
+    pub fn snapshot_queued(&mut self, ids: Vec<isize>) {
+        self.recorded_hidden = ids;
+    }
+
     /// Hide a managed window (its workspace left the screen, or it's behind
     /// its stack's focused member). No-op if DWMend already hid it.
     pub(super) fn hide_managed(&mut self, id: WindowId) {
@@ -24,6 +54,10 @@ impl WindowManager {
     /// Hide a managed window even if DWMend already counts it as hidden, for
     /// when an app has shown it again behind DWMend's back.
     pub fn force_hide(&mut self, id: WindowId) {
+        if !self.windows.contains_key(&id) {
+            return;
+        }
+        self.record_before_hiding(&[id]);
         let Some(mw) = self.windows.get_mut(&id) else {
             return;
         };

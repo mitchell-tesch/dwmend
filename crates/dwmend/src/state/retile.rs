@@ -146,6 +146,7 @@ impl WindowManager {
         // Step 3: hide non-focused stack members. `hide_managed` records the
         // hide so the WinEvent listener doesn't mistake it for the app
         // minimising to the tray.
+        self.record_before_hiding(&plan.hidden_in_stacks);
         for id in &plan.hidden_in_stacks {
             self.hide_managed(*id);
         }

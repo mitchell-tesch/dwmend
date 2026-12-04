@@ -287,6 +287,8 @@ pub fn run_daemon() -> Result<()> {
             format!("Recovered {recovered} hidden windows"),
         );
     }
+    // From here on, a window is in the snapshot before it's hidden.
+    wm.snapshot_ahead = true;
 
     // Initial top-level scan. Every window is admitted before anything is
     // moved, so each one moves once.
@@ -760,7 +762,10 @@ pub fn run_daemon() -> Result<()> {
             // hides or shows windows, so most ticks skip the write entirely;
             // checking every second keeps a crash right after a switch from
             // losing track of the windows it just hid.
-            let ids = wm.lock().hidden_window_ids();
+            let (generation, ids) = {
+                let wm = wm.lock();
+                (recovery::next_generation(), wm.hidden_window_ids())
+            };
             if ids != last_saved_ids {
                 // Hand off to the dedicated writer thread so the disk
                 // path is fully off the event loop. The fallback (sync
@@ -768,10 +773,11 @@ pub fn run_daemon() -> Result<()> {
                 // boot — in that case we accept the legacy stall risk
                 // rather than losing the snapshot entirely.
                 let queued = match recovery_writer.as_ref() {
-                    Some(w) => w.submit(ids.clone()),
-                    None => recovery::save_ids(&ids).is_ok(),
+                    Some(w) => w.submit(generation, ids.clone()),
+                    None => recovery::save_at(generation, &ids).is_ok(),
                 };
                 if queued {
+                    wm.lock().snapshot_queued(ids.clone());
                     last_saved_ids = ids;
                 }
             }

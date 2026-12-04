@@ -203,6 +203,7 @@ impl WindowManager {
         // cross-process on Windows 11; ShowWindow works for all apps and
         // also removes them from the taskbar while hidden — standard
         // workspace semantics.
+        self.record_before_hiding(&outgoing_ids);
         for id in &outgoing_ids {
             self.hide_managed(*id);
         }

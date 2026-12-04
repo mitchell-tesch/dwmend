@@ -33,14 +33,28 @@
 //! sorted id-list each tick; the worker drains, coalesces, and writes.
 //! The bounded(1) channel intentionally drops on overflow — a newer
 //! snapshot supersedes any pending older one.
+//!
+//! ## Writing ahead of a hide
+//!
+//! The tick runs after each command, so on its own it would miss windows
+//! hidden by a command that crashed or hung partway through (a workspace
+//! switch hides the old workspace before showing the new one). So before
+//! DWMend hides a window the snapshot doesn't list yet, it writes the
+//! snapshot synchronously ([`save_ahead`], from
+//! `WindowManager::record_before_hiding`): one write per workspace switch
+//! at most. Every write carries a generation number, and an older one is
+//! skipped, so the writer thread can't replace a newer list with a stale
+//! one.
 use crate::config::data_dir;
 use crate::state::WindowManager;
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use crossbeam_channel::{Sender, TrySendError, bounded};
 use dwmend_platform::window::Window;
+use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::JoinHandle;
 
 /// A hidden window as recorded in the snapshot.
@@ -110,7 +124,37 @@ pub fn save_ids(ids: &[isize]) -> Result<()> {
 /// the event loop while holding `wm.lock()` — copy the ids first and use
 /// `save_ids` instead.
 pub fn save(wm: &WindowManager) -> Result<()> {
-    save_ids(&wm.hidden_window_ids())
+    save_at(next_generation(), &wm.hidden_window_ids())
+}
+
+/// Orders snapshot writes. The periodic writer thread and
+/// [`save_ahead`] both write the file; each snapshot takes a number when
+/// it's captured (under the WM lock), and one older than the last written
+/// is skipped, so a slow periodic write can't replace a newer list.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+/// The generation on disk. Held for the whole write.
+static WRITTEN: Mutex<u64> = Mutex::new(0);
+
+/// Number a snapshot being captured now.
+pub fn next_generation() -> u64 {
+    GENERATION.fetch_add(1, Ordering::SeqCst) + 1
+}
+
+/// Write snapshot `generation` unless a newer one is already on disk.
+pub fn save_at(generation: u64, ids: &[isize]) -> Result<()> {
+    let mut written = WRITTEN.lock();
+    if generation <= *written {
+        return Ok(());
+    }
+    save_ids(ids)?;
+    *written = generation;
+    Ok(())
+}
+
+/// Write `ids` now, before the windows are hidden (see
+/// `WindowManager::record_before_hiding`). Runs on the caller's thread.
+pub fn save_ahead(ids: &[isize]) -> Result<()> {
+    save_at(next_generation(), ids)
 }
 
 /// Called at daemon startup, before anything overwrites the snapshot. A
@@ -212,7 +256,7 @@ pub fn run_restore() -> Result<()> {
 /// [`Writer::shutdown`]) closes the channel; the worker drains its
 /// remaining queue and exits.
 pub struct Writer {
-    tx: Sender<Vec<isize>>,
+    tx: Sender<(u64, Vec<isize>)>,
     handle: Option<JoinHandle<()>>,
 }
 
@@ -221,7 +265,7 @@ impl Writer {
     /// from a bounded(1) channel, coalesces consecutive items (always
     /// taking the latest), and writes to `hwnds.json`.
     pub fn start() -> Result<Self> {
-        let (tx, rx) = bounded::<Vec<isize>>(1);
+        let (tx, rx) = bounded::<(u64, Vec<isize>)>(1);
         let handle = std::thread::Builder::new()
             .name("dwmend-recovery-writer".into())
             .spawn(move || {
@@ -232,7 +276,7 @@ impl Writer {
                     while let Ok(newer) = rx.try_recv() {
                         latest = newer;
                     }
-                    if let Err(e) = save_ids(&latest) {
+                    if let Err(e) = save_at(latest.0, &latest.1) {
                         tracing::warn!(error = %e, "recovery snapshot write failed");
                     }
                 }
@@ -249,8 +293,8 @@ impl Writer {
     /// snapshot was queued, `false` if the worker is still busy with a
     /// previous write (in which case the caller should retry next tick
     /// rather than treating the write as having happened).
-    pub fn submit(&self, ids: Vec<isize>) -> bool {
-        match self.tx.try_send(ids) {
+    pub fn submit(&self, generation: u64, ids: Vec<isize>) -> bool {
+        match self.tx.try_send((generation, ids)) {
             Ok(()) => true,
             Err(TrySendError::Full(_)) => {
                 // Worker still flushing the previous snapshot — typical
@@ -271,7 +315,7 @@ impl Writer {
     pub fn shutdown(&mut self) {
         // Replacing `tx` with a closed channel drops the original sender
         // and lets the worker observe the disconnect on its next recv.
-        let (closed_tx, closed_rx) = bounded::<Vec<isize>>(0);
+        let (closed_tx, closed_rx) = bounded::<(u64, Vec<isize>)>(0);
         drop(closed_rx);
         let live = std::mem::replace(&mut self.tx, closed_tx);
         drop(live);
