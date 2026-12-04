@@ -344,20 +344,30 @@ pub fn show(level: ToastLevel, text: String) {
             .or_else(|| MONITORS.lock().first().map(|s| s.monitor_id.clone()))
     };
     let Some(mid) = mid else {
+        log_toast(level, &text, false);
         return;
     };
     show_on(level, text, &mid);
+}
+
+/// Every toast is logged, shown or not, so scripts can tell one was raised.
+fn log_toast(level: ToastLevel, text: &str, shown: bool) {
+    let level = match level {
+        ToastLevel::Info => "info",
+        ToastLevel::Warn => "warn",
+        ToastLevel::Error => "error",
+    };
+    tracing::info!(level, text, shown, "toast");
 }
 
 /// Display a toast on a specific monitor. Use this when the caller
 /// already knows which monitor should receive the message (e.g. a
 /// per-monitor diagnostic).
 pub fn show_on(level: ToastLevel, text: String, monitor_id: &str) {
-    if !ENABLED.load(Ordering::Relaxed) {
-        return;
-    }
     let tid = LISTENER_TID.load(Ordering::SeqCst) as u32;
-    if tid == 0 {
+    let shown = ENABLED.load(Ordering::Relaxed) && tid != 0;
+    log_toast(level, &text, shown);
+    if !shown {
         return;
     }
     {

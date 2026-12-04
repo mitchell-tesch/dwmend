@@ -149,7 +149,8 @@ cargo build --workspace --release
 On first launch a default config is emitted to
 `%APPDATA%\dwmend\config.toml`. Logs go to
 `%LOCALAPPDATA%\dwmend\dwmend.<date>.log`, one file per day (UTC); the
-newest 14 are kept.
+newest 14 are kept. Every toast is logged too, as a `toast` line with its
+level and text, even with notifications switched off.
 
 ## Default hotkeys
 
