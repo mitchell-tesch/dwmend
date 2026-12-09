@@ -22,8 +22,9 @@ workspace_count = 10
 #   "focus_other_monitor" -> just focus the other monitor.
 on_workspace_already_visible = "swap"
 
-# Color of the focused-window highlight overlay frame, as #RRGGBB.
-focused_border_color   = "#4FC3F7"
+# Color of the focused-window highlight overlay frame, as #RRGGBB. Leave it
+# unset to use the Windows accent colour (see [theme]).
+# focused_border_color = "#0078D4"
 # Thickness in pixels of the focused-window highlight overlay drawn around
 # the active tile. 0 disables the overlay entirely.
 # Recommended values: 3-6 px.
@@ -54,6 +55,18 @@ mod = "ALT"
 # workspace number, e.g. { 1 = "web", 2 = "code", 5 = "chat" }.
 workspace_names = {}
 
+[theme]
+# Every colour DWMend draws (the bar, focus border, toasts and peek)
+# follows the Windows theme, and changes with it, unless set in this file.
+# Light or dark: "system" follows Windows' mode (Settings > Personalisation >
+# Colours > "Choose your default Windows mode"); or "dark" / "light".
+mode   = "system"
+# "system" follows the Windows accent colour; or a "#RRGGBB" colour.
+accent = "system"
+# Colours DWMend v0.2 and earlier wrote into every new config, such as
+# [bar.colors] background = "#1E1E2E", count as unset, so older configs
+# follow the theme too. Change a value slightly to keep the old look.
+
 [bar]
 # Bar height in pixels. The bar registers with Windows as an app bar, so
 # the work area (and maximised windows) leave room for it.
@@ -72,14 +85,13 @@ show_pause_indicator = true
 show_layout          = true
 
 [bar.colors]
-# Bar theme. Each value is a "#RRGGBB" string; bad colors fall back to
-# the defaults below with a warning in the log.
-background      = "#1E1E2E"
-foreground      = "#C0C0C0"
-active_bg       = "#4FC3F7"
-active_fg       = "#101018"
-visible_outline = "#808080"
-dim_fg          = "#606060"
+# Each colour is a "#RRGGBB" string, and follows the theme while unset, e.g.
+# background = "#202020"   # the bar (taskbar colour)
+# foreground = "#FFFFFF"   # text
+# active_bg = "#0078D4"    # the focused workspace's pill (accent)
+# active_fg = "#FFFFFF"    # its text (black or white, whichever reads)
+# visible_outline = "#0078D4"  # outline of a workspace on another monitor
+# dim_fg = "#8A8A8A"       # empty workspaces
 
 [notifications]
 # Transient on-screen pop-ups (config reloaded, keybinding failures,
@@ -96,13 +108,14 @@ max_concurrent = 3
 anchor         = "top_right"
 
 [notifications.colors]
-# Severity palette. Bad strings fall back to the built-in defaults.
-info_bg  = "#4FC3F7"
-info_fg  = "#101018"
-warn_bg  = "#F9A825"
-warn_fg  = "#101018"
-error_bg = "#E53935"
-error_fg = "#FFFFFF"
+# Severity palette, "#RRGGBB". Unset, info follows the accent colour and
+# warn / error are amber / red, e.g.
+# info_bg  = "#0078D4"
+# info_fg  = "#FFFFFF"
+# warn_bg  = "#FCE100"
+# warn_fg  = "#000000"
+# error_bg = "#C42B1C"
+# error_fg = "#F0F0F0"
 
 [peek]
 # Window-peek picker overlay (sticky mode). Opens with the
@@ -125,10 +138,11 @@ cell_min_w    = 140
 cell_max_w    = 280
 # Show window titles below each thumbnail.
 show_titles   = true
-# Overlay theme. Empty `highlight` = follow `general.focused_border_color`.
-background    = "#1E1E2E"
-foreground    = "#C0C0C0"
-highlight     = ""
+# Overlay colours, "#RRGGBB"; unset, they follow the theme. An unset
+# highlight follows `general.focused_border_color`.
+# background = "#2C2C2C"
+# foreground = "#FFFFFF"
+# highlight  = "#0078D4"
 
 [keybindings]
 # Modifier names accepted: "SUPER" (Win), "ALT", "CTRL", "SHIFT", and

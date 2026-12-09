@@ -16,6 +16,7 @@ pub mod keyboard;
 pub mod monitor;
 pub mod rect;
 pub mod shutdown;
+pub mod theme;
 pub mod window;
 pub mod winevent;
 

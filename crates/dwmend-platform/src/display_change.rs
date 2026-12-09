@@ -1,6 +1,7 @@
 //! Hidden top-level window that translates `WM_DISPLAYCHANGE` and
 //! `WM_SETTINGCHANGE` into events on the main channel, so a monitor hot-plug
-//! or DPI change triggers a re-enumerate.
+//! or DPI change triggers a re-enumerate, and a Windows theme change
+//! (light/dark mode, accent colour, high contrast) a re-colour.
 //!
 //! Why a top-level window (and not a message-only HWND_MESSAGE window)?
 //! Per Microsoft docs, `WM_DISPLAYCHANGE` is "only sent to top-level windows"
@@ -27,16 +28,20 @@ use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
-    RegisterClassExW, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_ENDSESSION, WM_SETTINGCHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    RegisterClassExW, SPI_SETHIGHCONTRAST, TranslateMessage, WM_CLOSE, WM_DESTROY,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION,
+    WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_OVERLAPPED,
 };
 use windows::core::PCWSTR;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayEvent {
     /// Display topology changed — count, resolution, or DPI moved.
     TopologyChanged,
+    /// The Windows theme changed: light/dark mode, the accent colour or
+    /// high contrast (see [`crate::theme`]).
+    ThemeChanged,
 }
 
 static EVENT_TX: std::sync::OnceLock<Sender<DisplayEvent>> = std::sync::OnceLock::new();
@@ -212,6 +217,20 @@ unsafe extern "system" fn wnd_proc(
             {
                 let _ = tx.try_send(DisplayEvent::TopologyChanged);
             }
+            // SAFETY: for WM_SETTINGCHANGE, lparam is null or a
+            // null-terminated string naming the changed area.
+            if (wparam.0 as u32 == SPI_SETHIGHCONTRAST.0
+                || unsafe { is_settings_area(lparam, "ImmersiveColorSet") })
+                && let Some(tx) = EVENT_TX.get()
+            {
+                let _ = tx.try_send(DisplayEvent::ThemeChanged);
+            }
+            LRESULT(0)
+        }
+        WM_SYSCOLORCHANGE | WM_DWMCOLORIZATIONCOLORCHANGED => {
+            if let Some(tx) = EVENT_TX.get() {
+                let _ = tx.try_send(DisplayEvent::ThemeChanged);
+            }
             LRESULT(0)
         }
         WM_CLOSE => {
@@ -236,6 +255,20 @@ unsafe extern "system" fn wnd_proc(
         // SAFETY: DefWindowProcW is the documented fallback handler.
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
+}
+
+/// Whether a `WM_SETTINGCHANGE` lparam names `area` (case-insensitively).
+///
+/// # Safety
+/// `lparam` must be null or point to a null-terminated UTF-16 string.
+unsafe fn is_settings_area(lparam: LPARAM, area: &str) -> bool {
+    if lparam.0 == 0 {
+        return false;
+    }
+    // SAFETY: the caller guarantees a null-terminated string.
+    let name = PCWSTR(lparam.0 as *const u16);
+    let name = unsafe { name.as_wide() };
+    String::from_utf16(name).is_ok_and(|s| s.eq_ignore_ascii_case(area))
 }
 
 /// Convert a byte literal ending in `\0` to a Vec<u16> null-terminated wstr.

@@ -20,6 +20,9 @@ use std::path::Path;
 #[serde(default)]
 pub struct Config {
     pub general: General,
+    /// Whether colours follow Windows' light/dark mode and accent colour.
+    /// Every colour key elsewhere overrides the theme when set.
+    pub theme: Theme,
     /// Status bar customisation: height, per-segment toggles, colours.
     /// All fields default to the v0.1 hard-coded values, so omitting
     /// the `[bar]` section keeps the previous look exactly.
@@ -58,6 +61,7 @@ pub struct General {
     pub workspace_count: u32,
     pub on_workspace_already_visible: AlreadyVisible,
     /// Color of the focused-window highlight overlay, as `"#RRGGBB"`.
+    /// Empty follows the theme's accent.
     pub focused_border_color: String,
     /// Thickness in pixels of the focused-window highlight overlay.
     /// Set to 0 to disable the overlay entirely.
@@ -130,7 +134,7 @@ impl Default for General {
             outer_gap_left: 0,
             workspace_count: 10,
             on_workspace_already_visible: AlreadyVisible::Swap,
-            focused_border_color: "#4FC3F7".to_string(),
+            focused_border_color: String::new(),
             border_width: 3,
             corner_radius: dwmend_platform::focus_border::DEFAULT_RADIUS,
             bar_enabled: true,
@@ -196,9 +200,9 @@ impl Default for Bar {
 }
 
 /// `[bar.colors]` sub-table. Each value is an `"#RRGGBB"` string parsed
-/// via [`parse_border_color`] at apply time. The defaults reproduce the
-/// pre-config-driven look exactly so omitting the section is a no-op.
-#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+/// via [`parse_border_color`] at apply time; an empty one (the default)
+/// follows the theme.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct BarColorsConfig {
     /// Bar background fill.
@@ -215,19 +219,6 @@ pub struct BarColorsConfig {
     pub visible_outline: String,
     /// Dimmed text used for empty inactive workspaces.
     pub dim_fg: String,
-}
-
-impl Default for BarColorsConfig {
-    fn default() -> Self {
-        Self {
-            background: "#1E1E2E".to_string(),
-            foreground: "#C0C0C0".to_string(),
-            active_bg: "#4FC3F7".to_string(),
-            active_fg: "#101018".to_string(),
-            visible_outline: "#808080".to_string(),
-            dim_fg: "#606060".to_string(),
-        }
-    }
 }
 
 /// Notification toast subsystem settings. Mirrors the runtime shape of
@@ -277,10 +268,9 @@ pub enum NotificationAnchor {
 }
 
 /// `[notifications.colors]` sub-table. Each value is a `"#RRGGBB"`
-/// string parsed at apply time. The defaults give info=sky-blue,
-/// warn=amber, error=red, all with text colours that contrast against
-/// the fill.
-#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+/// string parsed at apply time; an empty one (the default) follows the
+/// theme: info in the accent colour, warn amber and error red.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct NotificationColors {
     pub info_bg: String,
@@ -289,19 +279,6 @@ pub struct NotificationColors {
     pub warn_fg: String,
     pub error_bg: String,
     pub error_fg: String,
-}
-
-impl Default for NotificationColors {
-    fn default() -> Self {
-        Self {
-            info_bg: "#4FC3F7".to_string(),
-            info_fg: "#101018".to_string(),
-            warn_bg: "#F9A825".to_string(),
-            warn_fg: "#101018".to_string(),
-            error_bg: "#E53935".to_string(),
-            error_fg: "#FFFFFF".to_string(),
-        }
-    }
 }
 
 /// Window-peek overlay settings. Mirrors the runtime
@@ -322,9 +299,11 @@ pub struct Peek {
     pub cell_max_w: i32,
     /// Show window titles below each thumbnail.
     pub show_titles: bool,
-    /// Background fill of the overlay (`"#RRGGBB"`).
+    /// Background fill of the overlay (`"#RRGGBB"`). Empty follows the
+    /// theme.
     pub background: String,
-    /// Default text colour (titles + footer hint).
+    /// Default text colour (titles + footer hint). Empty follows the
+    /// theme.
     pub foreground: String,
     /// Highlight ring colour around the selected cell. Empty
     /// string means "use general.focused_border_color".
@@ -340,11 +319,51 @@ impl Default for Peek {
             cell_min_w: 140,
             cell_max_w: 280,
             show_titles: true,
-            background: "#1E1E2E".to_string(),
-            foreground: "#C0C0C0".to_string(),
+            background: String::new(),
+            foreground: String::new(),
             highlight: String::new(),
         }
     }
+}
+
+/// `[theme]`: what the colours left unset elsewhere follow.
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(default)]
+pub struct Theme {
+    pub mode: ThemeMode,
+    /// `"system"` for Windows' accent colour, or `"#RRGGBB"`.
+    pub accent: String,
+}
+
+impl Default for Theme {
+    fn default() -> Self {
+        Self {
+            mode: ThemeMode::System,
+            accent: "system".to_string(),
+        }
+    }
+}
+
+impl Theme {
+    /// The accent set in the config, or `None` to follow Windows (also
+    /// when the value doesn't parse, which [`Config::problems`] reports).
+    pub fn accent_override(&self) -> Option<u32> {
+        if self.accent.trim().eq_ignore_ascii_case("system") {
+            return None;
+        }
+        parse_border_color(&self.accent).ok()
+    }
+}
+
+/// `[theme] mode`.
+#[derive(Debug, Deserialize, Clone, Copy, Default, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemeMode {
+    /// Follow Windows' mode (the taskbar's, under "Choose your mode").
+    #[default]
+    System,
+    Dark,
+    Light,
 }
 
 /// Parse a `"#RRGGBB"` (or `"RRGGBB"`) string into a Win32 `COLORREF`
@@ -493,7 +512,40 @@ impl Config {
         crate::hotkey::parse_modifiers(&cfg.general.modifier)
             .map_err(|e| format!("[general] mod: {e}"))?;
         cfg.clamp_sizes();
+        cfg.forget_v02_default_colors();
         Ok(cfg)
+    }
+
+    /// Up to v0.2 DWMend wrote its whole default config on first run,
+    /// colours included, so every existing config pins the old palette. A
+    /// colour still at its old default is taken as unset, so it follows the
+    /// theme like a new config's.
+    fn forget_v02_default_colors(&mut self) {
+        let bar = &mut self.bar.colors;
+        let toast = &mut self.notifications.colors;
+        let peek = &mut self.peek;
+        let old_defaults: [(&mut String, &str); 15] = [
+            (&mut self.general.focused_border_color, "#4FC3F7"),
+            (&mut bar.background, "#1E1E2E"),
+            (&mut bar.foreground, "#C0C0C0"),
+            (&mut bar.active_bg, "#4FC3F7"),
+            (&mut bar.active_fg, "#101018"),
+            (&mut bar.visible_outline, "#808080"),
+            (&mut bar.dim_fg, "#606060"),
+            (&mut toast.info_bg, "#4FC3F7"),
+            (&mut toast.info_fg, "#101018"),
+            (&mut toast.warn_bg, "#F9A825"),
+            (&mut toast.warn_fg, "#101018"),
+            (&mut toast.error_bg, "#E53935"),
+            (&mut toast.error_fg, "#FFFFFF"),
+            (&mut peek.background, "#1E1E2E"),
+            (&mut peek.foreground, "#C0C0C0"),
+        ];
+        for (value, old) in old_defaults {
+            if parse_border_color(value).ok() == parse_border_color(old).ok() {
+                value.clear();
+            }
+        }
     }
 
     /// Pull every size into a range DWMend can lay out, so a typo such as
@@ -625,13 +677,21 @@ impl Config {
             ("peek.highlight", &peek.highlight),
         ];
         for (name, value) in colors {
-            // An empty peek highlight means "follow focused_border_color".
-            if name == "peek.highlight" && value.is_empty() {
+            // Empty follows the theme.
+            if value.trim().is_empty() {
                 continue;
             }
             if let Err(e) = parse_border_color(value) {
                 problems.push(format!("{name} = \"{value}\": {e}"));
             }
+        }
+        let accent = &self.theme.accent;
+        if !accent.trim().eq_ignore_ascii_case("system")
+            && let Err(e) = parse_border_color(accent)
+        {
+            problems.push(format!(
+                "theme.accent = \"{accent}\" isn't \"system\" or a colour: {e}"
+            ));
         }
         problems
     }
@@ -1004,11 +1064,41 @@ mod tests {
             format!("{:?}", shipped.notifications)
         );
         assert_eq!(format!("{:?}", omitted.peek), format!("{:?}", shipped.peek));
+        assert_eq!(omitted.theme, shipped.theme);
     }
 
     #[test]
     fn the_shipped_config_has_no_problems() {
         assert_eq!(Config::builtin_default().problems(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn the_shipped_colour_examples_take_effect_when_uncommented() {
+        let example = Regex::new(r##"(?m)^# (\w+\s*=\s*"#[0-9A-Fa-f]{6}")"##).unwrap();
+        let text = example.replace_all(DEFAULT_CONFIG_TOML, "$1");
+        let cfg = Config::parse(&text).unwrap();
+        assert_eq!(cfg.problems(), Vec::<String>::new());
+        let (bar, toast, peek) = (&cfg.bar.colors, &cfg.notifications.colors, &cfg.peek);
+        for value in [
+            &cfg.general.focused_border_color,
+            &bar.background,
+            &bar.foreground,
+            &bar.active_bg,
+            &bar.active_fg,
+            &bar.visible_outline,
+            &bar.dim_fg,
+            &toast.info_bg,
+            &toast.info_fg,
+            &toast.warn_bg,
+            &toast.warn_fg,
+            &toast.error_bg,
+            &toast.error_fg,
+            &peek.background,
+            &peek.foreground,
+            &peek.highlight,
+        ] {
+            assert!(!value.is_empty(), "an example was cleared or missing");
+        }
     }
 
     #[test]

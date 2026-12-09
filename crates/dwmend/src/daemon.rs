@@ -21,7 +21,7 @@
 use crate::commands::{Command, admit, dispatch, resync_after_pause};
 use crate::state::{Gaps, WindowManager};
 use crate::{
-    broadcast, config, events, filter, hotkey, ipc, reaper, recovery, runtime, ui, watcher,
+    broadcast, config, events, filter, hotkey, ipc, reaper, recovery, runtime, theme, ui, watcher,
 };
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
@@ -171,7 +171,7 @@ pub fn run_daemon() -> Result<()> {
     // A broken config must not stop DWMend from starting: run on the
     // built-in defaults and report the problem once toasts are up. Saving a
     // fixed config hot-reloads it.
-    let (cfg, mut rules, config_error) = load_startup_config(&config_path);
+    let (mut cfg, mut rules, config_error) = load_startup_config(&config_path);
     // The bar's height is tracked so a config reload can tell when it
     // changes (0 while the bar is off) and resize or toggle the bars.
     let mut bar_height = if cfg.general.bar_enabled {
@@ -180,8 +180,9 @@ pub fn run_daemon() -> Result<()> {
         0
     };
     let gaps = compose_gaps(&cfg);
-    let border_color = parse_focus_color(&cfg);
-    let bar_colors = parse_bar_colors(&cfg.bar);
+    // Colours follow the Windows theme where the config doesn't set them,
+    // and are re-resolved when the theme changes.
+    let mut palette = theme::resolve(&cfg, &dwmend_platform::theme::read());
     let bar_segments = bar_segments_from_cfg(&cfg.bar);
 
     // ---- platform listeners ----------------------------------------------
@@ -192,7 +193,7 @@ pub fn run_daemon() -> Result<()> {
     if cfg.general.border_width > 0
         && let Err(e) = dwmend_platform::focus_border::start(
             cfg.general.border_width,
-            border_color,
+            palette.border,
             cfg.general.corner_radius,
         )
     {
@@ -252,7 +253,7 @@ pub fn run_daemon() -> Result<()> {
                 bounds: m.bounds,
             })
             .collect();
-        if let Err(e) = ui::bar::start(specs, bar_height, bar_colors) {
+        if let Err(e) = ui::bar::start(specs, bar_height, palette.bar) {
             tracing::warn!(error = %e, "status bar init failed; continuing without bar");
         } else {
             ui::bar::set_segments(bar_segments);
@@ -262,7 +263,7 @@ pub fn run_daemon() -> Result<()> {
     // ---- notifications --------------------------------------------------
     // Failure is non-fatal: a missing toast subsystem only loses the
     // pop-up feedback; everything still logs as before.
-    let toast_cfg = parse_toast_config(&cfg.notifications);
+    let toast_cfg = parse_toast_config(&cfg.notifications, &palette);
     let toast_specs = build_toast_specs(&monitor_infos);
     if let Err(e) = ui::toast::start(toast_specs, toast_cfg) {
         tracing::warn!(error = %e, "toast subsystem init failed; logs are the only feedback");
@@ -282,7 +283,7 @@ pub fn run_daemon() -> Result<()> {
 
     // ---- window peek (sticky-mode picker) -------------------------------
     // Failure is non-fatal: peek_* actions just become silent no-ops.
-    let peek_cfg = parse_peek_config(&cfg.peek, &cfg.general);
+    let peek_cfg = parse_peek_config(&cfg.peek, &palette);
     if let Err(e) = ui::peek::start(peek_cfg) {
         tracing::warn!(error = %e, "peek subsystem init failed; peek actions disabled");
     }
@@ -533,8 +534,21 @@ pub fn run_daemon() -> Result<()> {
                 }
                 apply_pause_change(&wm, &router, &rules, &mut pause_sync);
             }
-            recv(display_rx) -> _ => {
+            recv(display_rx) -> ev => {
                 event_count += 1;
+                if ev == Ok(dwmend_platform::display_change::DisplayEvent::ThemeChanged) {
+                    // Windows sends several of these per change; only act
+                    // when the colours actually differ.
+                    let new_palette = theme::resolve(&cfg, &dwmend_platform::theme::read());
+                    if new_palette != palette {
+                        tracing::info!("Windows theme changed; updating colours");
+                        apply_palette(&cfg, &new_palette);
+                        palette = new_palette;
+                    } else {
+                        tracing::debug!("Windows theme setting changed; colours unchanged");
+                    }
+                    continue;
+                }
                 tracing::info!("display topology changed; reconciling");
                 let infos = match dwmend_platform::monitor::enumerate() {
                     Ok(v) => v,
@@ -599,6 +613,8 @@ pub fn run_daemon() -> Result<()> {
                         Ok(new_cfg) => match new_cfg.compile_rules() {
                             Ok(new_rules) => {
                                 let mut warnings = Vec::new();
+                                let new_palette =
+                                    theme::resolve(&new_cfg, &dwmend_platform::theme::read());
                                 // Hot-reload `[keybindings]` by tearing
                                 // down the listener and respawning it
                                 // with a fresh hotkey table. The
@@ -668,7 +684,12 @@ pub fn run_daemon() -> Result<()> {
                                     // Turning the bar off hides it (rather
                                     // than shrinking it); turning it on
                                     // starts it if it was off at launch.
-                                    let applied = apply_bar_height(new_bar_h, &infos, &new_cfg.bar);
+                                    let applied = apply_bar_height(
+                                        new_bar_h,
+                                        &infos,
+                                        &new_cfg.bar,
+                                        new_palette.bar,
+                                    );
                                     if !infos.is_empty() {
                                         ui::toast::sync_monitors(build_toast_specs(&infos));
                                     }
@@ -689,33 +710,19 @@ pub fn run_daemon() -> Result<()> {
                                 // config file is the source of truth
                                 // for the desired baseline.
                                 wm.apply_layout_mode_all(map_layout(new_cfg.general.layout));
-                                dwmend_platform::focus_border::set_color(parse_focus_color(
-                                    &new_cfg,
-                                ));
                                 dwmend_platform::focus_border::set_width(
                                     new_cfg.general.border_width,
                                 );
                                 dwmend_platform::focus_border::set_radius(
                                     new_cfg.general.corner_radius,
                                 );
-                                // Bar theme + segments are hot-reloadable.
-                                ui::bar::set_colors(parse_bar_colors(&new_cfg.bar));
                                 ui::bar::set_segments(bar_segments_from_cfg(&new_cfg.bar));
-                                // Toast subsystem: colours, TTL,
-                                // concurrency cap, and the
-                                // master `enabled` switch flow
-                                // straight through. In-flight
-                                // toasts complete with the
-                                // values they were spawned under.
-                                ui::toast::set_config(parse_toast_config(&new_cfg.notifications));
-                                // Peek picker config is hot-reloadable. An
-                                // already-open session keeps the values it
-                                // was opened with so colours don't change
-                                // mid-pick (matches the toast pattern).
-                                ui::peek::set_config(parse_peek_config(
-                                    &new_cfg.peek,
-                                    &new_cfg.general,
-                                ));
+                                // Colours, plus the rest of the toast and
+                                // peek settings. In-flight toasts and an
+                                // open peek keep the values they started
+                                // with.
+                                apply_palette(&new_cfg, &new_palette);
+                                palette = new_palette;
                                 wm.on_already_visible =
                                     new_cfg.general.on_workspace_already_visible.into();
                                 wm.on_hidden_activation =
@@ -738,6 +745,9 @@ pub fn run_daemon() -> Result<()> {
                                 broadcast::emit(broadcast::Event::ConfigReloaded {
                                     warnings: warnings.clone(),
                                 });
+                                // Kept so a theme change can re-resolve
+                                // the colours.
+                                cfg = new_cfg;
                                 Ok(warnings)
                             }
                             Err(e) => {
@@ -979,6 +989,7 @@ fn apply_bar_height(
     height: i32,
     monitors: &[dwmend_platform::monitor::MonitorInfo],
     bar_cfg: &config::Bar,
+    colors: ui::bar::BarColors,
 ) -> i32 {
     if height == 0 {
         ui::bar::set_visible(false);
@@ -996,7 +1007,7 @@ fn apply_bar_height(
             bounds: m.bounds,
         })
         .collect();
-    match ui::bar::start(specs, height, parse_bar_colors(bar_cfg)) {
+    match ui::bar::start(specs, height, colors) {
         Ok(()) => {
             ui::bar::set_segments(bar_segments_from_cfg(bar_cfg));
             height
@@ -1021,44 +1032,13 @@ fn compose_gaps(cfg: &config::Config) -> Gaps {
     }
 }
 
-/// Resolve the focused-overlay colour from config. Bad colour strings log a
-/// warning and fall back to a bright sky-blue so a typo never blocks startup.
-fn parse_focus_color(cfg: &config::Config) -> u32 {
-    const FALLBACK: u32 = dwmend_platform::dwm::rgb(0x4F, 0xC3, 0xF7);
-    config::parse_border_color(&cfg.general.focused_border_color).unwrap_or_else(|e| {
-        tracing::warn!(
-            value = %cfg.general.focused_border_color,
-            error = %e,
-            "bad focused_border_color; using default sky-blue"
-        );
-        FALLBACK
-    })
-}
-
-/// Build a `BarColors` from the `[bar.colors]` config table. Each field is
-/// parsed independently so a single typo only fails its own slot — the
-/// rest of the bar still reflects the user's edits.
-fn parse_bar_colors(cfg: &config::Bar) -> ui::bar::BarColors {
-    let defaults = ui::bar::BarColors::default();
-    let parse = |name: &str, s: &str, fallback: u32| {
-        config::parse_border_color(s).unwrap_or_else(|e| {
-            tracing::warn!(field = name, value = s, error = %e,
-                "bad bar color; using default");
-            fallback
-        })
-    };
-    ui::bar::BarColors {
-        background: parse("background", &cfg.colors.background, defaults.background),
-        foreground: parse("foreground", &cfg.colors.foreground, defaults.foreground),
-        active_bg: parse("active_bg", &cfg.colors.active_bg, defaults.active_bg),
-        active_fg: parse("active_fg", &cfg.colors.active_fg, defaults.active_fg),
-        visible_outline: parse(
-            "visible_outline",
-            &cfg.colors.visible_outline,
-            defaults.visible_outline,
-        ),
-        dim_fg: parse("dim_fg", &cfg.colors.dim_fg, defaults.dim_fg),
-    }
+/// Push resolved colours to the border, bar, toasts and peek, with the rest
+/// of the toast and peek settings from `cfg`.
+fn apply_palette(cfg: &config::Config, palette: &theme::Palette) {
+    dwmend_platform::focus_border::set_color(palette.border);
+    ui::bar::set_colors(palette.bar);
+    ui::toast::set_config(parse_toast_config(&cfg.notifications, palette));
+    ui::peek::set_config(parse_peek_config(&cfg.peek, palette));
 }
 
 /// Translate `[bar]` segment toggles into the bar crate's `BarSegments`.
@@ -1083,24 +1063,9 @@ fn map_layout(k: config::LayoutKind) -> dwmend_layout::bsp::LayoutMode {
         config::LayoutKind::Spiral => dwmend_layout::bsp::LayoutMode::Spiral,
     }
 }
-/// Build a `PeekConfig` from the `[peek]` section. The `highlight`
-/// field falls back to `general.focused_border_color` when blank,
-/// so peek matches the focus overlay by default — if the user has
-/// already themed one, the other follows automatically.
-fn parse_peek_config(peek: &config::Peek, general: &config::General) -> ui::peek::PeekConfig {
-    let defaults = ui::peek::PeekConfig::default();
-    let parse = |name: &str, s: &str, fallback: u32| {
-        if s.is_empty() {
-            return fallback;
-        }
-        config::parse_border_color(s).unwrap_or_else(|e| {
-            tracing::warn!(field = name, value = s, error = %e,
-                "bad peek color; using default");
-            fallback
-        })
-    };
-    let focus_color =
-        config::parse_border_color(&general.focused_border_color).unwrap_or(defaults.highlight);
+/// Build a `PeekConfig` from the `[peek]` section, with colours from the
+/// resolved palette.
+fn parse_peek_config(peek: &config::Peek, palette: &theme::Palette) -> ui::peek::PeekConfig {
     ui::peek::PeekConfig {
         enabled: peek.enabled,
         width_ratio: peek.width_ratio.clamp(0.3, 1.0),
@@ -1108,29 +1073,17 @@ fn parse_peek_config(peek: &config::Peek, general: &config::General) -> ui::peek
         cell_min_w: peek.cell_min_w.max(64),
         cell_max_w: peek.cell_max_w.max(peek.cell_min_w + 1),
         show_titles: peek.show_titles,
-        background: parse("background", &peek.background, defaults.background),
-        foreground: parse("foreground", &peek.foreground, defaults.foreground),
-        // Empty string in the highlight field => follow the focus
-        // overlay colour. Otherwise honour the user's explicit value.
-        highlight: if peek.highlight.is_empty() {
-            focus_color
-        } else {
-            parse("highlight", &peek.highlight, focus_color)
-        },
+        background: palette.peek_background,
+        foreground: palette.peek_foreground,
+        highlight: palette.peek_highlight,
     }
 }
-/// Build a `ToastConfig` from the `[notifications]` config table.
-/// Bad colour strings fall back to the toast subsystem's defaults
-/// with a per-field warning so a typo never blocks startup.
-fn parse_toast_config(cfg: &config::Notifications) -> ui::toast::ToastConfig {
-    let defaults = ui::toast::ToastColors::default();
-    let parse = |name: &str, s: &str, fallback: u32| {
-        config::parse_border_color(s).unwrap_or_else(|e| {
-            tracing::warn!(field = name, value = s, error = %e,
-                "bad notifications color; using default");
-            fallback
-        })
-    };
+/// Build a `ToastConfig` from the `[notifications]` config table, with
+/// colours from the resolved palette.
+fn parse_toast_config(
+    cfg: &config::Notifications,
+    palette: &theme::Palette,
+) -> ui::toast::ToastConfig {
     ui::toast::ToastConfig {
         enabled: cfg.enabled,
         ttl_ms: cfg.ttl_ms,
@@ -1138,14 +1091,7 @@ fn parse_toast_config(cfg: &config::Notifications) -> ui::toast::ToastConfig {
         anchor: match cfg.anchor {
             config::NotificationAnchor::TopRight => ui::toast::ToastAnchor::TopRight,
         },
-        colors: ui::toast::ToastColors {
-            info_bg: parse("info_bg", &cfg.colors.info_bg, defaults.info_bg),
-            info_fg: parse("info_fg", &cfg.colors.info_fg, defaults.info_fg),
-            warn_bg: parse("warn_bg", &cfg.colors.warn_bg, defaults.warn_bg),
-            warn_fg: parse("warn_fg", &cfg.colors.warn_fg, defaults.warn_fg),
-            error_bg: parse("error_bg", &cfg.colors.error_bg, defaults.error_bg),
-            error_fg: parse("error_fg", &cfg.colors.error_fg, defaults.error_fg),
-        },
+        colors: palette.toast,
     }
 }
 

@@ -21,6 +21,7 @@ pub mod reaper;
 pub mod recovery;
 pub mod runtime;
 pub mod state;
+pub mod theme;
 pub mod ui;
 pub mod watcher;
 pub mod window;
