@@ -11,6 +11,7 @@ pub mod enumerate;
 pub mod focus_border;
 pub mod focus_sink;
 pub mod foreground;
+pub mod icon;
 pub mod ipc;
 pub mod keyboard;
 pub mod monitor;

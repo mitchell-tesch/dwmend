@@ -1,6 +1,7 @@
-//! The colours of the bar, focus border, toasts and peek: derived from the
-//! Windows theme (see [`dwmend_platform::theme`]) and `[theme]`, with any
-//! colour set in the config winning.
+//! The colours of the bar, focus border, toasts, peek and DWMend's icon on
+//! the bar and in the tray: derived from the Windows theme (see
+//! [`dwmend_platform::theme`]) and `[theme]`, with any colour set in the
+//! config winning.
 
 use crate::config::{Config, ThemeMode, parse_border_color};
 use crate::ui::bar::BarColors;
@@ -16,6 +17,8 @@ pub struct Palette {
     pub peek_background: u32,
     pub peek_foreground: u32,
     pub peek_highlight: u32,
+    /// The tray icon's colour.
+    pub tray_icon: u32,
 }
 
 const BLACK: u32 = rgb(0, 0, 0);
@@ -42,6 +45,9 @@ struct Base {
     high_contrast: Option<(u32, u32)>,
     /// Text on `fill` in high contrast.
     fill_text: Option<u32>,
+    /// The tray icon: the accent in the shade for the taskbar it sits on,
+    /// which follows Windows' mode even when `[theme] mode` doesn't.
+    tray_icon: u32,
 }
 
 impl Base {
@@ -56,6 +62,7 @@ impl Base {
                 fill: hc.highlight,
                 high_contrast: Some((hc.window, hc.window_text)),
                 fill_text: Some(hc.highlight_text),
+                tray_icon: hc.highlight,
             };
         }
         let light = match cfg.theme.mode {
@@ -92,6 +99,11 @@ impl Base {
             fill: accent,
             high_contrast: None,
             fill_text: None,
+            tray_icon: if system.light {
+                palette.dark1
+            } else {
+                palette.light2
+            },
         }
     }
 
@@ -154,6 +166,7 @@ pub fn resolve(cfg: &Config, system: &SystemTheme) -> Palette {
             active_fg: set(&bar.active_fg).unwrap_or_else(|| base.text_on(active_bg)),
             visible_outline: set(&bar.visible_outline).unwrap_or(base.accent),
             dim_fg: set(&bar.dim_fg).unwrap_or(base.dim_text),
+            icon: set(&bar.icon).unwrap_or(base.accent),
         },
         toast: ToastColors {
             info_bg,
@@ -167,6 +180,7 @@ pub fn resolve(cfg: &Config, system: &SystemTheme) -> Palette {
         peek_foreground: set(&peek.foreground).unwrap_or(base.text),
         // An unset highlight follows the border, set or not.
         peek_highlight: set(&peek.highlight).unwrap_or(border),
+        tray_icon: base.tray_icon,
     }
 }
 
@@ -245,6 +259,18 @@ mod tests {
         let blue = resolve(&cfg("[theme]\naccent = \"#0000FF\"\n"), &sys);
         assert_eq!(blue.bar.background, GOLD.dark2);
         assert_eq!(blue.bar.active_bg, rgb(0, 0, 0xFF));
+    }
+
+    #[test]
+    fn the_icons_follow_the_accent_and_the_tray_follows_the_taskbars_mode() {
+        let p = resolve(&cfg(""), &system(false));
+        assert_eq!((p.bar.icon, p.tray_icon), (GOLD.light2, GOLD.light2));
+        // A light DWMend on a dark taskbar: the bar's icon goes dark, the
+        // tray's stays light.
+        let p = resolve(&cfg("[theme]\nmode = \"light\"\n"), &system(false));
+        assert_eq!((p.bar.icon, p.tray_icon), (GOLD.dark1, GOLD.light2));
+        let p = resolve(&cfg("[bar.colors]\nicon = \"#FF0000\"\n"), &system(true));
+        assert_eq!((p.bar.icon, p.tray_icon), (rgb(0xFF, 0, 0), GOLD.dark1));
     }
 
     #[test]

@@ -219,6 +219,8 @@ pub struct BarColorsConfig {
     pub visible_outline: String,
     /// Dimmed text used for empty inactive workspaces.
     pub dim_fg: String,
+    /// DWMend's icon at the left of the bar.
+    pub icon: String,
 }
 
 /// Notification toast subsystem settings. Mirrors the runtime shape of
@@ -666,6 +668,7 @@ impl Config {
             ("bar.colors.active_fg", &bar.active_fg),
             ("bar.colors.visible_outline", &bar.visible_outline),
             ("bar.colors.dim_fg", &bar.dim_fg),
+            ("bar.colors.icon", &bar.icon),
             ("notifications.colors.info_bg", &toast.info_bg),
             ("notifications.colors.info_fg", &toast.info_fg),
             ("notifications.colors.warn_bg", &toast.warn_bg),
@@ -1087,6 +1090,7 @@ mod tests {
             &bar.active_fg,
             &bar.visible_outline,
             &bar.dim_fg,
+            &bar.icon,
             &toast.info_bg,
             &toast.info_fg,
             &toast.warn_bg,

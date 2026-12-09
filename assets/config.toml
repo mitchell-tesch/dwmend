@@ -92,6 +92,8 @@ show_layout          = true
 # active_fg = "#FFFFFF"    # its text (black or white, whichever reads)
 # visible_outline = "#0078D4"  # outline of a workspace on another monitor
 # dim_fg = "#8A8A8A"       # empty workspaces
+# icon = "#0078D4"         # DWMend's icon (accent); the tray icon always
+#                          # follows the accent
 
 [notifications]
 # Transient on-screen pop-ups (config reloaded, keybinding failures,

@@ -292,6 +292,7 @@ pub fn run_daemon() -> Result<()> {
     // Failure is non-fatal — explorer.exe may not be running yet at boot,
     // or the user may have disabled notification icons entirely. Either
     // way the daemon should keep working without it.
+    ui::tray::set_icon_color(palette.tray_icon);
     let tray_rx: Receiver<ui::tray::TrayAction> = match ui::tray::start(ui::tray::TrayConfig {
         config_path: config_path.clone(),
         log_dir: config::data_dir().unwrap_or_else(|_| std::path::PathBuf::from(".")),
@@ -1037,6 +1038,7 @@ fn compose_gaps(cfg: &config::Config) -> Gaps {
 fn apply_palette(cfg: &config::Config, palette: &theme::Palette) {
     dwmend_platform::focus_border::set_color(palette.border);
     ui::bar::set_colors(palette.bar);
+    ui::tray::set_icon_color(palette.tray_icon);
     ui::toast::set_config(parse_toast_config(&cfg.notifications, palette));
     ui::peek::set_config(parse_peek_config(&cfg.peek, palette));
 }

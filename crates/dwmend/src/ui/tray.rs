@@ -37,14 +37,14 @@ use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::Shell::{
-    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW, Shell_NotifyIconW,
-    ShellExecuteW,
+    NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
+    Shell_NotifyIconW, ShellExecuteW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, ChangeWindowMessageFilterEx, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, IDI_APPLICATION,
-    LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW, PostMessageW,
-    PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL,
+    DestroyMenu, DestroyWindow, DispatchMessageW, GetCursorPos, GetMessageW, HICON,
+    IDI_APPLICATION, LoadIconW, MF_CHECKED, MF_SEPARATOR, MF_STRING, MSG, MSGFLT_ALLOW,
+    PostMessageW, PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW, SW_SHOWNORMAL,
     SetForegroundWindow, TPM_BOTTOMALIGN, TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON,
     TrackPopupMenu, TranslateMessage, WM_APP, WM_CLOSE, WM_DESTROY, WM_LBUTTONDBLCLK, WM_QUIT,
     WM_RBUTTONUP, WNDCLASSEXW, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
@@ -56,15 +56,18 @@ use windows::core::{PCWSTR, w};
 const TRAY_ICON_ID: u32 = 1;
 
 /// Resource ID of the application icon that `crates/dwmend/build.rs`
-/// embeds into the EXE via `1 ICON "..\\..\\assets\\icon.ico"`. Loading
-/// this is what gives the tray its dwindle/BSP-style glyph instead of the
-/// generic Win32 default.
-const IDI_DWMEND_APP: u16 = 1;
+/// embeds into the EXE. Loading this is what gives the tray its
+/// dwindle/BSP-style glyph instead of the generic Win32 default.
+const IDI_DWMEND_APP: u16 = dwmend_platform::icon::APP_ICON_ID;
 
 /// Callback message the OS posts to our window on tray mouse activity.
 /// `WM_APP` is the documented base for app-private messages so it cannot
 /// collide with anything else the OS sends.
 const WM_TRAY_CALLBACK: u32 = WM_APP + 1;
+
+/// Posted to the tray window by [`set_icon_color`], so the icon is swapped
+/// on the tray thread.
+const WM_TRAY_RECOLOR: u32 = WM_APP + 2;
 
 // Menu command IDs. Distinct from `WM_APP`-range to avoid confusion when
 // reading logs.
@@ -102,6 +105,14 @@ static LOG_DIR: Mutex<Option<PathBuf>> = Mutex::new(None);
 /// when the taskbar is created: Explorer restarting, or a DPI change.
 /// 0 until the tray thread registers it.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+/// The colour the icon is drawn in (the accent), or `None` for the
+/// icon's own colours. Set by [`set_icon_color`].
+static ICON_COLOR: Mutex<Option<u32>> = Mutex::new(None);
+/// The recoloured `HICON` the notify icon shows, owned by the tray thread;
+/// 0 while it shows a shared, unrecoloured one.
+static OWNED_ICON: AtomicIsize = AtomicIsize::new(0);
+/// The tray window, 0 until it exists.
+static TRAY_HWND: AtomicIsize = AtomicIsize::new(0);
 
 // ---- public API -------------------------------------------------------------
 
@@ -128,6 +139,31 @@ pub fn start(cfg: TrayConfig) -> Result<Receiver<TrayAction>> {
 /// reality.
 pub fn set_paused(p: bool) {
     PAUSED.store(p, Ordering::SeqCst);
+}
+
+/// Draw the tray icon in `color` (a `COLORREF`). Before [`start`] this only
+/// sets the colour it starts with.
+pub fn set_icon_color(color: u32) {
+    {
+        let mut current = ICON_COLOR.lock();
+        if *current == Some(color) {
+            return;
+        }
+        *current = Some(color);
+    }
+    let hwnd = TRAY_HWND.load(Ordering::SeqCst);
+    if hwnd != 0 {
+        // SAFETY: posting to our own window; it ignores the message if it
+        // has gone.
+        let _ = unsafe {
+            PostMessageW(
+                Some(HWND(hwnd as *mut _)),
+                WM_TRAY_RECOLOR,
+                WPARAM(0),
+                LPARAM(0),
+            )
+        };
+    }
 }
 
 /// Cooperative shutdown: post WM_QUIT to the tray thread and wait up to 1 s
@@ -179,6 +215,7 @@ fn run_tray_thread() {
         LISTENER_TID.store(0, Ordering::SeqCst);
         return;
     }
+    TRAY_HWND.store(hwnd.0 as isize, Ordering::SeqCst);
     tracing::info!(tid, "tray icon installed");
 
     // Standard pump. Tray callbacks arrive as WM_TRAY_CALLBACK and are
@@ -198,7 +235,9 @@ fn run_tray_thread() {
         }
     }
 
+    TRAY_HWND.store(0, Ordering::SeqCst);
     let _ = unregister_icon(hwnd);
+    adopt_icon(HICON::default(), false);
     // SAFETY: hwnd valid.
     let _ = unsafe { DestroyWindow(hwnd) };
     tracing::info!("tray thread exited");
@@ -206,19 +245,7 @@ fn run_tray_thread() {
 }
 
 fn register_icon(hwnd: HWND, hinst: HINSTANCE) -> std::result::Result<(), String> {
-    // Try our embedded RT_GROUP_ICON first so the tray shows the dwindle
-    // logo. Fall back to the OS default `IDI_APPLICATION` if the resource
-    // is missing for any reason (e.g. the EXE was stripped) so we always
-    // register *some* icon — `Shell_NotifyIconW(NIM_ADD)` will reject a
-    // null `hIcon`.
-    let custom = PCWSTR(IDI_DWMEND_APP as usize as *const u16);
-    let icon = unsafe {
-        LoadIconW(Some(hinst), custom)
-            .or_else(|_| LoadIconW(Some(hinst), IDI_APPLICATION))
-            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
-    }
-    .map_err(|e| format!("LoadIconW: {e}"))?;
-
+    let (icon, owned) = make_icon(hinst)?;
     let mut nid = NOTIFYICONDATAW {
         cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
         hWnd: hwnd,
@@ -237,9 +264,69 @@ fn register_icon(hwnd: HWND, hinst: HINSTANCE) -> std::result::Result<(), String
     // SAFETY: nid is fully initialised with cbSize set; HWND is our own.
     let ok = unsafe { Shell_NotifyIconW(NIM_ADD, &nid) };
     if !ok.as_bool() {
+        if owned {
+            dwmend_platform::icon::destroy(icon.0 as isize);
+        }
         return Err("Shell_NotifyIconW(NIM_ADD) failed".into());
     }
+    adopt_icon(icon, owned);
     Ok(())
+}
+
+/// The icon to show: the app icon in the colour from [`set_icon_color`]
+/// (owned, `true`), or else its own colours or the OS default (shared,
+/// `false`). `Shell_NotifyIconW(NIM_ADD)` rejects a null icon, so this
+/// always finds one unless even the OS default is missing.
+fn make_icon(hinst: HINSTANCE) -> std::result::Result<(HICON, bool), String> {
+    let color = *ICON_COLOR.lock();
+    if let Some(color) = color
+        && let Some(icon) =
+            dwmend_platform::icon::tinted_app_icon(dwmend_platform::icon::small_icon_size(), color)
+    {
+        return Ok((HICON(icon as *mut _), true));
+    }
+    let custom = PCWSTR(IDI_DWMEND_APP as usize as *const u16);
+    // SAFETY: hinst is the EXE; the names are a numeric resource id and a
+    // predefined icon.
+    let icon = unsafe {
+        LoadIconW(Some(hinst), custom)
+            .or_else(|_| LoadIconW(Some(hinst), IDI_APPLICATION))
+            .or_else(|_| LoadIconW(None, IDI_APPLICATION))
+    }
+    .map_err(|e| format!("LoadIconW: {e}"))?;
+    Ok((icon, false))
+}
+
+/// Note that the notify icon now shows `icon`, freeing the recoloured one
+/// it replaced, if any.
+fn adopt_icon(icon: HICON, owned: bool) {
+    let new = if owned { icon.0 as isize } else { 0 };
+    dwmend_platform::icon::destroy(OWNED_ICON.swap(new, Ordering::SeqCst));
+}
+
+/// Show the icon in the colour last passed to [`set_icon_color`].
+fn recolor_icon(hwnd: HWND) {
+    // SAFETY: GetModuleHandleW(None) returns the current EXE.
+    let Ok(hmod) = (unsafe { GetModuleHandleW(None) }) else {
+        return;
+    };
+    let Ok((icon, owned)) = make_icon(HINSTANCE(hmod.0)) else {
+        return;
+    };
+    let nid = NOTIFYICONDATAW {
+        cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd,
+        uID: TRAY_ICON_ID,
+        uFlags: NIF_ICON,
+        hIcon: icon,
+        ..Default::default()
+    };
+    // SAFETY: nid is fully initialised with cbSize set; HWND is our own.
+    if unsafe { Shell_NotifyIconW(NIM_MODIFY, &nid) }.as_bool() {
+        adopt_icon(icon, owned);
+    } else if owned {
+        dwmend_platform::icon::destroy(icon.0 as isize);
+    }
 }
 
 fn unregister_icon(hwnd: HWND) -> std::result::Result<(), String> {
@@ -322,6 +409,10 @@ unsafe extern "system" fn wnd_proc(
             if mouse_msg == WM_RBUTTONUP || mouse_msg == WM_LBUTTONDBLCLK {
                 show_menu(hwnd);
             }
+            LRESULT(0)
+        }
+        WM_TRAY_RECOLOR => {
+            recolor_icon(hwnd);
             LRESULT(0)
         }
         WM_DESTROY => LRESULT(0),

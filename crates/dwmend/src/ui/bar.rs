@@ -64,13 +64,13 @@ use windows::Win32::System::SystemInformation::GetLocalTime;
 use windows::Win32::UI::Shell::ABN_POSCHANGED;
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, DrawIconEx, GetMessageW, HICON, HWND_TOPMOST, IDC_ARROW, IMAGE_ICON,
-    LR_DEFAULTCOLOR, LR_SHARED, LoadCursorW, LoadImageW, MSG, MSGFLT_ALLOW, PostMessageW,
-    PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW, SET_WINDOW_POS_FLAGS, SW_HIDE,
-    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowPos, ShowWindow, TranslateMessage,
-    WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY, WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP,
-    WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_TIMER, WM_USER, WM_WINDOWPOSCHANGED, WNDCLASSEXW,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    DispatchMessageW, DrawIconEx, GetMessageW, HICON, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG,
+    MSGFLT_ALLOW, PostMessageW, PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW,
+    SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowPos,
+    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
+    WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_TIMER,
+    WM_USER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
+    WS_POPUP,
 };
 use windows::core::{PCWSTR, w};
 
@@ -81,12 +81,6 @@ use crate::workspace::WorkspaceLayout;
 
 /// Default bar height in pixels.
 pub const DEFAULT_HEIGHT: i32 = 28;
-
-/// Resource ID of the application icon embedded by `crates/dwmend/build.rs`
-/// (`1 ICON "..\\..\\assets\\icon.ico"`). The bar loads this at the chosen
-/// pixel size and renders it on the left edge in front of the workspace
-/// pills. Tray.rs uses the same id for the system-tray icon.
-const IDI_DWMEND_APP: u16 = 1;
 
 /// Message we post to a bar window when its snapshot has been updated.
 const WM_WTM_BAR_REFRESH: u32 = WM_USER + 1;
@@ -166,6 +160,8 @@ pub struct BarColors {
     pub active_fg: u32,
     pub visible_outline: u32,
     pub dim_fg: u32,
+    /// The app icon at the left of the bar.
+    pub icon: u32,
 }
 
 impl Default for BarColors {
@@ -177,6 +173,7 @@ impl Default for BarColors {
             active_fg: rgb(0x10, 0x10, 0x18),
             visible_outline: rgb(0x80, 0x80, 0x80),
             dim_fg: rgb(0x60, 0x60, 0x60),
+            icon: rgb(0x4F, 0xC3, 0xF7),
         }
     }
 }
@@ -404,59 +401,62 @@ fn delete_resources(r: BarResources) {
     }
 }
 
-/// Cached `HICON` for the app icon shown on the left of every bar.
-///
-/// The bar height is fixed for a session (set by `bar::start` and never
-/// reassigned), so a single sized icon serves every paint. We load it lazily
-/// on the first paint with `LR_SHARED`, which means Windows owns the
-/// lifetime — we must NOT call `DestroyIcon` on it. The handle is stored as
-/// `isize` so this static is `Send + Sync`; the cast back to `HICON` happens
-/// at the call site.
-///
-/// `0` means "load failed" (very unlikely — the resource is embedded by
-/// `build.rs`); the caller falls back to the original icon-less layout so
-/// the bar still works.
-static BAR_ICON: OnceLock<isize> = OnceLock::new();
+/// The app icon shown on the left of every bar, recoloured to
+/// `BarColors::icon`, one per pixel size in use (monitors can differ in
+/// scaling). The icons are owned: [`clear_bar_icons`] destroys them when
+/// the colour changes. Draws hold this lock while using an icon, so one is
+/// never destroyed mid-draw.
+struct BarIcon {
+    size: i32,
+    color: u32,
+    /// `HICON`, or 0 if it couldn't be made (the bar then has no icon).
+    icon: isize,
+}
 
-/// Return the bar icon at the given pixel size, loading on first call.
-/// The size is captured on the first call and reused for the whole session;
-/// subsequent calls with a different size are ignored to keep the cache
-/// single-slot, matching the fact that `HEIGHT` doesn't change after
-/// `bar::start`.
-fn bar_icon(size_px: i32) -> Option<HICON> {
-    let raw = *BAR_ICON.get_or_init(|| {
-        // SAFETY: GetModuleHandleW(None) returns the running EXE's HMODULE.
-        let Ok(hmod) = (unsafe { GetModuleHandleW(None) }) else {
-            return 0;
-        };
-        let hinst = HINSTANCE(hmod.0);
-        // MAKEINTRESOURCE for a numeric resource id is the integer cast
-        // into a wstr pointer — anything in the low 64K is treated as an
-        // ordinal rather than a name lookup.
-        let name = PCWSTR(IDI_DWMEND_APP as usize as *const u16);
-        // SAFETY: hinst is valid; name is a numeric MAKEINTRESOURCE; size
-        // params are positive. `LR_SHARED` means "do not free me" — the
-        // OS keeps a process-wide cache and returns the same HICON for
-        // matching calls.
-        let h = unsafe {
-            LoadImageW(
-                Some(hinst),
-                name,
-                IMAGE_ICON,
-                size_px,
-                size_px,
-                LR_DEFAULTCOLOR | LR_SHARED,
-            )
-        };
-        match h {
-            Ok(handle) if !handle.is_invalid() => handle.0 as isize,
-            _ => 0,
+static BAR_ICONS: Mutex<Vec<BarIcon>> = Mutex::new(Vec::new());
+
+/// Draw the app icon at `size` px in `color`, making it on first use.
+/// False if there's no icon to draw.
+fn draw_bar_icon(hdc: HDC, x: i32, y: i32, size: i32, color: u32) -> bool {
+    let mut icons = BAR_ICONS.lock();
+    let icon = match icons.iter().find(|i| i.size == size && i.color == color) {
+        Some(i) => i.icon,
+        None => {
+            // One per monitor scaling in use, realistically; drop the
+            // oldest if bars keep changing size.
+            if icons.len() >= MAX_CACHED_RESOURCES {
+                dwmend_platform::icon::destroy(icons.remove(0).icon);
+            }
+            let icon = dwmend_platform::icon::tinted_app_icon(size, color).unwrap_or(0);
+            icons.push(BarIcon { size, color, icon });
+            icon
         }
-    });
-    if raw == 0 {
-        None
-    } else {
-        Some(HICON(raw as *mut _))
+    };
+    if icon == 0 {
+        return false;
+    }
+    // SAFETY: icon is a live HICON owned by BAR_ICONS, which stays locked
+    // until the draw is done; hdc is the paint DC.
+    let _ = unsafe {
+        DrawIconEx(
+            hdc,
+            x,
+            y,
+            HICON(icon as *mut _),
+            size,
+            size,
+            0,
+            None,
+            DI_NORMAL,
+        )
+    };
+    true
+}
+
+/// Destroy every cached bar icon, e.g. when the icon colour changes.
+fn clear_bar_icons() {
+    for i in std::mem::take(&mut *BAR_ICONS.lock()) {
+        dwmend_platform::icon::destroy(i.icon);
     }
 }
 
@@ -598,17 +598,22 @@ fn post_visibility_change() {
 /// bar subsystem hasn't been started.
 pub fn set_colors(new: BarColors) {
     let Some(slot) = COLORS.get() else { return };
-    {
+    let icon_changed = {
         let mut g = slot.lock();
         if *g == new {
             return;
         }
+        let changed = g.icon != new.icon;
         *g = new;
-    }
+        changed
+    };
     // Free the old brushes so `get_or_create_resources` rebuilds with
     // the new palette on the next paint. Without this, the existing
     // single-slot cache would happily reuse the *previous* colours.
     drop_cached_resources();
+    if icon_changed {
+        clear_bar_icons();
+    }
     invalidate_all_bars();
     tracing::info!("bar colors updated");
 }
@@ -829,6 +834,7 @@ fn run_bar_thread(specs: Vec<BarSpec>, init_tx: Sender<std::result::Result<(), S
     // tests and any future hot-restart path; on normal process exit the
     // OS reclaims everything anyway).
     drop_cached_resources();
+    clear_bar_icons();
     LISTENER_TID.store(0, Ordering::SeqCst);
     tracing::info!("status bar thread exited");
 }
@@ -1519,24 +1525,13 @@ unsafe fn draw_bar(
         // Segment off — pills start flush left so disabling the icon
         // doesn't leave dead space.
         rc.left
-    } else if let Some(hicon) = bar_icon(icon_size) {
-        let icon_y = rc.top + (bar_inner_h - icon_size) / 2;
-        // SAFETY: hicon is a valid HICON (or LR_SHARED would have failed
-        // and `bar_icon` returned None); hdc is the live paint DC; the
-        // last two args are documented as "no flicker-free brush" / DI_NORMAL.
-        let _ = unsafe {
-            DrawIconEx(
-                hdc,
-                icon_zone_left,
-                icon_y,
-                hicon,
-                icon_size,
-                icon_size,
-                0,
-                None,
-                DI_NORMAL,
-            )
-        };
+    } else if draw_bar_icon(
+        hdc,
+        icon_zone_left,
+        rc.top + (bar_inner_h - icon_size) / 2,
+        icon_size,
+        colors.icon,
+    ) {
         icon_zone_left + icon_size + icon_pad_right
     } else {
         // Fall back to the pre-icon layout so the bar still works if the

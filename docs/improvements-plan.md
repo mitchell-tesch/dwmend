@@ -344,7 +344,7 @@ Items #11 to #26 keep their numbers from the original review. N1 was found durin
   - **Toasts:** a `Metrics::for_dpi` replaces the consts; `ToastSpec.dpi`; one font per DPI. Unit test: at 150 % a toast is 480×60 and wraps the same as at 100 %.
   - **Peek:** padding, gap, bands, highlight and font, plus `cell_min_w`/`cell_max_w`, by `PeekMonitor.dpi`.
   - **Focus border:** width and corner radius by the target's monitor, via the new `monitor::at(rect)` (bounds, work area, dpi), which replaced `rects_for`.
-  - **Not scaled:** the bar icon is loaded once with `LR_SHARED` and stretched by `DrawIconEx`, so it may look soft at 150 %+.
+  - **Not scaled:** the bar icon is loaded once with `LR_SHARED` and stretched by `DrawIconEx`, so it may look soft at 150 %+. **Fixed with #27's icon tinting:** each size in use is loaded at that size.
 
 **#12 Even gaps (M). Done.** Two problems:
 - **Invisible border:** windows are positioned with a rectangle that includes Windows 11's invisible resize border of about 7 px, so visible gaps vary by up to about 14 px and the focus border isn't centred.
