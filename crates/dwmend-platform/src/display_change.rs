@@ -23,17 +23,17 @@ use crate::Result;
 use crate::shutdown::{self, ShutdownReason};
 use color_eyre::eyre::eyre;
 use crossbeam_channel::{Receiver, Sender, unbounded};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, MSG,
-    RegisterClassExW, SPI_SETHIGHCONTRAST, TranslateMessage, WM_CLOSE, WM_DESTROY,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION,
-    WM_SETTINGCHANGE, WM_SYSCOLORCHANGE, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_OVERLAPPED,
+    CreateWindowExW, DefWindowProcW, DeregisterShellHookWindow, DestroyWindow, DispatchMessageW,
+    GetMessageW, MSG, RegisterClassExW, RegisterShellHookWindow, RegisterWindowMessageW,
+    SPI_SETHIGHCONTRAST, TranslateMessage, WM_CLOSE, WM_DESTROY, WM_DISPLAYCHANGE, WM_DPICHANGED,
+    WM_DWMCOLORIZATIONCOLORCHANGED, WM_ENDSESSION, WM_SETTINGCHANGE, WM_SYSCOLORCHANGE,
+    WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED,
 };
-use windows::core::PCWSTR;
+use windows::core::{PCWSTR, w};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DisplayEvent {
@@ -42,7 +42,15 @@ pub enum DisplayEvent {
     /// The Windows theme changed: light/dark mode, the accent colour or
     /// high contrast (see [`crate::theme`]).
     ThemeChanged,
+    /// A window flashed for attention (`FlashWindowEx`); its handle.
+    Flash(isize),
 }
+
+/// `HSHELL_FLASH`: `HSHELL_REDRAW | HSHELL_HIGHBIT`.
+const HSHELL_FLASH: u32 = 0x8006;
+
+/// The registered "SHELLHOOK" message; 0 until the listener registers it.
+static SHELL_HOOK: AtomicU32 = AtomicU32::new(0);
 
 static EVENT_TX: std::sync::OnceLock<Sender<DisplayEvent>> = std::sync::OnceLock::new();
 
@@ -175,6 +183,16 @@ fn run_thread() {
 
     tracing::info!("display-change listener started");
 
+    // Shell hook messages report windows flashing for attention, including
+    // windows DWMend has hidden (whose taskbar buttons are gone).
+    // SAFETY: the name is a static NUL-terminated literal; hwnd is ours.
+    unsafe {
+        SHELL_HOOK.store(RegisterWindowMessageW(w!("SHELLHOOK")), Ordering::SeqCst);
+        if !RegisterShellHookWindow(hwnd).as_bool() {
+            tracing::warn!("RegisterShellHookWindow failed; no attention highlights on the bar");
+        }
+    }
+
     let mut msg = MSG::default();
     loop {
         // SAFETY: msg is a valid out-param. We pump the entire thread queue
@@ -193,7 +211,10 @@ fn run_thread() {
     }
 
     // SAFETY: destroy is safe with a valid hwnd; failure is just logged.
-    let _ = unsafe { DestroyWindow(hwnd) };
+    unsafe {
+        let _ = DeregisterShellHookWindow(hwnd);
+        let _ = DestroyWindow(hwnd);
+    }
     tracing::info!("display-change listener exited");
 }
 
@@ -204,6 +225,14 @@ unsafe extern "system" fn wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
+        m if m != 0 && m == SHELL_HOOK.load(Ordering::SeqCst) => {
+            if wparam.0 as u32 == HSHELL_FLASH
+                && let Some(tx) = EVENT_TX.get()
+            {
+                let _ = tx.try_send(DisplayEvent::Flash(lparam.0));
+            }
+            LRESULT(0)
+        }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             if let Some(tx) = EVENT_TX.get() {
                 let _ = tx.try_send(DisplayEvent::TopologyChanged);

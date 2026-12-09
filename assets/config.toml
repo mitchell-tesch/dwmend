@@ -76,13 +76,27 @@ height = 28
 show_icon            = true
 show_workspaces      = true
 show_focused_title   = true
+# The focused window's icon before its title, and its state after it
+# (floating, full screen, maximised).
+show_focused_icon    = true
+show_window_state    = true
 show_clock           = true
 show_battery         = true
 show_network         = true
+# The output volume: scroll over it to change it, click to mute.
+show_volume          = true
+# CPU and memory use: click for Task Manager.
+show_system          = true
 show_pause_indicator = true
 # The layout of the bar's workspace after the pills, dwm-style:
 # [\] dwindle, [@] spiral, [M] monocle.
-show_layout          = true
+show_layout          = false
+# The clock, as "short" or "long" (your Windows formats) or a Windows format
+# picture: "HH:mm" is 24-hour, "h:mm tt" 12-hour, "HH:mm:ss" with seconds.
+time_format = "short"
+# The date before the time, in the same way ("short", "long" or a picture
+# such as "ddd d MMM" for "Wed 9 Dec"), or "" for no date.
+date_format = "ddd d MMM"
 
 [bar.colors]
 # Each colour is a "#RRGGBB" string, and follows the theme while unset, e.g.
@@ -94,6 +108,8 @@ show_layout          = true
 # dim_fg = "#8A8A8A"       # empty workspaces
 # icon = "#0078D4"         # DWMend's icon (accent); the tray icon always
 #                          # follows the accent
+# attention = "#E81123"    # a hidden workspace whose window flashed (a call,
+# attention_fg = "#F0F0F0" # a chat), until you focus that window
 
 [notifications]
 # Transient on-screen pop-ups (config reloaded, keybinding failures,

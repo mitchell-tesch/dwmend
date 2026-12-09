@@ -39,6 +39,20 @@ use std::time::Instant;
 /// Where a window lands when it starts floating but its own rect can't be read.
 const FALLBACK_FLOAT_RECT: Rect = Rect::new(100, 100, 800, 600);
 
+/// The bar's tags for a window's state, after its title, e.g. `floating`.
+fn window_state_tags(mw: &ManagedWindow) -> String {
+    let mut tags = Vec::new();
+    if mw.fullscreen != Fullscreen::No {
+        tags.push("full screen");
+    } else if dwmend_platform::window::Window(mw.id.0).is_maximized() {
+        tags.push("maximised");
+    }
+    if mw.mode == WindowMode::Floating {
+        tags.push("floating");
+    }
+    tags.join("  ")
+}
+
 /// What to do when the user asks to switch to a workspace that is already
 /// visible on another monitor.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -105,6 +119,12 @@ pub struct WindowManager {
     /// A write ahead of a hide has failed and the user has been warned, so
     /// later failures are only logged.
     snapshot_failure_shown: bool,
+    /// Windows that flashed for attention and haven't been focused since
+    /// (see [`Self::window_flashed`]).
+    attention: BTreeSet<WindowId>,
+    /// The focused window's icon for the bar, as `(window, HICON)`, so it's
+    /// only asked for when focus moves.
+    focused_icon: std::cell::Cell<(WindowId, isize)>,
 }
 
 impl WindowManager {
@@ -166,6 +186,8 @@ impl WindowManager {
             snapshot_ahead: false,
             recorded_hidden: Vec::new(),
             snapshot_failure_shown: false,
+            attention: BTreeSet::new(),
+            focused_icon: std::cell::Cell::new((WindowId(0), 0)),
         })
     }
 
@@ -270,9 +292,8 @@ impl WindowManager {
             .collect();
         let has_windows: std::collections::HashSet<WorkspaceId> =
             self.windows.values().map(|mw| mw.workspace).collect();
-        let focused_title = self
-            .focused_window
-            .and_then(|w| self.windows.get(&w))
+        let focused = self.focused_window.and_then(|w| self.windows.get(&w));
+        let focused_title = focused
             .map(|mw| {
                 // If this window is in a stack, append a `[pos/total]`
                 // indicator so the user can see which member they're on
@@ -286,6 +307,9 @@ impl WindowManager {
                 format!("{}{}", mw.title, stack_marker)
             })
             .unwrap_or_default();
+        let focused_tags = focused.map(window_state_tags).unwrap_or_default();
+        let focused_icon = focused.map_or(0, |mw| self.icon_of(mw.id));
+        let attention = self.attention_workspaces();
         let right_label = self.paused.then(|| "PAUSED".to_string());
 
         for monitor in self.monitors.values() {
@@ -298,6 +322,9 @@ impl WindowManager {
                     is_active: monitor.current_workspace == *ws_id,
                     is_visible: visible_anywhere.contains(ws_id),
                     has_windows: has_windows.contains(ws_id),
+                    // Only while hidden: a shown window's taskbar button
+                    // flashes for it.
+                    attention: !visible_anywhere.contains(ws_id) && attention.contains(ws_id),
                 })
                 .collect();
             ws_states.sort_by_key(|w| w.id);
@@ -312,6 +339,8 @@ impl WindowManager {
                     workspaces: ws_states,
                     layout,
                     focused_title: focused_title.clone(),
+                    focused_tags: focused_tags.clone(),
+                    focused_icon,
                     right_label: right_label.clone(),
                 },
             );
@@ -328,6 +357,19 @@ impl WindowManager {
 
         // IPC subscribers follow the same refreshes.
         crate::broadcast::publish(self);
+    }
+
+    /// `id`'s icon for the bar, asked for only when the focused window
+    /// changes (it's a cross-process message with a timeout). The handle
+    /// belongs to the app.
+    fn icon_of(&self, id: WindowId) -> isize {
+        let (cached_id, icon) = self.focused_icon.get();
+        if cached_id == id {
+            return icon;
+        }
+        let icon = dwmend_platform::window::Window(id.0).icon().unwrap_or(0);
+        self.focused_icon.set((id, icon));
+        icon
     }
 
     // ---- manage / unmanage ----------------------------------------------
@@ -500,6 +542,7 @@ impl WindowManager {
         let Some(mw) = self.windows.remove(&id) else {
             return Ok(());
         };
+        self.attention.remove(&id);
         // Give back a live window DWMend hid (say an `ignore` rule matched it
         // late). Untracked, it would otherwise stay hidden for good, with no
         // taskbar button and nothing left to restore it.

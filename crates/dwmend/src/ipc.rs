@@ -127,6 +127,8 @@ struct WorkspaceView {
     monocle: bool,
     /// `dwindle`, `spiral` or `monocle`.
     layout: &'static str,
+    /// A window here flashed for attention and hasn't been focused since.
+    attention: bool,
     window_count: usize,
     windows: Vec<WindowView>,
 }
@@ -319,6 +321,7 @@ fn workspaces_view(g: &WindowManager) -> Vec<WorkspaceView> {
             fullscreen: w.fullscreen != crate::window::Fullscreen::No,
         });
     }
+    let attention = g.attention_workspaces();
     g.workspaces
         .values()
         .map(|ws| {
@@ -329,6 +332,7 @@ fn workspaces_view(g: &WindowManager) -> Vec<WorkspaceView> {
                 monitor_id: ws.active_monitor.as_ref().map(|m| m.0.clone()),
                 monocle: ws.monocle,
                 layout: ws.layout().as_str(),
+                attention: attention.contains(&ws.id),
                 window_count: windows.len(),
                 windows,
             }

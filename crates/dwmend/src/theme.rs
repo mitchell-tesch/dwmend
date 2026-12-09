@@ -27,6 +27,8 @@ const WARN_BG: u32 = rgb(0xF9, 0xA8, 0x25);
 const WARN_FG: u32 = rgb(0x10, 0x10, 0x18);
 const ERROR_BG: u32 = rgb(0xE5, 0x39, 0x35);
 const ERROR_FG: u32 = WHITE;
+/// A workspace whose window flashed, like a flashing taskbar button.
+const ATTENTION: u32 = rgb(0xF7, 0x63, 0x0C);
 
 /// The theme's colours before the config's own.
 struct Base {
@@ -144,6 +146,15 @@ pub fn resolve(cfg: &Config, system: &SystemTheme) -> Palette {
 
     let border = set(&cfg.general.focused_border_color).unwrap_or(base.accent);
     let active_bg = set(&bar.active_bg).unwrap_or(base.fill);
+    let attention = set(&bar.attention).unwrap_or(match base.high_contrast {
+        // Inverted, so it stands apart from the active (highlight) pill.
+        Some((_, text)) => text,
+        None => ATTENTION,
+    });
+    let attention_fg = set(&bar.attention_fg).unwrap_or(match base.high_contrast {
+        Some((window, text)) if attention == text => window,
+        _ => readable_on(attention),
+    });
     let info_bg = set(&toast.info_bg).unwrap_or(match base.high_contrast {
         Some((bg, _)) => bg,
         None => base.fill,
@@ -167,6 +178,8 @@ pub fn resolve(cfg: &Config, system: &SystemTheme) -> Palette {
             visible_outline: set(&bar.visible_outline).unwrap_or(base.accent),
             dim_fg: set(&bar.dim_fg).unwrap_or(base.dim_text),
             icon: set(&bar.icon).unwrap_or(base.accent),
+            attention,
+            attention_fg,
         },
         toast: ToastColors {
             info_bg,
@@ -223,6 +236,7 @@ mod tests {
         assert_eq!(p.peek_highlight, GOLD.light2);
         assert_eq!(p.toast.info_bg, GOLD.light2);
         assert_eq!(p.toast.error_bg, ERROR_BG);
+        assert_eq!((p.bar.attention, p.bar.attention_fg), (ATTENTION, WHITE));
     }
 
     #[test]
@@ -333,6 +347,11 @@ mod tests {
         assert_eq!(
             (p.toast.info_bg, p.toast.info_fg),
             (hc.window, hc.window_text)
+        );
+        // Attention is inverted, so it differs from the active pill.
+        assert_eq!(
+            (p.bar.attention, p.bar.attention_fg),
+            (hc.window_text, hc.window)
         );
     }
 }

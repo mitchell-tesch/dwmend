@@ -126,6 +126,9 @@ impl WindowManager {
 
     /// Record the focused window as its workspace's most recently focused.
     pub fn note_focus(&mut self) {
+        if let Some(id) = self.focused_window {
+            self.attention.remove(&id);
+        }
         if let Some(id) = self.focused_window
             && let Some(ws_id) = self.workspace_of_window(id)
             && let Some(ws) = self.workspaces.get_mut(&ws_id)

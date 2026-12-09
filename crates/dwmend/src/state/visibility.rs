@@ -8,8 +8,9 @@
 //! (possibly overtaken) operations apart from the app's.
 
 use super::{HiddenActivationBehaviour, WindowManager};
-use crate::ids::WindowId;
+use crate::ids::{WindowId, WorkspaceId};
 use color_eyre::Result;
+use std::collections::BTreeSet;
 use std::time::Instant;
 
 impl WindowManager {
@@ -62,6 +63,25 @@ impl WindowManager {
     /// set, which replaces what's on disk.
     pub fn snapshot_queued(&mut self, ids: Vec<isize>) {
         self.recorded_hidden = ids;
+    }
+
+    /// A window asked for attention (`FlashWindowEx`, e.g. a chat or call).
+    /// Its taskbar button is gone while its workspace is hidden, so the
+    /// bar lights that workspace's pill instead, until the window is
+    /// focused. True if that changed anything.
+    pub fn window_flashed(&mut self, id: WindowId) -> bool {
+        self.windows.contains_key(&id)
+            && self.focused_window != Some(id)
+            && self.attention.insert(id)
+    }
+
+    /// Workspaces with a window that wants attention.
+    pub fn attention_workspaces(&self) -> BTreeSet<WorkspaceId> {
+        self.attention
+            .iter()
+            .filter(|id| self.focused_window != Some(**id))
+            .filter_map(|id| self.windows.get(id).map(|mw| mw.workspace))
+            .collect()
     }
 
     /// Hide a managed window (its workspace left the screen, or it's behind
@@ -174,6 +194,34 @@ mod tests {
 
     #[test]
     fn a_window_windows_refuses_to_show_stays_in_the_snapshot() {
+        let mut wm = one_window_wm(true);
+        let id = WindowId(0x7FFF_FFF0);
+        wm.restore_all_managed_windows();
+        assert_eq!(wm.hidden_window_ids(), [id.0]);
+        assert!(wm.windows[&id].pending_echoes.is_empty());
+    }
+
+    #[test]
+    fn a_flash_marks_its_workspace_until_the_window_is_focused() {
+        let mut wm = one_window_wm(true);
+        let id = WindowId(0x7FFF_FFF0);
+        assert!(!wm.window_flashed(WindowId(1)), "not managed");
+        assert!(wm.window_flashed(id));
+        assert!(!wm.window_flashed(id), "already marked");
+        assert_eq!(wm.attention_workspaces(), [WorkspaceId(2)].into());
+        wm.focused_window = Some(id);
+        assert!(wm.attention_workspaces().is_empty(), "focused");
+        wm.note_focus();
+        wm.focused_window = None;
+        assert!(wm.attention_workspaces().is_empty(), "cleared by focus");
+        // A focused window's own flash doesn't count.
+        wm.focused_window = Some(id);
+        assert!(!wm.window_flashed(id));
+    }
+
+    /// A WM with one monitor showing workspace 1, and one window (not a
+    /// real handle) on workspace 2.
+    fn one_window_wm(hidden_by_us: bool) -> WindowManager {
         let bounds = Rect::new(0, 0, 1920, 1080);
         let monitor = MonitorInfo {
             hmonitor: 1,
@@ -202,15 +250,13 @@ mod tests {
                 title: String::new(),
                 class: String::new(),
                 exe_name: String::new(),
-                hidden_by_us: true,
+                hidden_by_us,
                 pending_echoes: VecDeque::new(),
                 admitted_at: Instant::now(),
                 rule_matched: false,
                 fullscreen: Fullscreen::No,
             },
         );
-        wm.restore_all_managed_windows();
-        assert_eq!(wm.hidden_window_ids(), [id.0]);
-        assert!(wm.windows[&id].pending_echoes.is_empty());
+        wm
     }
 }

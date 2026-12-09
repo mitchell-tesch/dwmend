@@ -426,6 +426,26 @@ Fix:
   - **Migration** (decided): a colour equal to its v0.2 shipped default is cleared at parse (`forget_v02_default_colors`), because v0.2 wrote the full config, colours included, on first run. The shipped config's commented examples avoid those values, and a test uncomments them to check they take effect.
   - **Live updates:** the display-change window turns `WM_SETTINGCHANGE("ImmersiveColorSet")`, `SPI_SETHIGHCONTRAST`, `WM_SYSCOLORCHANGE` and `WM_DWMCOLORIZATIONCOLORCHANGED` into `DisplayEvent::ThemeChanged`. The daemon re-resolves with the current config (kept across reloads) and applies the palette only when it changed.
   - **Not done** (decided): an acrylic or Mica backdrop for the bar. GDI can't draw text over a DWM backdrop, so it needs Direct2D/DirectWrite.
+  - **Icon** (added after the first commit, on request): DWMend's icon on the bar and in the tray is recoloured to the accent. The icon is one colour on transparency, so [icon.rs (platform)](../crates/dwmend-platform/src/icon.rs) loads it at the exact size, keeps each pixel's alpha and replaces its colour (`CreateIconIndirect`), keeping the anti-aliasing.
+    - **Bar:** it uses the bar's accent shade, or `[bar.colors] icon` if set. Owned icons are cached per (size, colour), and draws hold the cache lock, so a recolour never destroys an icon mid-draw. Each monitor's scaling gets its own size, which also fixes #11's soft icon at 150 %.
+    - **Tray:** it uses the accent in the shade for the real taskbar's mode (`SystemUsesLightTheme`), even when `[theme] mode` forces the other. `set_icon_color` posts `WM_TRAY_RECOLOR`, so the tray thread swaps the icon with `NIM_MODIFY`. `TaskbarCreated` (Explorer restart, DPI change) rebuilds it at the new small-icon size.
+    - The exe, Start Menu and installer icons are resources and keep the original blue.
+    - **Live:** the bar icon sampled `#FBE926` (gold light 2), `#725A02` with `mode = "light"` and red with `accent = "#FF0000"`. Screenshots of the tray overflow showed the tray icon gold, then red after a reload.
+
+**#28 More on the bar (M–L). Done** (batch 8, for 0.3.0; designs agreed 2026-12-09, every recommendation accepted). The user found the layout tag not worth the space and asked what else the bar could show.
+- **Layout tag:** kept as `show_layout`, now off by default.
+- **Attention:** windows on a hidden workspace have no taskbar button, so a flashing Teams call or chat there went unnoticed.
+  - A probe confirmed that `FlashWindowEx` on an `SW_HIDE` window still sends `HSHELL_FLASH` (0x8006) to a shell-hook window.
+  - The display-change window calls `RegisterShellHookWindow` and forwards it as `DisplayEvent::Flash(hwnd)`. `WindowManager::window_flashed` records the window in an `attention` set unless it's focused. `note_focus` and `unmanage` clear it.
+  - The bar fills a pill with `bar.colors.attention` (`#F7630C`, or inverted window text in high contrast) only while that workspace is hidden (decided: it clears when the window is focused, i3-style).
+  - `query state` workspaces gain `"attention"`.
+- **Focused window:** its icon (`Window::icon`, asked for only when focus moves) before the title, and dim state tags after it: `full screen` / `maximised`, `floating`. The group is centred; the title is shortened first, then the icon and tags drop if there's under 40 px. Toggles: `show_focused_icon`, `show_window_state`.
+- **Clock:** `[bar] time_format` (default `"short"`) and `date_format` (default `"ddd d MMM"`; `""` for none) take `"short"`, `"long"` or a Windows format picture (`GetTimeFormatEx` / `GetDateFormatEx`).
+- **Volume** (`show_volume`): [volume.rs (platform)](../crates/dwmend-platform/src/volume.rs) uses Core Audio's `IAudioEndpointVolume` on the bar thread (COM STA). The endpoint is re-read every 5 s to follow device changes, and the level at most every 0.5 s. Scroll over it is ±2 % per notch (elsewhere the wheel still switches workspaces); click mutes.
+- **CPU and memory** (`show_system`): [sysinfo.rs (platform)](../crates/dwmend-platform/src/sysinfo.rs), `GetSystemTimes` deltas every 2 s and `GlobalMemoryStatusEx`. Click opens Task Manager.
+- **Right side:** now laid out generically from the edge: clock, battery, network, volume, CPU/RAM, PAUSED, 12 px apart. The 1 Hz timer repaints when any of their texts changes (`live_text`).
+- **Live:** a screenshot showed every segment. A flashing probe window pinned to workspace 9 lit pill 9 orange, and `query workspaces` reported `attention: true`. The user's own clicks and scrolls (mute, volume to 60 %, Task Manager) worked during the check.
+- **Not checked live:** attention clearing on focus (unit-tested); scroll over the bar outside the volume after this change.
 
 ### B. Configuration and feedback
 
@@ -691,7 +711,7 @@ No security advisories affected the lockfile at review time. The `cargo deny` or
    - Done: toast logging, `DWMEND_HOME` and `scripts/smoke.ps1` (see section 1).
    - Next: the remaining live checks in section 1's "Not yet verified" list that machine A can do, then platform crate tests.
    - Still owed: the machine B checks, and the `RegisterApplicationRestart` idea in 5F if wanted.
-9. ~~**Batch 8, review fixes and #27 (follow the Windows theme).**~~ Done on 2026-12-09 (see section 1).
+9. ~~**Batch 8, review fixes, #27 (follow the Windows theme) and #28 (more on the bar).**~~ Done on 2026-12-09 (see section 1 and 5A).
 10. **Release 0.3.0:** bump the version, write release notes (including the v0.2.1 upgrade caveat and the colour migration), tag, then the winget first submission (see 5F).
 
 After each batch, run fmt, clippy and the tests, do a live check with the commands in section 2, and update the README and [assets/config.toml](../assets/config.toml) for any new option or action.

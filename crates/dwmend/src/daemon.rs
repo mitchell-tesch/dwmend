@@ -183,7 +183,6 @@ pub fn run_daemon() -> Result<()> {
     // Colours follow the Windows theme where the config doesn't set them,
     // and are re-resolved when the theme changes.
     let mut palette = theme::resolve(&cfg, &dwmend_platform::theme::read());
-    let bar_segments = bar_segments_from_cfg(&cfg.bar);
 
     // ---- platform listeners ----------------------------------------------
     let winevent_rx = dwmend_platform::winevent::start()?;
@@ -256,7 +255,7 @@ pub fn run_daemon() -> Result<()> {
         if let Err(e) = ui::bar::start(specs, bar_height, palette.bar) {
             tracing::warn!(error = %e, "status bar init failed; continuing without bar");
         } else {
-            ui::bar::set_segments(bar_segments);
+            apply_bar_settings(&cfg.bar);
         }
     }
 
@@ -537,6 +536,14 @@ pub fn run_daemon() -> Result<()> {
             }
             recv(display_rx) -> ev => {
                 event_count += 1;
+                if let Ok(dwmend_platform::display_change::DisplayEvent::Flash(hwnd)) = ev {
+                    let mut wm = wm.lock();
+                    if wm.window_flashed(crate::ids::WindowId(hwnd)) {
+                        tracing::info!(hwnd = format!("{hwnd:#x}"), "window wants attention");
+                        wm.publish_bar_state();
+                    }
+                    continue;
+                }
                 if ev == Ok(dwmend_platform::display_change::DisplayEvent::ThemeChanged) {
                     // Windows sends several of these per change; only act
                     // when the colours actually differ.
@@ -717,7 +724,7 @@ pub fn run_daemon() -> Result<()> {
                                 dwmend_platform::focus_border::set_radius(
                                     new_cfg.general.corner_radius,
                                 );
-                                ui::bar::set_segments(bar_segments_from_cfg(&new_cfg.bar));
+                                apply_bar_settings(&new_cfg.bar);
                                 // Colours, plus the rest of the toast and
                                 // peek settings. In-flight toasts and an
                                 // open peek keep the values they started
@@ -1010,7 +1017,7 @@ fn apply_bar_height(
         .collect();
     match ui::bar::start(specs, height, colors) {
         Ok(()) => {
-            ui::bar::set_segments(bar_segments_from_cfg(bar_cfg));
+            apply_bar_settings(bar_cfg);
             height
         }
         Err(e) => {
@@ -1043,15 +1050,25 @@ fn apply_palette(cfg: &config::Config, palette: &theme::Palette) {
     ui::peek::set_config(parse_peek_config(&cfg.peek, palette));
 }
 
+/// Apply the `[bar]` segment toggles and clock format.
+fn apply_bar_settings(cfg: &config::Bar) {
+    ui::bar::set_segments(bar_segments_from_cfg(cfg));
+    ui::bar::set_clock_format(&cfg.time_format, &cfg.date_format);
+}
+
 /// Translate `[bar]` segment toggles into the bar crate's `BarSegments`.
 fn bar_segments_from_cfg(cfg: &config::Bar) -> ui::bar::BarSegments {
     ui::bar::BarSegments {
         icon: cfg.show_icon,
         workspaces: cfg.show_workspaces,
         focused_title: cfg.show_focused_title,
+        focused_icon: cfg.show_focused_icon,
+        window_state: cfg.show_window_state,
         clock: cfg.show_clock,
         battery: cfg.show_battery,
         network: cfg.show_network,
+        volume: cfg.show_volume,
+        system: cfg.show_system,
         pause_indicator: cfg.show_pause_indicator,
         layout: cfg.show_layout,
     }

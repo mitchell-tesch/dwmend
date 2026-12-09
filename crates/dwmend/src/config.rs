@@ -162,12 +162,27 @@ pub struct Bar {
     pub show_workspaces: bool,
     /// Show the focused window's title centred on the bar.
     pub show_focused_title: bool,
+    /// Show the focused window's icon before its title.
+    pub show_focused_icon: bool,
+    /// Show the focused window's state (floating, full screen, maximised)
+    /// after its title.
+    pub show_window_state: bool,
     /// Show the live clock at the right edge.
     pub show_clock: bool,
+    /// The clock's time: "short" or "long" (the Windows formats), or a
+    /// Windows format picture such as "HH:mm:ss".
+    pub time_format: String,
+    /// The date before the time: "short", "long", a picture such as
+    /// "ddd d MMM", or "" for none.
+    pub date_format: String,
     /// Show the battery indicator (collapses on devices without one).
     pub show_battery: bool,
     /// Show the network indicator (collapses when no adapter is up).
     pub show_network: bool,
+    /// Show the output volume (scroll over it to change it, click to mute).
+    pub show_volume: bool,
+    /// Show CPU and memory use (click for Task Manager).
+    pub show_system: bool,
     /// Show the "PAUSED" right-edge indicator while DWMend is paused.
     pub show_pause_indicator: bool,
     /// Show the layout of the bar's workspace (dwindle, spiral, monocle)
@@ -189,11 +204,17 @@ impl Default for Bar {
             show_icon: true,
             show_workspaces: true,
             show_focused_title: true,
+            show_focused_icon: true,
+            show_window_state: true,
             show_clock: true,
+            time_format: "short".to_string(),
+            date_format: "ddd d MMM".to_string(),
             show_battery: true,
             show_network: true,
+            show_volume: true,
+            show_system: true,
             show_pause_indicator: true,
-            show_layout: true,
+            show_layout: false,
             colors: BarColorsConfig::default(),
         }
     }
@@ -221,6 +242,10 @@ pub struct BarColorsConfig {
     pub dim_fg: String,
     /// DWMend's icon at the left of the bar.
     pub icon: String,
+    /// A hidden workspace's pill while one of its windows wants attention,
+    /// and its text.
+    pub attention: String,
+    pub attention_fg: String,
 }
 
 /// Notification toast subsystem settings. Mirrors the runtime shape of
@@ -669,6 +694,8 @@ impl Config {
             ("bar.colors.visible_outline", &bar.visible_outline),
             ("bar.colors.dim_fg", &bar.dim_fg),
             ("bar.colors.icon", &bar.icon),
+            ("bar.colors.attention", &bar.attention),
+            ("bar.colors.attention_fg", &bar.attention_fg),
             ("notifications.colors.info_bg", &toast.info_bg),
             ("notifications.colors.info_fg", &toast.info_fg),
             ("notifications.colors.warn_bg", &toast.warn_bg),
@@ -1091,6 +1118,8 @@ mod tests {
             &bar.visible_outline,
             &bar.dim_fg,
             &bar.icon,
+            &bar.attention,
+            &bar.attention_fg,
             &toast.info_bg,
             &toast.info_fg,
             &toast.warn_bg,

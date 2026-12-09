@@ -40,10 +40,14 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
-use windows::Win32::Globalization::{
-    GetLocaleInfoEx, GetTimeFormatEx, LOCALE_SSHORTTIME, TIME_FORMAT_FLAGS, TIME_NOSECONDS,
+use windows::Win32::Foundation::{
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SYSTEMTIME, WPARAM,
 };
+use windows::Win32::Globalization::{
+    DATE_LONGDATE, DATE_SHORTDATE, ENUM_DATE_FORMATS_FLAGS, GetDateFormatEx, GetLocaleInfoEx,
+    GetTimeFormatEx, LOCALE_SSHORTTIME, TIME_FORMAT_FLAGS, TIME_NOSECONDS,
+};
+use windows::Win32::Graphics::Gdi::ScreenToClient;
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, BitBlt, CreateCompatibleBitmap, CreateCompatibleDC, CreateFontW, CreatePen,
     CreateSolidBrush, DRAW_TEXT_FORMAT, DT_CENTER, DT_END_ELLIPSIS, DT_SINGLELINE, DT_VCENTER,
@@ -61,13 +65,13 @@ use windows::Win32::NetworkManagement::Ndis::IfOperStatusUp;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::SystemInformation::GetLocalTime;
-use windows::Win32::UI::Shell::ABN_POSCHANGED;
+use windows::Win32::UI::Shell::{ABN_POSCHANGED, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::{
     ChangeWindowMessageFilterEx, CreateWindowExW, DI_NORMAL, DefWindowProcW, DestroyWindow,
     DispatchMessageW, DrawIconEx, GetMessageW, HICON, HWND_TOPMOST, IDC_ARROW, LoadCursorW, MSG,
     MSGFLT_ALLOW, PostMessageW, PostThreadMessageW, RegisterClassExW, RegisterWindowMessageW,
-    SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SetTimer, SetWindowPos,
-    ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
+    SET_WINDOW_POS_FLAGS, SW_HIDE, SW_SHOWNOACTIVATE, SW_SHOWNORMAL, SWP_NOACTIVATE, SetTimer,
+    SetWindowPos, ShowWindow, TranslateMessage, WINDOW_EX_STYLE, WM_ACTIVATE, WM_CLOSE, WM_DESTROY,
     WM_DPICHANGED, WM_ERASEBKGND, WM_LBUTTONUP, WM_MOUSEWHEEL, WM_PAINT, WM_QUIT, WM_TIMER,
     WM_USER, WM_WINDOWPOSCHANGED, WNDCLASSEXW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST,
     WS_POPUP,
@@ -124,6 +128,11 @@ pub struct BarSnapshot {
     /// Layout of the workspace shown on the bar's monitor.
     pub layout: WorkspaceLayout,
     pub focused_title: String,
+    /// The focused window's state, e.g. `floating`, drawn dimmed after the
+    /// title. Empty for none.
+    pub focused_tags: String,
+    /// The focused window's `HICON` (the app's), or 0.
+    pub focused_icon: isize,
     /// Optional indicator text shown right-aligned (e.g. " PAUSED ").
     pub right_label: Option<String>,
 }
@@ -140,6 +149,8 @@ pub struct WorkspaceState {
     /// Workspace contains at least one managed window (helps users see
     /// which workspaces are "live" without switching to each one).
     pub has_windows: bool,
+    /// A window here flashed for attention while the workspace is hidden.
+    pub attention: bool,
 }
 
 /// A spec describing where a single bar lives.
@@ -162,6 +173,9 @@ pub struct BarColors {
     pub dim_fg: u32,
     /// The app icon at the left of the bar.
     pub icon: u32,
+    /// A hidden workspace's pill when one of its windows wants attention.
+    pub attention: u32,
+    pub attention_fg: u32,
 }
 
 impl Default for BarColors {
@@ -174,6 +188,8 @@ impl Default for BarColors {
             visible_outline: rgb(0x80, 0x80, 0x80),
             dim_fg: rgb(0x60, 0x60, 0x60),
             icon: rgb(0x4F, 0xC3, 0xF7),
+            attention: rgb(0xF7, 0x63, 0x0C),
+            attention_fg: rgb(0xFF, 0xFF, 0xFF),
         }
     }
 }
@@ -187,25 +203,40 @@ pub struct BarSegments {
     pub icon: bool,
     pub workspaces: bool,
     pub focused_title: bool,
+    /// The focused window's icon, before its title.
+    pub focused_icon: bool,
+    /// The focused window's state (`floating`, …), after its title.
+    pub window_state: bool,
     pub clock: bool,
     pub battery: bool,
     pub network: bool,
+    pub volume: bool,
+    /// CPU and memory use.
+    pub system: bool,
     pub pause_indicator: bool,
     pub layout: bool,
 }
 
+impl BarSegments {
+    const DEFAULT: Self = Self {
+        icon: true,
+        workspaces: true,
+        focused_title: true,
+        focused_icon: true,
+        window_state: true,
+        clock: true,
+        battery: true,
+        network: true,
+        volume: true,
+        system: true,
+        pause_indicator: true,
+        layout: false,
+    };
+}
+
 impl Default for BarSegments {
     fn default() -> Self {
-        Self {
-            icon: true,
-            workspaces: true,
-            focused_title: true,
-            clock: true,
-            battery: true,
-            network: true,
-            pause_indicator: true,
-            layout: true,
-        }
+        Self::DEFAULT
     }
 }
 
@@ -220,17 +251,20 @@ struct BarHandle {
     /// Bounds of the monitor the bar sits at the top of.
     monitor: Rect,
     snapshot: Arc<Mutex<BarSnapshot>>,
-    /// The clock text of the last `WM_TIMER`-driven invalidate, empty
-    /// before the first tick. The 1 Hz timer only repaints when the text
-    /// has changed, which for the usual `h:mm tt` / `HH:mm` formats is once
-    /// a minute. `WM_WTM_BAR_REFRESH` (event-driven repaints) bypasses this
-    /// gate.
-    last_clock: Mutex<String>,
+    /// The text of the 1 Hz-updated segments (clock, volume, CPU and
+    /// memory) at the last `WM_TIMER`-driven invalidate, empty before the
+    /// first tick. The timer only repaints when it has changed.
+    /// `WM_WTM_BAR_REFRESH` (event-driven repaints) bypasses this gate.
+    last_live: Mutex<String>,
     /// Hit-test cache: each `(workspace_id, rect)` is the bounding box of
     /// a workspace pill from the most recent `draw_bar` pass. Stored here
     /// so `WM_LBUTTONUP` can map a click coordinate back to a workspace
     /// without re-running the layout maths. Empty until the first paint.
     pill_rects: Mutex<Vec<(u32, RECT)>>,
+    /// Where the volume and the CPU/memory segments were last drawn, for
+    /// clicks and scrolls.
+    volume_rect: Mutex<Option<RECT>>,
+    system_rect: Mutex<Option<RECT>>,
 }
 
 static BARS: OnceLock<Mutex<BarMap>> = OnceLock::new();
@@ -239,16 +273,7 @@ static COLORS: OnceLock<Mutex<BarColors>> = OnceLock::new();
 /// applied via `BarSegments::default()` if the host never calls the
 /// setter (e.g. older binary linked against the new lib without an
 /// updated config).
-static SEGMENTS: Mutex<BarSegments> = Mutex::new(BarSegments {
-    icon: true,
-    workspaces: true,
-    focused_title: true,
-    clock: true,
-    battery: true,
-    network: true,
-    pause_indicator: true,
-    layout: true,
-});
+static SEGMENTS: Mutex<BarSegments> = Mutex::new(BarSegments::DEFAULT);
 static HEIGHT: AtomicIsize = AtomicIsize::new(DEFAULT_HEIGHT as isize);
 static LISTENER_TID: AtomicIsize = AtomicIsize::new(0);
 /// Whether bars should be on screen. False after `bar_enabled = false` is
@@ -287,10 +312,11 @@ static CMD_TX: Mutex<Option<Sender<Command>>> = Mutex::new(None);
 /// Resources are `isize` because GDI handles are `*mut c_void` (not `Send`)
 /// but the values are pointer-sized integers we cast back at the use site.
 struct BarResources {
-    font: isize,         // HFONT
-    bg_brush: isize,     // HBRUSH for bar background
-    active_brush: isize, // HBRUSH for the active workspace pill fill
-    visible_pen: isize,  // HPEN for the "visible on other monitor" outline
+    font: isize,            // HFONT
+    bg_brush: isize,        // HBRUSH for bar background
+    active_brush: isize,    // HBRUSH for the active workspace pill fill
+    attention_brush: isize, // HBRUSH for a pill that wants attention
+    visible_pen: isize,     // HPEN for the "visible on other monitor" outline
     key_height: i32,
     key_dpi: u32,
     key_colors: BarColors,
@@ -310,6 +336,7 @@ struct CachedHandles {
     font: isize,
     bg_brush: isize,
     active_brush: isize,
+    attention_brush: isize,
     visible_pen: isize,
 }
 
@@ -325,6 +352,7 @@ fn get_or_create_resources(height: i32, dpi: u32, colors: &BarColors) -> CachedH
             font: r.font,
             bg_brush: r.bg_brush,
             active_brush: r.active_brush,
+            attention_brush: r.attention_brush,
             visible_pen: r.visible_pen,
         };
     }
@@ -360,18 +388,21 @@ fn get_or_create_resources(height: i32, dpi: u32, colors: &BarColors) -> CachedH
     // SAFETY: CreateSolidBrush and CreatePen are pure GDI allocators.
     let bg_brush = unsafe { CreateSolidBrush(COLORREF(colors.background)) };
     let active_brush = unsafe { CreateSolidBrush(COLORREF(colors.active_bg)) };
+    let attention_brush = unsafe { CreateSolidBrush(COLORREF(colors.attention)) };
     let visible_pen = unsafe { CreatePen(PS_SOLID, px(1), COLORREF(colors.visible_outline)) };
 
     let handles = CachedHandles {
         font: font.0 as isize,
         bg_brush: bg_brush.0 as isize,
         active_brush: active_brush.0 as isize,
+        attention_brush: attention_brush.0 as isize,
         visible_pen: visible_pen.0 as isize,
     };
     guard.push(BarResources {
         font: handles.font,
         bg_brush: handles.bg_brush,
         active_brush: handles.active_brush,
+        attention_brush: handles.attention_brush,
         visible_pen: handles.visible_pen,
         key_height: height,
         key_dpi: dpi,
@@ -397,6 +428,7 @@ fn delete_resources(r: BarResources) {
         let _ = DeleteObject(HGDIOBJ(r.font as *mut _));
         let _ = DeleteObject(HGDIOBJ(r.bg_brush as *mut _));
         let _ = DeleteObject(HGDIOBJ(r.active_brush as *mut _));
+        let _ = DeleteObject(HGDIOBJ(r.attention_brush as *mut _));
         let _ = DeleteObject(HGDIOBJ(r.visible_pen as *mut _));
     }
 }
@@ -720,6 +752,8 @@ fn run_bar_thread(specs: Vec<BarSpec>, init_tx: Sender<std::result::Result<(), S
     // SAFETY: GetCurrentThreadId is always safe.
     let tid = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() } as isize;
     LISTENER_TID.store(tid, Ordering::SeqCst);
+    // The volume segment talks to Core Audio from this thread.
+    dwmend_platform::volume::init_thread();
 
     let class_name = utf16(b"DwmendStatusBar\0");
 
@@ -896,8 +930,10 @@ fn create_bar_hwnd(
             hwnd: hwnd.0 as isize,
             monitor: spec.bounds,
             snapshot,
-            last_clock: Mutex::new(String::new()),
+            last_live: Mutex::new(String::new()),
             pill_rects: Mutex::new(Vec::new()),
+            volume_rect: Mutex::new(None),
+            system_rect: Mutex::new(None),
         },
     );
     // SAFETY: HWND from our own CreateWindow.
@@ -1177,13 +1213,13 @@ unsafe extern "system" fn wnd_proc(
             // `WM_WTM_BAR_REFRESH` is the event-driven path and is left
             // unconditional so live state changes (workspace switch, focus
             // move, pause toggle) still repaint immediately.
-            let text = clock_text();
+            let text = live_text();
             let needs_paint = if let Some(bars) = BARS.get() {
                 let bars = bars.lock();
                 bars.values()
                     .find(|h| h.hwnd == hwnd.0 as isize)
                     .map(|h| {
-                        let mut last = h.last_clock.lock();
+                        let mut last = h.last_live.lock();
                         let changed = *last != text;
                         *last = text;
                         changed
@@ -1229,13 +1265,17 @@ unsafe extern "system" fn wnd_proc(
             let lo = lparam.0 as i32;
             let x = (lo & 0xFFFF) as i16 as i32;
             let y = ((lo >> 16) & 0xFFFF) as i16 as i32;
-            handle_pill_click(hwnd, x, y);
+            handle_click(hwnd, x, y);
             LRESULT(0)
         }
         WM_MOUSEWHEEL => {
-            // The high word of wParam is the signed wheel delta.
+            // The high word of wParam is the signed wheel delta; lParam
+            // holds the pointer's screen coordinates.
             let delta = ((wparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32;
-            handle_wheel(hwnd, delta);
+            let lo = lparam.0 as i32;
+            let sx = (lo & 0xFFFF) as i16 as i32;
+            let sy = ((lo >> 16) & 0xFFFF) as i16 as i32;
+            handle_scroll(hwnd, sx, sy, delta);
             LRESULT(0)
         }
         WM_DESTROY => LRESULT(0),
@@ -1261,7 +1301,7 @@ unsafe fn handle_paint(hwnd: HWND) {
     // `WM_LBUTTONUP` can hit-test against it. Stays empty in the rare
     // path where every paint attempt fails (DC creation OOM etc.) so a
     // click during that frame just no-ops.
-    let mut pill_hits: Vec<(u32, RECT)> = Vec::new();
+    let mut hits = Hits::default();
 
     // Double-buffer: render to an off-screen memory DC, then BitBlt the
     // entire result onto the window DC. Without this, the user sees the
@@ -1289,7 +1329,7 @@ unsafe fn handle_paint(hwnd: HWND) {
             // invalidate the whole bar, ps.rcPaint = mem_rc = bar client
             // rect, so these coords are already client-space — no
             // translation needed before storing.
-            pill_hits = unsafe { draw_bar(mem_dc, mem_rc, &snapshot, &colors, dpi) };
+            hits = unsafe { draw_bar(mem_dc, mem_rc, &snapshot, &colors, dpi) };
             // Atomically copy the finished bar onto the screen.
             // SAFETY: both DCs valid; src/dst rects match.
             let _ = unsafe {
@@ -1318,7 +1358,7 @@ unsafe fn handle_paint(hwnd: HWND) {
             // SAFETY: hdc valid; geometry comes from the PAINTSTRUCT clip.
             // ps.rcPaint is bar-client space; rects returned here are
             // already in client coords for the WM_LBUTTONUP hit test.
-            pill_hits = unsafe { draw_bar(hdc, ps.rcPaint, &snapshot, &colors, dpi) };
+            hits = unsafe { draw_bar(hdc, ps.rcPaint, &snapshot, &colors, dpi) };
             // Clean up whichever handle was created.
             if !mem_dc.is_invalid() {
                 // SAFETY: mem_dc was created by CreateCompatibleDC.
@@ -1336,7 +1376,9 @@ unsafe fn handle_paint(hwnd: HWND) {
     if let Some(bars) = BARS.get() {
         let bars = bars.lock();
         if let Some(handle) = bars.values().find(|h| h.hwnd == hwnd.0 as isize) {
-            *handle.pill_rects.lock() = pill_hits;
+            *handle.pill_rects.lock() = hits.pills;
+            *handle.volume_rect.lock() = hits.volume;
+            *handle.system_rect.lock() = hits.system;
         }
     }
 
@@ -1363,6 +1405,8 @@ fn empty_snapshot() -> BarSnapshot {
         workspaces: Vec::new(),
         layout: WorkspaceLayout::Dwindle,
         focused_title: String::new(),
+        focused_tags: String::new(),
+        focused_icon: 0,
         right_label: None,
     }
 }
@@ -1453,6 +1497,188 @@ fn wheel_steps(remainder: i32, delta: i32) -> (i32, i32) {
     (total % NOTCH, total / NOTCH)
 }
 
+/// Clickable segments on the right of the bar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Segment {
+    Volume,
+    System,
+}
+
+/// Where `draw_bar` put the things that take clicks.
+#[derive(Default)]
+struct Hits {
+    pills: Vec<(u32, RECT)>,
+    volume: Option<RECT>,
+    system: Option<RECT>,
+}
+
+fn contains(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
+}
+
+/// The segment under client point `(x, y)` of bar `hwnd`, if any.
+fn segment_at(hwnd: HWND, x: i32, y: i32) -> Option<Segment> {
+    let bars = BARS.get()?.lock();
+    let handle = bars.values().find(|h| h.hwnd == hwnd.0 as isize)?;
+    if handle
+        .volume_rect
+        .lock()
+        .is_some_and(|r| contains(&r, x, y))
+    {
+        return Some(Segment::Volume);
+    }
+    if handle
+        .system_rect
+        .lock()
+        .is_some_and(|r| contains(&r, x, y))
+    {
+        return Some(Segment::System);
+    }
+    None
+}
+
+/// A left click: mute on the volume, Task Manager on CPU/memory, or a
+/// workspace switch on a pill.
+fn handle_click(hwnd: HWND, x: i32, y: i32) {
+    match segment_at(hwnd, x, y) {
+        Some(Segment::Volume) => {
+            let volume = dwmend_platform::volume::toggle_mute();
+            volume_changed(volume);
+        }
+        Some(Segment::System) => {
+            // SAFETY: static NUL-terminated strings; no parent window.
+            unsafe {
+                ShellExecuteW(
+                    None,
+                    w!("open"),
+                    w!("taskmgr.exe"),
+                    PCWSTR::null(),
+                    PCWSTR::null(),
+                    SW_SHOWNORMAL,
+                )
+            };
+        }
+        None => handle_pill_click(hwnd, x, y),
+    }
+}
+
+/// Wheel movement over the volume not yet turned into a step.
+static VOLUME_WHEEL_REMAINDER: AtomicI32 = AtomicI32::new(0);
+
+/// Volume change per wheel notch, in percentage points.
+const VOLUME_STEP: i32 = 2;
+
+/// A scroll at screen point `(sx, sy)`: the volume over the volume
+/// segment, the workspace anywhere else.
+fn handle_scroll(hwnd: HWND, sx: i32, sy: i32, delta: i32) {
+    let mut pt = POINT { x: sx, y: sy };
+    // SAFETY: hwnd is our bar; pt is a valid in/out param.
+    let _ = unsafe { ScreenToClient(hwnd, &mut pt) };
+    if segment_at(hwnd, pt.x, pt.y) != Some(Segment::Volume) {
+        handle_wheel(hwnd, delta);
+        return;
+    }
+    let (remainder, steps) = wheel_steps(VOLUME_WHEEL_REMAINDER.load(Ordering::Relaxed), delta);
+    VOLUME_WHEEL_REMAINDER.store(remainder, Ordering::Relaxed);
+    if steps != 0 {
+        let volume = dwmend_platform::volume::change(steps * VOLUME_STEP);
+        volume_changed(volume);
+    }
+}
+
+/// Show a volume DWMend just set on every bar, without waiting for the
+/// next tick.
+fn volume_changed(volume: Option<dwmend_platform::volume::Volume>) {
+    LIVE.lock().volume = Some((Instant::now(), volume));
+    invalidate_all_bars();
+}
+
+// ---- 1 Hz segments ----------------------------------------------------------
+
+/// The latest volume, CPU and memory readings, shared by every bar (they
+/// all paint on the bar thread). Volume is re-read at most every
+/// [`VOLUME_TTL`], so several bars ticking together ask once; CPU and
+/// memory every [`SYSTEM_INTERVAL`], CPU use being the busy share since
+/// the previous sample.
+struct LiveCache {
+    volume: Option<(Instant, Option<dwmend_platform::volume::Volume>)>,
+    cpu_sample: Option<(Instant, dwmend_platform::sysinfo::CpuTimes)>,
+    cpu: Option<u8>,
+    memory: Option<u8>,
+}
+
+static LIVE: Mutex<LiveCache> = Mutex::new(LiveCache {
+    volume: None,
+    cpu_sample: None,
+    cpu: None,
+    memory: None,
+});
+
+const VOLUME_TTL: Duration = Duration::from_millis(500);
+const SYSTEM_INTERVAL: Duration = Duration::from_secs(2);
+
+/// The volume segment's text, or `None` with no output device.
+fn volume_text() -> Option<String> {
+    let mut live = LIVE.lock();
+    let volume = match live.volume {
+        Some((at, v)) if at.elapsed() < VOLUME_TTL => v,
+        _ => {
+            let v = dwmend_platform::volume::get();
+            live.volume = Some((Instant::now(), v));
+            v
+        }
+    }?;
+    let glyph = match (volume.muted, volume.percent) {
+        (true, _) => '\u{1F507}',        // speaker with a cancellation stroke
+        (false, 0..=32) => '\u{1F508}',  // speaker
+        (false, 33..=65) => '\u{1F509}', // speaker with one sound wave
+        _ => '\u{1F50A}',                // speaker with three sound waves
+    };
+    Some(format!("{glyph} {}%", volume.percent))
+}
+
+/// The CPU and memory segment's text.
+fn system_text() -> Option<String> {
+    let mut live = LIVE.lock();
+    if live
+        .cpu_sample
+        .is_none_or(|(at, _)| at.elapsed() >= SYSTEM_INTERVAL)
+    {
+        let now = dwmend_platform::sysinfo::cpu_times();
+        if let (Some((_, earlier)), Some(later)) = (live.cpu_sample, now) {
+            live.cpu = Some(dwmend_platform::sysinfo::cpu_percent(earlier, later));
+        }
+        live.cpu_sample = now.map(|t| (Instant::now(), t));
+        live.memory = dwmend_platform::sysinfo::memory_percent();
+    }
+    // CPU use needs two samples; until then only memory shows.
+    match (live.cpu, live.memory) {
+        (Some(cpu), Some(mem)) => Some(format!("CPU {cpu}%  RAM {mem}%")),
+        (None, Some(mem)) => Some(format!("RAM {mem}%")),
+        (Some(cpu), None) => Some(format!("CPU {cpu}%")),
+        (None, None) => None,
+    }
+}
+
+/// Everything the 1 Hz timer may need to repaint for: a bar repaints only
+/// when this changes.
+fn live_text() -> String {
+    let segments = *SEGMENTS.lock();
+    let mut text = String::new();
+    if segments.clock {
+        text.push_str(&clock_text());
+    }
+    if segments.volume {
+        text.push('|');
+        text.push_str(&volume_text().unwrap_or_default());
+    }
+    if segments.system {
+        text.push('|');
+        text.push_str(&system_text().unwrap_or_default());
+    }
+    text
+}
+
 /// A pill's text: the workspace number, and its name if it has one.
 fn pill_label(ws: &WorkspaceState) -> String {
     match &ws.name {
@@ -1470,13 +1696,7 @@ fn layout_tag(layout: WorkspaceLayout) -> &'static str {
     }
 }
 
-unsafe fn draw_bar(
-    hdc: HDC,
-    rc: RECT,
-    snap: &BarSnapshot,
-    colors: &BarColors,
-    dpi: u32,
-) -> Vec<(u32, RECT)> {
+unsafe fn draw_bar(hdc: HDC, rc: RECT, snap: &BarSnapshot, colors: &BarColors, dpi: u32) -> Hits {
     // Paddings are sizes at 100 % scaling; the bar's height is already in
     // physical pixels for its monitor.
     let px = |v: i32| dwmend_platform::dpi::scale(v, dpi);
@@ -1576,6 +1796,16 @@ unsafe fn draw_bar(
                     )
                 };
                 colors.active_fg
+            } else if ws.attention {
+                // SAFETY: attention_brush owned by cache.
+                let _ = unsafe {
+                    FillRect(
+                        hdc,
+                        &pill,
+                        windows::Win32::Graphics::Gdi::HBRUSH(res.attention_brush as *mut _),
+                    )
+                };
+                colors.attention_fg
             } else if ws.is_visible {
                 // Outline the workspace shown on another monitor. Stock
                 // NULL_BRUSH keeps the interior transparent so the bar shows
@@ -1616,169 +1846,171 @@ unsafe fn draw_bar(
     }
     let pill_zone_right = x;
 
-    // ---- right edge: live clock + optional indicator ----
-    // Clock is the rightmost zone and the anchor every other right-side
-    // zone measures from. When `segments.clock = false` we collapse it
-    // to a zero-width slot at `rc.right - 10` so battery / network /
-    // pause shift right to fill the freed space.
-    let (clock_str, clock_left, clock_right) = if segments.clock {
-        let s = clock_text();
-        let w = measure_text(hdc, &s);
-        let right = rc.right - px(10);
-        let left = right - w;
-        (Some(s), left, right)
-    } else {
-        let edge = rc.right - px(10);
-        (None, edge, edge)
+    // ---- right side, laid out from the right edge inwards ----
+    // Each zone collapses when it's off or has nothing to show, and the
+    // ones further in move out to fill the space, so the clock keeps its
+    // place at the edge. Order from the edge: clock, battery, network,
+    // volume, CPU/memory, then the pause indicator.
+    let mut right_items: Vec<(String, u32, Option<Segment>)> = Vec::new();
+    if segments.clock {
+        right_items.push((clock_text(), colors.foreground, None));
+    }
+    if segments.battery
+        && let Some(b) = current_battery()
+    {
+        right_items.push((format_battery(b), colors.foreground, None));
+    }
+    if segments.network
+        && let Some(n) = current_network_cached()
+    {
+        right_items.push((format_network(n), colors.foreground, None));
+    }
+    if segments.volume
+        && let Some(v) = volume_text()
+    {
+        right_items.push((v, colors.foreground, Some(Segment::Volume)));
+    }
+    if segments.system
+        && let Some(s) = system_text()
+    {
+        right_items.push((s, colors.foreground, Some(Segment::System)));
+    }
+    // The pause indicator is in the active-pill colour.
+    if segments.pause_indicator
+        && let Some(label) = snap.right_label.clone()
+    {
+        right_items.push((label, colors.active_bg, None));
+    }
+    let mut hits = Hits {
+        pills: pill_hits,
+        ..Hits::default()
     };
+    let mut edge = rc.right - px(10);
+    let mut right_zone_left = edge;
+    for (text, color, segment) in &right_items {
+        let rect = RECT {
+            left: edge - measure_text(hdc, text),
+            top: rc.top,
+            right: edge,
+            bottom: rc.bottom,
+        };
+        // SAFETY: hdc valid; font selected for the whole draw_bar call.
+        unsafe { draw_centered_text(hdc, rect, text, *color, DRAW_TEXT_FORMAT(0)) };
+        match segment {
+            Some(Segment::Volume) => hits.volume = Some(rect),
+            Some(Segment::System) => hits.system = Some(rect),
+            None => {}
+        }
+        right_zone_left = rect.left;
+        edge = rect.left - px(12);
+    }
 
-    // ---- battery (drawn to the left of the clock) ----
-    // The battery zone occupies its own slot on the right side; if the
-    // device has no battery the slot collapses and the next zone (network /
-    // right indicator) abuts the clock directly.
-    let battery_str = if segments.battery {
-        current_battery().map(format_battery)
-    } else {
-        None
-    };
-    let (battery_zone_left, battery_zone_right) = if let Some(ref s) = battery_str {
-        let w = measure_text(hdc, s);
-        let right = clock_left - px(12);
-        let left = right - w;
-        (Some(left), Some(right))
-    } else {
-        (None, None)
-    };
-
-    // ---- network indicator (drawn to the left of the battery) ----
-    // Same collapsing behaviour: when there's no active adapter (everything
-    // offline) the slot vanishes and the right indicator sits where the
-    // network glyph would have been.
-    let network_anchor_right = battery_zone_left.unwrap_or(clock_left);
-    let network_str = if segments.network {
-        current_network_cached().map(format_network)
-    } else {
-        None
-    };
-    let (network_zone_left, network_zone_right) = if let Some(ref s) = network_str {
-        let w = measure_text(hdc, s);
-        let right = network_anchor_right - px(10);
-        let left = right - w;
-        (Some(left), Some(right))
-    } else {
-        (None, None)
-    };
-
-    // Right indicator (e.g. "PAUSED") sits to the LEFT of the network slot
-    // (or battery, or clock) so the clock keeps a stable position.
-    let right_anchor_left = network_zone_left
-        .or(battery_zone_left)
-        .unwrap_or(clock_left);
-    let mut right_zone_left = right_anchor_left;
-    let label_box = if segments.pause_indicator {
-        snap.right_label.as_ref().map(|label| {
-            let w = measure_text(hdc, label);
-            let right = right_anchor_left - px(10);
-            let left = right - w;
-            right_zone_left = left;
-            (left, right)
-        })
-    } else {
-        None
-    };
-
-    // ---- focused title (centred between pills and right zone) ----
+    // ---- focused window (centred between the pills and the right side) ----
     let safe_left = pill_zone_right + px(10);
     let safe_right = right_zone_left - px(10);
-    let safe_w = safe_right - safe_left;
-    if segments.focused_title && safe_w > 0 && !snap.focused_title.is_empty() {
-        let title_w = measure_text(hdc, &snap.focused_title);
-        let (tl, tr) = if title_w >= safe_w {
-            // Doesn't fit — fill the safe zone, GDI will ellipsize on the end.
-            (safe_left, safe_right)
-        } else {
-            // Centre on the bar; clamp the rect so it doesn't overlap the
-            // pills or the clock area when the title sits off-centre.
-            let bar_centre = (rc.left + rc.right) / 2;
-            let ideal_left = bar_centre - title_w / 2;
-            let ideal_right = ideal_left + title_w;
-            (ideal_left.max(safe_left), ideal_right.min(safe_right))
-        };
-        let title_rect = RECT {
-            left: tl,
-            top: rc.top,
-            right: tr,
-            bottom: rc.bottom,
-        };
+    if segments.focused_title && safe_right > safe_left && !snap.focused_title.is_empty() {
         // SAFETY: hdc valid; font selected for the whole draw_bar call.
-        unsafe {
-            draw_centered_text(
-                hdc,
-                title_rect,
-                &snap.focused_title,
-                colors.foreground,
-                DT_END_ELLIPSIS,
-            )
-        };
-    }
-
-    // ---- right indicator (e.g. "PAUSED") in the active-pill colour ----
-    if let (Some(label), Some((left, right))) = (snap.right_label.as_ref(), label_box) {
-        let rect = RECT {
-            left,
-            top: rc.top,
-            right,
-            bottom: rc.bottom,
-        };
-        // SAFETY: hdc valid; font selected for the whole draw_bar call.
-        unsafe { draw_centered_text(hdc, rect, label, colors.active_bg, DRAW_TEXT_FORMAT(0)) };
-    }
-
-    // ---- live clock (right edge, shown unless `segments.clock` is off) ----
-    if let Some(s) = clock_str.as_ref() {
-        let clock_rect = RECT {
-            left: clock_left,
-            top: rc.top,
-            right: clock_right,
-            bottom: rc.bottom,
-        };
-        // SAFETY: hdc valid; font selected for the whole draw_bar call.
-        unsafe { draw_centered_text(hdc, clock_rect, s, colors.foreground, DRAW_TEXT_FORMAT(0)) };
-    }
-
-    // ---- battery (left of clock, only when device has a battery) ----
-    if let (Some(s), Some(left), Some(right)) =
-        (battery_str.as_ref(), battery_zone_left, battery_zone_right)
-    {
-        let rect = RECT {
-            left,
-            top: rc.top,
-            right,
-            bottom: rc.bottom,
-        };
-        // SAFETY: hdc valid; font selected for the whole draw_bar call.
-        unsafe { draw_centered_text(hdc, rect, s, colors.foreground, DRAW_TEXT_FORMAT(0)) };
-    }
-
-    // ---- network indicator (left of battery, only when an adapter is up) ----
-    if let (Some(s), Some(left), Some(right)) =
-        (network_str.as_ref(), network_zone_left, network_zone_right)
-    {
-        let rect = RECT {
-            left,
-            top: rc.top,
-            right,
-            bottom: rc.bottom,
-        };
-        // SAFETY: hdc valid; font selected for the whole draw_bar call.
-        unsafe { draw_centered_text(hdc, rect, s, colors.foreground, DRAW_TEXT_FORMAT(0)) };
+        unsafe { draw_focused(hdc, rc, safe_left, safe_right, snap, colors, segments, dpi) };
     }
 
     // Restore the DC's original font selection. The cache owns the font
     // handle we selected in; do NOT DeleteObject it.
     unsafe { SelectObject(hdc, old_font) };
 
-    pill_hits
+    hits
+}
+
+/// Draw the focused window's icon, title and state tags as one group,
+/// centred on the bar but kept within `safe_left..safe_right`. A title
+/// that doesn't fit is shortened with an ellipsis; when even that leaves
+/// too little room, the icon and tags give theirs up.
+///
+/// # Safety
+/// `hdc` must be valid with the bar's font selected.
+#[allow(clippy::too_many_arguments)]
+unsafe fn draw_focused(
+    hdc: HDC,
+    rc: RECT,
+    safe_left: i32,
+    safe_right: i32,
+    snap: &BarSnapshot,
+    colors: &BarColors,
+    segments: BarSegments,
+    dpi: u32,
+) {
+    let px = |v: i32| dwmend_platform::dpi::scale(v, dpi);
+    let bar_h = rc.bottom - rc.top;
+    let icon_size = (bar_h - px(12)).clamp(px(12), px(24));
+    let tags = if segments.window_state {
+        snap.focused_tags.as_str()
+    } else {
+        ""
+    };
+    let tags_w = if tags.is_empty() {
+        0
+    } else {
+        measure_text(hdc, tags)
+    };
+    let safe_w = safe_right - safe_left;
+    let mut icon_part = if segments.focused_icon && snap.focused_icon != 0 {
+        icon_size + px(6)
+    } else {
+        0
+    };
+    let mut tags_part = if tags_w > 0 { px(10) + tags_w } else { 0 };
+    if safe_w - icon_part - tags_part < px(40) {
+        (icon_part, tags_part) = (0, 0);
+    }
+    let title_w = measure_text(hdc, &snap.focused_title).min(safe_w - icon_part - tags_part);
+    let group_w = icon_part + title_w + tags_part;
+    let centre = (rc.left + rc.right) / 2;
+    let left = (centre - group_w / 2)
+        .max(safe_left)
+        .min(safe_right - group_w);
+
+    if icon_part > 0 {
+        // SAFETY: the icon is the app's; drawing a handle that has since
+        // gone just fails.
+        let _ = unsafe {
+            DrawIconEx(
+                hdc,
+                left,
+                rc.top + (bar_h - icon_size) / 2,
+                HICON(snap.focused_icon as *mut _),
+                icon_size,
+                icon_size,
+                0,
+                None,
+                DI_NORMAL,
+            )
+        };
+    }
+    let title_rect = RECT {
+        left: left + icon_part,
+        top: rc.top,
+        right: left + icon_part + title_w,
+        bottom: rc.bottom,
+    };
+    // SAFETY: as for this function.
+    unsafe {
+        draw_centered_text(
+            hdc,
+            title_rect,
+            &snap.focused_title,
+            colors.foreground,
+            DT_END_ELLIPSIS,
+        )
+    };
+    if tags_part > 0 {
+        let tags_rect = RECT {
+            left: title_rect.right + px(10),
+            top: rc.top,
+            right: title_rect.right + px(10) + tags_w,
+            bottom: rc.bottom,
+        };
+        // SAFETY: as for this function.
+        unsafe { draw_centered_text(hdc, tags_rect, tags, colors.dim_fg, DRAW_TEXT_FORMAT(0)) };
+    }
 }
 
 /// Snapshot of the device's battery state from `GetSystemPowerStatus`.
@@ -1981,33 +2213,99 @@ unsafe fn draw_centered_text(
     }
 }
 
-/// The time now, as the taskbar shows it: in the user's short time format
-/// (Settings → Time & language → Language & region), e.g. `9:41 PM` or
-/// `21:41`. Read each time, so a change of format shows on the next tick.
+/// `[bar] time_format` and `date_format`, set by [`set_clock_format`].
+static CLOCK_FORMAT: Mutex<(String, String)> = Mutex::new((String::new(), String::new()));
+
+/// Set how the clock shows the time and date: `"short"` or `"long"` for
+/// the user's Windows formats, a Windows format picture (`"HH:mm:ss"`,
+/// `"ddd d MMM"`), or for the date an empty string to leave it out.
+pub fn set_clock_format(time: &str, date: &str) {
+    *CLOCK_FORMAT.lock() = (time.trim().to_string(), date.trim().to_string());
+    invalidate_all_bars();
+}
+
+/// The clock's text: the date (if shown) then the time, in the formats
+/// from [`set_clock_format`]. Read each time, so a change of the Windows
+/// formats shows on the next tick.
 fn clock_text() -> String {
     // SAFETY: GetLocalTime takes no inputs and always succeeds.
     let now = unsafe { GetLocalTime() };
-    let mut format = [0u16; 80];
-    // SAFETY: a null locale name means the user's default locale; the
-    // buffer is a valid slice for the call.
-    let format_len =
-        unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_SSHORTTIME, Some(&mut format)) };
-    // Without the short format, fall back to the locale's long one minus
-    // the seconds.
-    let (format, flags) = if format_len > 0 {
-        (PCWSTR(format.as_ptr()), TIME_FORMAT_FLAGS(0))
-    } else {
-        (PCWSTR::null(), TIME_NOSECONDS)
+    let (time_format, date_format) = CLOCK_FORMAT.lock().clone();
+    let time = format_time(&now, &time_format);
+    match format_date(&now, &date_format) {
+        Some(date) => format!("{date}  {time}"),
+        None => time,
+    }
+}
+
+/// `now`'s date in `format` (see [`set_clock_format`]); `None` for an
+/// empty format or if it can't be formatted.
+fn format_date(now: &SYSTEMTIME, format: &str) -> Option<String> {
+    let (flags, picture) = match format {
+        "" => return None,
+        "short" => (DATE_SHORTDATE, None),
+        "long" => (DATE_LONGDATE, None),
+        picture => (ENUM_DATE_FORMATS_FLAGS(0), Some(wide_z(picture))),
+    };
+    let picture = picture
+        .as_ref()
+        .map_or(PCWSTR::null(), |p| PCWSTR(p.as_ptr()));
+    let mut out = [0u16; 80];
+    // SAFETY: `now` outlives the call; `picture` is null or NUL-terminated;
+    // the output buffer is a valid slice.
+    let len = unsafe {
+        GetDateFormatEx(
+            PCWSTR::null(),
+            flags,
+            Some(now),
+            picture,
+            Some(&mut out),
+            PCWSTR::null(),
+        )
+    };
+    // `len` counts the terminating NUL.
+    (len > 1).then(|| String::from_utf16_lossy(&out[..len as usize - 1]))
+}
+
+/// `now`'s time in `format` (see [`set_clock_format`]): `"short"` (or
+/// empty) is the taskbar's short time format, e.g. `9:41 PM` or `21:41`.
+fn format_time(now: &SYSTEMTIME, format: &str) -> String {
+    let mut short = [0u16; 80];
+    let picture;
+    let (format, flags) = match format {
+        "long" => (PCWSTR::null(), TIME_FORMAT_FLAGS(0)),
+        "" | "short" => {
+            // SAFETY: a null locale name means the user's default locale;
+            // the buffer is a valid slice for the call.
+            let len =
+                unsafe { GetLocaleInfoEx(PCWSTR::null(), LOCALE_SSHORTTIME, Some(&mut short)) };
+            // Without the short format, fall back to the locale's long one
+            // minus the seconds.
+            if len > 0 {
+                (PCWSTR(short.as_ptr()), TIME_FORMAT_FLAGS(0))
+            } else {
+                (PCWSTR::null(), TIME_NOSECONDS)
+            }
+        }
+        custom => {
+            picture = wide_z(custom);
+            (PCWSTR(picture.as_ptr()), TIME_FORMAT_FLAGS(0))
+        }
     };
     let mut out = [0u16; 80];
     // SAFETY: `now` outlives the call, `format` is null or NUL-terminated,
     // and the output buffer is a valid slice.
-    let len = unsafe { GetTimeFormatEx(PCWSTR::null(), flags, Some(&now), format, Some(&mut out)) };
+    let len = unsafe { GetTimeFormatEx(PCWSTR::null(), flags, Some(now), format, Some(&mut out)) };
     if len > 1 {
         // `len` counts the terminating NUL.
         return String::from_utf16_lossy(&out[..len as usize - 1]);
     }
     format!("{}:{:02}", now.wHour, now.wMinute)
+}
+
+/// `s` as a NUL-terminated wide string.
+fn wide_z(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
 fn measure_text(hdc: HDC, s: &str) -> i32 {
@@ -2072,8 +2370,29 @@ mod tests {
             is_active: false,
             is_visible: false,
             has_windows: false,
+            attention: false,
         };
         assert_eq!(pill_label(&ws(None)), "3");
         assert_eq!(pill_label(&ws(Some("chat"))), "3 chat");
+    }
+
+    #[test]
+    fn clock_formats_take_windows_pictures() {
+        let now = SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 12,
+            wDayOfWeek: 3,
+            wDay: 9,
+            wHour: 19,
+            wMinute: 5,
+            wSecond: 7,
+            wMilliseconds: 0,
+        };
+        assert_eq!(
+            format_date(&now, "yyyy-MM-dd").as_deref(),
+            Some("2026-12-09")
+        );
+        assert_eq!(format_date(&now, ""), None, "no date");
+        assert_eq!(format_time(&now, "HH:mm:ss"), "19:05:07");
     }
 }
