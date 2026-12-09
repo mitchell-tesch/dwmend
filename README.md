@@ -60,7 +60,7 @@ This installs the two exes, adds a "DWMend" Start Menu shortcut and puts `dwmend
 2. Double-click it. It installs to `%LOCALAPPDATA%\Programs\dwmend\`, adds that folder to your PATH (so `dwmendc` works in new terminals) and adds a Start Menu shortcut. There's no UAC prompt.
 3. To install silently from a script: `msiexec /i dwmend.msi /qn`.
 
-Upgrading closes a running DWMend cleanly first, and autostart carries over. To uninstall, use *Settings → Apps*. Uninstalling also removes the "Start with Windows" entry if it starts the installed copy. Your config in `%APPDATA%\dwmend` is kept.
+Upgrading closes a running DWMend cleanly first, and autostart carries over. DWMend doesn't start again by itself afterwards: start it from the Start Menu, or sign out and back in if it starts with Windows. Upgrading from v0.2.1 or earlier is the exception: those versions can't be closed by the installer, so quit DWMend (tray → Quit) before upgrading, or the old copy keeps running until you sign out. To uninstall, use *Settings → Apps*. Uninstalling also removes the "Start with Windows" entry if it starts the installed copy. Your config in `%APPDATA%\dwmend` is kept.
 
 **Portable executable** (no installer):
 
@@ -138,7 +138,8 @@ To check a build live, run `.\scripts\smoke.ps1` after `cargo build --release`. 
 
 # Check a config for mistakes before (or after) saving it; exits 1 on problems:
 # syntax errors, unknown (misspelt) keys, rules and keybindings that don't
-# parse, and colours that aren't #RRGGBB.
+# parse, colours that aren't #RRGGBB, and sizes out of range (which DWMend
+# clamps, e.g. gap to 0..200).
 # Without a path it checks %APPDATA%\dwmend\config.toml.
 .\target\release\dwmendc.exe config check
 .\target\release\dwmendc.exe config check .\my-config.toml
@@ -251,7 +252,7 @@ Events are flat JSON objects tagged by `"event"`:
 - **Workspaces** in `query state` and `query workspaces` have a `"name"` (`null` when unnamed) and a `"layout"`: `"dwindle"`, `"spiral"` or `"monocle"`.
 - **Coalescing:** events describe the net change since the last update, so a quick burst of changes may arrive as one event.
 - **Slow subscribers:** one that stops reading is disconnected once 256 events are waiting. Resubscribe, and use `query state` to catch up.
-- **Connections:** up to 16 can be open at once.
+- **Connections:** up to 16 can be open at once. A connection that hasn't sent its request line within 5 s is closed.
 
 ## Privacy
 
