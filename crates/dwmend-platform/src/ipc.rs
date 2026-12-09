@@ -23,7 +23,8 @@
 //! 2. Blocks on [`ConnectNamedPipe`] until a client opens it.
 //! 3. Hands the connection to its own thread and loops back to step 1.
 //!
-//! Each connection thread reads one line and forwards it onto the
+//! Each connection thread reads one line, dropping a client that sends none
+//! within 5 s, and forwards it onto the
 //! `Receiver<IpcRequest>` with a single-shot reply channel, then waits up to
 //! 5 s for the daemon's [`IpcReply`]. A line is written and the pipe closed;
 //! a stream is forwarded line by line until the daemon drops its sender or
@@ -37,7 +38,7 @@ use color_eyre::eyre::eyre;
 use crossbeam_channel::{Receiver, RecvTimeoutError, Sender, bounded, unbounded};
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_BROKEN_PIPE, ERROR_PIPE_CONNECTED, ERROR_PIPE_NOT_CONNECTED, GENERIC_READ,
     GENERIC_WRITE, GetLastError, HANDLE, HLOCAL, LocalFree,
@@ -69,6 +70,14 @@ pub const MAX_CONNECTIONS: u32 = 16;
 
 /// How often an idle stream checks that its client is still connected.
 const STREAM_LIVENESS_CHECK: Duration = Duration::from_secs(2);
+
+/// How long a client has to send its request line before the server drops
+/// the connection, so idle clients can't hold every slot.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// How often the server retries building the pipe's security descriptor
+/// after a failure.
+const ACL_RETRY: Duration = Duration::from_secs(5);
 
 /// One request line + a one-shot reply channel. The host (daemon) drains
 /// the receiver, builds a response, and sends it back through `reply`.
@@ -116,7 +125,7 @@ pub fn start() -> Result<Receiver<IpcRequest>> {
 /// previous client, so back-to-back script calls never spuriously fail.
 pub fn client_send(request: &str) -> Result<String> {
     let handle = client_open_and_send(request)?;
-    let response = read_line(handle).map(Option::unwrap_or_default);
+    let response = read_line(handle, None).map(Option::unwrap_or_default);
     // SAFETY: handle came from CreateFileW.
     let _ = unsafe { CloseHandle(handle) };
     response
@@ -128,7 +137,7 @@ pub fn client_send(request: &str) -> Result<String> {
 pub fn client_stream(request: &str, mut on_line: impl FnMut(&str) -> bool) -> Result<()> {
     let handle = client_open_and_send(request)?;
     let result = loop {
-        match read_line(handle) {
+        match read_line(handle, None) {
             Ok(Some(line)) => {
                 if !on_line(&line) {
                     break Ok(());
@@ -313,19 +322,26 @@ fn current_user_sid_string() -> Result<String> {
 fn run_server_thread() {
     tracing::info!(pipe = PIPE_NAME, "ipc server started");
 
-    // Build the owner-only security descriptor once. If this fails we
-    // fall back to NULL (default DACL: any same-user process can
-    // connect) and log a warning, so a Win32 quirk on some host can
-    // never block the daemon from booting — it just degrades to
-    // pre-Tier-2 behaviour.
-    let sd = match owner_only_security_descriptor() {
-        Ok(sd) => Some(sd),
-        Err(e) => {
-            tracing::warn!(error = %e,
-                "ipc: failed to build owner-only ACL; pipe will use default DACL");
-            None
+    // Build the owner-only security descriptor before creating any pipe.
+    // If that fails, serve nothing rather than fall back to the default
+    // DACL, and keep trying: DWMend runs on without IPC meanwhile.
+    let mut warned = false;
+    let sd = loop {
+        match owner_only_security_descriptor() {
+            Ok(sd) => break sd,
+            Err(e) => {
+                if !warned {
+                    warned = true;
+                    tracing::error!(error = %e,
+                        "ipc: failed to build the owner-only ACL; not serving the pipe until it can be built");
+                }
+                std::thread::sleep(ACL_RETRY);
+            }
         }
     };
+    if warned {
+        tracing::info!("ipc: owner-only ACL built; serving the pipe");
+    }
 
     loop {
         // With every slot taken, hold off creating the next instance:
@@ -333,7 +349,7 @@ fn run_server_thread() {
         while ACTIVE.load(Ordering::SeqCst) >= MAX_CONNECTIONS as usize {
             std::thread::sleep(Duration::from_millis(50));
         }
-        let pipe = match create_pipe(sd.as_ref()) {
+        let pipe = match create_pipe(&sd) {
             Ok(h) => h,
             Err(e) => {
                 tracing::error!(error = %e, "ipc: failed to create pipe; sleeping 1 s");
@@ -372,20 +388,18 @@ fn run_server_thread() {
     }
 }
 
-fn create_pipe(sd: Option<&SecurityDescriptor>) -> std::result::Result<HANDLE, String> {
+fn create_pipe(sd: &SecurityDescriptor) -> std::result::Result<HANDLE, String> {
     let name = wide(PIPE_NAME);
-    // Build a SECURITY_ATTRIBUTES referencing the descriptor when we
-    // have one. Kept on the stack: CreateNamedPipeW captures the
-    // descriptor into the kernel object, so the SA struct only needs
-    // to live for the duration of the call.
-    let sa = sd.map(|sd| SECURITY_ATTRIBUTES {
+    // Kept on the stack: CreateNamedPipeW captures the descriptor into the
+    // kernel object, so the SA struct only needs to live for the call.
+    let sa = SECURITY_ATTRIBUTES {
         nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
         lpSecurityDescriptor: sd.psd.0,
         bInheritHandle: false.into(),
-    });
+    };
     // SAFETY: name is a null-terminated UTF-16 string; other args are
-    // documented integer constants. `sa`, when present, points to a
-    // valid descriptor allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
+    // documented integer constants. `sa` points to a valid descriptor
+    // allocated by ConvertStringSecurityDescriptorToSecurityDescriptorW.
     let h = unsafe {
         CreateNamedPipeW(
             PCWSTR(name.as_ptr()),
@@ -396,7 +410,7 @@ fn create_pipe(sd: Option<&SecurityDescriptor>) -> std::result::Result<HANDLE, S
             4096,
             4096,
             0,
-            sa.as_ref().map(|x| x as *const _),
+            Some(&sa as *const _),
         )
     };
     if h.is_invalid() {
@@ -423,7 +437,7 @@ fn wait_for_client(pipe: HANDLE) -> std::result::Result<(), String> {
 
 /// Read one request, pass it to the daemon and write back its reply.
 fn serve_connection(pipe: HANDLE) {
-    let line = match read_line(pipe) {
+    let line = match read_line(pipe, Some(Instant::now() + REQUEST_TIMEOUT)) {
         Ok(Some(line)) => line,
         Ok(None) => String::new(),
         Err(e) => {
@@ -545,12 +559,18 @@ fn open_client_pipe(name: &[u16]) -> Result<HANDLE> {
 // ---- shared -----------------------------------------------------------------
 
 /// Read one line, without its line ending. `None` at the end of the stream
-/// when nothing more was read.
-fn read_line(h: HANDLE) -> Result<Option<String>> {
+/// when nothing more was read. With a `deadline`, a line that hasn't
+/// arrived by then is an error.
+fn read_line(h: HANDLE, deadline: Option<Instant>) -> Result<Option<String>> {
     let mut out = Vec::with_capacity(256);
     let mut buf = [0u8; 1];
     let mut got_any = false;
     loop {
+        if let Some(deadline) = deadline
+            && !wait_for_data(h, deadline)?
+        {
+            break; // the other end closed the pipe
+        }
         let mut got = 0u32;
         // SAFETY: buf is a valid mutable byte slice; got is a valid
         // out-param.
@@ -591,6 +611,55 @@ fn read_line(h: HANDLE) -> Result<Option<String>> {
         .map_err(|e| eyre!("non-UTF8 input: {e}"))
 }
 
+/// Wait until `h` has bytes to read: true once it does, false if the other
+/// end has closed the pipe, an error if `deadline` passes first. A blocking
+/// `ReadFile` on a synchronous pipe can't time out, so this polls.
+fn wait_for_data(h: HANDLE, deadline: Instant) -> Result<bool> {
+    loop {
+        let mut avail = 0u32;
+        // SAFETY: h is a valid pipe handle; a zero-size peek only reports
+        // how many bytes are waiting.
+        if unsafe { PeekNamedPipe(h, None, 0, None, Some(&mut avail), None) }.is_err() {
+            return Ok(false);
+        }
+        if avail > 0 {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Err(eyre!("no request within {} s", REQUEST_TIMEOUT.as_secs()));
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Pipes::CreatePipe;
+
+    #[test]
+    fn a_request_line_must_arrive_before_the_deadline() {
+        let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
+        // SAFETY: both out-params are valid; no security attributes.
+        unsafe { CreatePipe(&mut read, &mut write, None, 0) }.unwrap();
+
+        let soon = || Some(Instant::now() + Duration::from_millis(50));
+        assert!(read_line(read, soon()).is_err(), "nothing sent");
+
+        let mut written = 0u32;
+        // SAFETY: write is the pipe's write end; the buffer outlives the call.
+        unsafe { WriteFile(write, Some(b"ping\n"), Some(&mut written), None) }.unwrap();
+        assert_eq!(read_line(read, soon()).unwrap().as_deref(), Some("ping"));
+
+        // SAFETY: both handles came from CreatePipe.
+        unsafe {
+            let _ = CloseHandle(write);
+            assert_eq!(read_line(read, soon()).unwrap(), None, "closed");
+            let _ = CloseHandle(read);
+        }
+    }
 }
