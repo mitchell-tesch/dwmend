@@ -4,7 +4,7 @@ Handoff from the review and bug-fix session of 2026-12-03, for continuing in a f
 
 ## 1. Where things stand
 
-**Code state:** the bug-fix work (39 files) is committed as `f3b6e26` on `main`, on top of `505ae4e`. Each improvement since then lands as its own commit; batch 5 ends at `132dd73`, plus its docs commit, and batch 6 (packaging) at `25e2a4d`, plus its docs commit; batch 7 is under way (`4f3abd2` so far).
+**Code state:** the bug-fix work (39 files) is committed as `f3b6e26` on `main`, on top of `505ae4e`. Each improvement since then lands as its own commit; batch 5 ends at `132dd73`, plus its docs commit, and batch 6 (packaging) at `25e2a4d`, plus its docs commit; batch 7 is under way (`4f3abd2` so far); batch 8 (review fixes and #27, the Windows theme) is done.
 
 That commit fixes the ten bugs from the review and the problems found while fixing them:
 
@@ -199,6 +199,17 @@ Found:
 Found while writing it:
 - **WinForms `ShowDialog` ends when DWMend hides the dialog:** a modal form's loop returns once the form is hidden, so the test window's process exited as soon as its rule moved it to workspace 9. `Application.Run` keeps it alive. Apps that use modal dialogs as their main window would do the same. That's a WinForms trait, not a DWMend bug.
 - **PowerShell's `-match` ignores case:** "config reloaded" also matched the toast's "Config reloaded", which looked like a double reload. The script matches `daemon: config reloaded`.
+
+**Batch 8 (review fixes and theme), 2026-12-09, on machine A:** a repository review found six issues, fixed as four commits (`98cbd85`, `8cb9aaa`, `0c7fb99`, `2c916d5`), and #27 (follow the Windows theme) was added for 0.3.0. Each design was agreed before coding. Checks: fmt, clippy and tests (now 168 + 51 + 17) passed, as did `cargo +1.91 check --locked`. #27 had a code review, which found two bugs, both fixed before the commit: a single-colour accent on an accent-coloured taskbar made the bar, pill and PAUSED text one colour, and the shipped config's colour examples were the old defaults that migration clears.
+- **Review fixes:**
+  - **Recovery:** if Windows refuses to show a window, it still counts as hidden, and quitting keeps it in the snapshot instead of deleting the snapshot. A failed write before a hide is retried once; if that fails too, the window is hidden anyway and a one-time warning toast is shown (decided).
+  - **IPC:** a connection that sends no request line within 5 s is dropped (`read_line` with a deadline, polling `PeekNamedPipe`), so idle clients can't hold all 16 slots. If the owner-only ACL can't be built, the pipe isn't served until it can be, retrying every 5 s, instead of falling back to the default DACL (decided).
+  - **Config:** out-of-range sizes are clamped at parse and reported as config problems (decided): `gap` 0–200, `outer_gap_*` −200–500, `workspace_count` 1–50, `border_width` 0–50, `corner_radius` 0–100, `bar.height` 16–200, peek cells up to 4000, and a NaN or infinite peek ratio falls back to its default.
+  - **README:** an upgrade doesn't restart DWMend, and v0.2.1 must be quit before upgrading (batch 6's finding). The release notes still need to say so.
+- **Live checks:**
+  - `scripts\smoke.ps1` passed all 30 checks after the review fixes (`registered=44 failed=0` on this machine now).
+  - #27 in a temp `DWMEND_HOME`, sampling the bar's pixels: with the system theme (dark, gold accent), the bar was `#1C1C1C` with the pill `#FCEA27` (accent light 2). `mode = "light"` gave `#F3F3F3` with `#725A02` (dark 1), and `accent = "#0000FF"` gave a `#0000FF` pill, each applied on reload. A `WM_SETTINGCHANGE("ImmersiveColorSet")` broadcast with nothing changed reached the daemon and changed nothing.
+- **Not yet verified:** a real change of mode, accent, accent-on-taskbar or high contrast in Settings while DWMend runs (the code path is checked with a broadcast, and the colours are unit-tested); light mode with toasts and peek on screen.
 
 **Not yet verified:**
 - The Notepad fallback for "Open Config File" (Q9). It needs a machine where nothing handles `.toml`, VS Code included. Machine B has VS Code too.
@@ -401,6 +412,20 @@ Fix:
   - The daemon sets the watched window at the top of each main-loop iteration from `wm.focused_window` (none while paused): one choke point instead of the ~15 places focus changes. The handler re-checks focus, so a stale value is harmless.
   - The border follows a drag live (decided 2026-12-04) instead of hiding; the drop still retiles or keeps the float.
   - On a side where the window reaches its monitor's work area (maximised, or a tile with no gap) the ring is pulled inside the window, so it never spills onto the neighbouring monitor (`ring_bounds` in [focus_border.rs](../crates/dwmend-platform/src/focus_border.rs), with unit tests). A window already hanging off the monitor is left alone. Uses the new `monitor::rects_for`.
+
+**#27 Follow the Windows theme (M). Done** (batch 8, for 0.3.0). The bar, border, toasts and peek had a fixed dark palette with a sky-blue accent, whatever the Windows theme.
+- **As built** (design agreed 2026-12-09; every recommendation accepted):
+  - **Reading:** [theme.rs (platform)](../crates/dwmend-platform/src/theme.rs) reads `SystemUsesLightTheme` (the taskbar's mode) and `ColorPrevalence` from `Themes\Personalize`, and the accent shades from `Explorer\Accent\AccentPalette`. If the palette is missing it falls back to DWM's `AccentColor`, with shades blended towards white and black (`from_base`), then to Windows' default blue. High contrast is read with `SPI_GETHIGHCONTRAST` and `GetSysColor`.
+  - **Resolving:** [theme.rs](../crates/dwmend/src/theme.rs) `resolve(config, system)` is pure and unit-tested:
+    - Dark mode uses accent light 2 and light mode dark 1, as Windows does.
+    - The bar takes the taskbar's tone (`#1C1C1C` / `#F3F3F3`), or accent dark 2 of the system palette when "Show accent colour on Start and taskbar" is on in dark mode.
+    - Peek uses the flyout surface (`#2C2C2C` / `#F9F9F9`). The border, the pill, the outline of a workspace on another monitor, peek's highlight and info toasts use the accent; warn and error stay amber and red.
+    - Text on an accent fill is black or white by brightness.
+    - High contrast uses its system colours everywhere.
+  - **Config:** new `[theme]` with `mode = "system" | "dark" | "light"` and `accent = "system" | "#RRGGBB"` (a configured accent is used as-is, without shades). Every colour key defaults to empty, meaning "follow the theme", and a set one always wins. Bad `theme.accent` values are config problems.
+  - **Migration** (decided): a colour equal to its v0.2 shipped default is cleared at parse (`forget_v02_default_colors`), because v0.2 wrote the full config, colours included, on first run. The shipped config's commented examples avoid those values, and a test uncomments them to check they take effect.
+  - **Live updates:** the display-change window turns `WM_SETTINGCHANGE("ImmersiveColorSet")`, `SPI_SETHIGHCONTRAST`, `WM_SYSCOLORCHANGE` and `WM_DWMCOLORIZATIONCOLORCHANGED` into `DisplayEvent::ThemeChanged`. The daemon re-resolves with the current config (kept across reloads) and applies the palette only when it changed.
+  - **Not done** (decided): an acrylic or Mica backdrop for the bar. GDI can't draw text over a DWM backdrop, so it needs Direct2D/DirectWrite.
 
 ### B. Configuration and feedback
 
@@ -666,5 +691,7 @@ No security advisories affected the lockfile at review time. The `cargo deny` or
    - Done: toast logging, `DWMEND_HOME` and `scripts/smoke.ps1` (see section 1).
    - Next: the remaining live checks in section 1's "Not yet verified" list that machine A can do, then platform crate tests.
    - Still owed: the machine B checks, and the `RegisterApplicationRestart` idea in 5F if wanted.
+9. ~~**Batch 8, review fixes and #27 (follow the Windows theme).**~~ Done on 2026-12-09 (see section 1).
+10. **Release 0.3.0:** bump the version, write release notes (including the v0.2.1 upgrade caveat and the colour migration), tag, then the winget first submission (see 5F).
 
 After each batch, run fmt, clippy and the tests, do a live check with the commands in section 2, and update the README and [assets/config.toml](../assets/config.toml) for any new option or action.
