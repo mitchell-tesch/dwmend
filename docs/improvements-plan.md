@@ -241,7 +241,10 @@ cargo build --workspace --release   # quit the daemon first: Windows locks the r
 .\scripts\build-msi.ps1 -AcceptEula # MSI into target\wix\; needs the .NET 8+ SDK; -Version 0.2.9 for upgrade tests
 .\scripts\smoke.ps1 -StopRunning    # live smoke test of target\release in a temp DWMEND_HOME (-KeepHome keeps its log)
 .\scripts\update-scoop-manifest.ps1 -Tag v0.3.0   # rewrite bucket\dwmend.json (the release workflow does this)
+.\scripts\release-notes.ps1 -Version 0.3.0        # print a version's CHANGELOG.md section (the release body)
 ```
+
+**Releasing:** add a `## [x.y.z]` section to [CHANGELOG.md](../CHANGELOG.md) (with "Before you upgrade" notes when needed), bump `version` in [Cargo.toml](../Cargo.toml) and run `cargo update --workspace`, run the checks above plus the smoke test, push `main` and wait for CI, then push the `vx.y.z` tag. The release workflow fails early if the changelog has no section for the tag.
 
 **Running it live**
 - **Starting it:** `target\release\dwmend.exe` starts the daemon in the background. `dwmendc.exe` with no arguments runs it in the foreground with live logs. Set `RUST_LOG=debug` for more detail.
@@ -712,6 +715,8 @@ No security advisories affected the lockfile at review time. The `cargo deny` or
    - Next: the remaining live checks in section 1's "Not yet verified" list that machine A can do, then platform crate tests.
    - Still owed: the machine B checks, and the `RegisterApplicationRestart` idea in 5F if wanted.
 9. ~~**Batch 8, review fixes, #27 (follow the Windows theme) and #28 (more on the bar).**~~ Done on 2026-12-09 (see section 1 and 5A).
-10. **Release 0.3.0:** bump the version, write release notes (including the v0.2.1 upgrade caveat and the colour migration), tag, then the winget first submission (see 5F).
+10. **Release 0.3.0** (2026-12-09): version bumped, [CHANGELOG.md](../CHANGELOG.md) started (the release workflow now publishes the tag's section as the release body via [scripts/release-notes.ps1](../scripts/release-notes.ps1)), `serde_json` updated to 1.0.157 for RUSTSEC-2026-0649/0650/0659 and the yanked `serde` 1.0.229 replaced. Pre-release checks passed: fmt, clippy, tests (171 + 51 + 19), `cargo +1.91 check`, `cargo deny check`, the MSI build, and the smoke test.
+    - **Flaky smoke check:** in 1 of 4 runs, "the clean quit shows the test window" failed while the other 29 checks passed; the run's logs were deleted before they could be compared. In that last session the test window should already be visible (the broken-config start has no rule pinning it), so suspect the window closing or a timing issue in the script rather than the quit path. Rerun with `-KeepHome` when it recurs.
+    - **Owed by the maintainer:** the first winget submission and the `WINGET_TOKEN` secret (see 5F).
 
 After each batch, run fmt, clippy and the tests, do a live check with the commands in section 2, and update the README and [assets/config.toml](../assets/config.toml) for any new option or action.

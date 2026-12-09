@@ -36,9 +36,9 @@ A lightweight (and opinionated) tiling window manager for Windows 11, inspired b
 
 ## Install
 
-Every option is per-user. None of them needs administrator rights.
+Every option is per-user. None of them needs administrator rights. See [CHANGELOG.md](CHANGELOG.md) for what's changed in each release, and what to do before upgrading.
 
-**winget** (from the first release after v0.2.1):
+**winget** (from v0.3.0, once it's in the winget catalogue):
 
 ```pwsh
 winget install MitchellTesch.DWMend

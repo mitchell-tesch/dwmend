@@ -64,6 +64,13 @@ jobs:
           }
           Write-Host "Tag $tag matches Cargo.toml"
 
+      # The release body is this version's CHANGELOG.md section, above the
+      # generated "what's changed" list. Fails here, before the build, if
+      # the changelog has no section for the tag.
+      - name: Release notes from CHANGELOG.md
+        shell: pwsh
+        run: .\scripts\release-notes.ps1 -Version '${{ github.ref_name }}' -OutFile release-notes.md
+
       # Belt-and-braces: only ship a release if the test suite is green
       # on this exact commit. CI on `main` should already have run, but
       # tags can be applied to any commit and we don't want to discover
@@ -136,8 +143,9 @@ jobs:
             artifacts/dwmend.msi
             artifacts/dwmend.msi.sha256
             artifacts/dwmend.config.example.toml
-          # Auto-populate the release body with a "what's changed"
-          # section derived from PR titles since the previous tag.
+          # The CHANGELOG.md section comes first; "what's changed" from PR
+          # titles since the previous tag is appended after it.
+          body_path: release-notes.md
           generate_release_notes: true
           # Tags containing a hyphen (`v0.3.0-rc.1`, `-beta`, `-alpha`)
           # are treated as pre-releases so they don't show up as the
