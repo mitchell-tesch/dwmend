@@ -1,5 +1,5 @@
 {
-  "version": "0.2.1",
+  "version": "0.3.0",
   "description": "Tiling window manager for Windows 11",
   "homepage": "https://github.com/mitchell-tesch/dwmend",
   "license": "MIT",
@@ -11,10 +11,12 @@
   "architecture": {
     "64bit": {
       "url": [
-        "https://github.com/mitchell-tesch/dwmend/releases/download/v0.2.1/dwmend.exe"
+        "https://github.com/mitchell-tesch/dwmend/releases/download/v0.3.0/dwmend.exe",
+        "https://github.com/mitchell-tesch/dwmend/releases/download/v0.3.0/dwmendc.exe"
       ],
       "hash": [
-        "3a1efecfbeed1d94794fa6ea75a38cb7b558a49dd3d2901cad21c716071d9f0f"
+        "2385d2ec872b1383aa9cbf6a9bf9b3c6a82d0abb8e7d7f360d5ff0a266cd3143",
+        "5007cae07a07979d6e4f4835c104fc9e68e202c6655a97cac6ccce3cd0e7b48e"
       ]
     }
   },
@@ -23,6 +25,7 @@
     "    Start-Process \"$dir\\dwmend.exe\" -ArgumentList 'autostart', 'disable', '--if-this' -Wait",
     "}"
   ],
+  "bin": "dwmendc.exe",
   "shortcuts": [
     [
       "dwmend.exe",
