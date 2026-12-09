@@ -102,6 +102,9 @@ pub struct WindowManager {
     pub snapshot_ahead: bool,
     /// The windows the snapshot on disk lists, sorted.
     recorded_hidden: Vec<isize>,
+    /// A write ahead of a hide has failed and the user has been warned, so
+    /// later failures are only logged.
+    snapshot_failure_shown: bool,
 }
 
 impl WindowManager {
@@ -162,6 +165,7 @@ impl WindowManager {
             deferred_retiles: None,
             snapshot_ahead: false,
             recorded_hidden: Vec::new(),
+            snapshot_failure_shown: false,
         })
     }
 

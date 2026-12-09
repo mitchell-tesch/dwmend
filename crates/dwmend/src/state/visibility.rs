@@ -31,9 +31,30 @@ impl WindowManager {
         all.extend(ids.iter().map(|id| id.0));
         all.sort_unstable();
         all.dedup();
-        match crate::recovery::save_ahead(&all) {
+        // One retry rides out a brief lock on the file (antivirus, sync
+        // clients). If that fails too the windows are hidden anyway: the
+        // periodic snapshot after this command will try again, so they're
+        // only lost if DWMend also dies before then.
+        let result = crate::recovery::save_ahead(&all).or_else(|e| {
+            tracing::debug!(error = %e, "recovery snapshot write failed; retrying");
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            crate::recovery::save_ahead(&all)
+        });
+        match result {
             Ok(()) => self.recorded_hidden = all,
-            Err(e) => tracing::warn!(error = %e, "recovery snapshot write failed"),
+            Err(e) => {
+                tracing::warn!(error = %e, "recovery snapshot write failed");
+                if !self.snapshot_failure_shown {
+                    self.snapshot_failure_shown = true;
+                    crate::ui::toast::show(
+                        crate::ui::toast::ToastLevel::Warn,
+                        format!(
+                            "Couldn't save the list of hidden windows, so a crash might \
+                             leave some hidden: {e}"
+                        ),
+                    );
+                }
+            }
         }
     }
 
@@ -68,7 +89,9 @@ impl WindowManager {
         }
     }
 
-    /// Show a window DWMend hid, without activating it. No-op otherwise.
+    /// Show a window DWMend hid, without activating it. No-op otherwise. If
+    /// Windows refuses, the window still counts as hidden by DWMend, so it
+    /// stays in the crash-recovery snapshot.
     pub(super) fn show_managed(&mut self, id: WindowId) {
         let Some(mw) = self.windows.get_mut(&id) else {
             return;
@@ -80,6 +103,8 @@ impl WindowManager {
         mw.expect_echo(true, Instant::now());
         if let Err(e) = dwmend_platform::window::Window(id.0).show() {
             tracing::warn!(hwnd = format!("{:#x}", id.0), error = %e, "show failed");
+            mw.hidden_by_us = true;
+            mw.pending_echoes.pop_back();
         }
     }
 
@@ -134,5 +159,58 @@ impl WindowManager {
         // Covers floating windows too, which the tree can't focus.
         self.focus_window(id);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::ids::{WindowId, WorkspaceId};
+    use crate::state::{AlreadyVisibleBehaviour, Gaps, WindowManager};
+    use crate::window::{Fullscreen, ManagedWindow, WindowMode};
+    use dwmend_platform::Rect;
+    use dwmend_platform::monitor::MonitorInfo;
+    use std::collections::VecDeque;
+    use std::time::Instant;
+
+    #[test]
+    fn a_window_windows_refuses_to_show_stays_in_the_snapshot() {
+        let bounds = Rect::new(0, 0, 1920, 1080);
+        let monitor = MonitorInfo {
+            hmonitor: 1,
+            stable_id: "M1".into(),
+            friendly_name: String::new(),
+            bounds,
+            work_area: bounds,
+            dpi: 96,
+            primary: true,
+        };
+        let mut wm = WindowManager::new(
+            vec![monitor],
+            2,
+            Gaps::default(),
+            AlreadyVisibleBehaviour::Swap,
+        )
+        .unwrap();
+        // Not a real window handle, so ShowWindowAsync fails.
+        let id = WindowId(0x7FFF_FFF0);
+        wm.windows.insert(
+            id,
+            ManagedWindow {
+                id,
+                workspace: WorkspaceId(2),
+                mode: WindowMode::Tiled,
+                title: String::new(),
+                class: String::new(),
+                exe_name: String::new(),
+                hidden_by_us: true,
+                pending_echoes: VecDeque::new(),
+                admitted_at: Instant::now(),
+                rule_matched: false,
+                fullscreen: Fullscreen::No,
+            },
+        );
+        wm.restore_all_managed_windows();
+        assert_eq!(wm.hidden_window_ids(), [id.0]);
+        assert!(wm.windows[&id].pending_echoes.is_empty());
     }
 }

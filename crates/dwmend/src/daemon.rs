@@ -839,10 +839,11 @@ pub fn run_daemon() -> Result<()> {
     // ---- shutdown --------------------------------------------------------
     tracing::info!("restoring visibility of all managed windows");
     broadcast::close_all();
-    {
+    let still_hidden = {
         let mut wm = wm.lock();
         wm.restore_all_managed_windows();
-    }
+        wm.hidden_window_ids()
+    };
     dwmend_platform::focus_border::stop();
     dwmend_platform::focus_sink::stop();
     ui::bar::stop();
@@ -858,7 +859,19 @@ pub fn run_daemon() -> Result<()> {
     if let Some(mut w) = recovery_writer {
         w.shutdown();
     }
-    let _ = recovery::clear();
+    if still_hidden.is_empty() {
+        let _ = recovery::clear();
+    } else {
+        // Windows refused to show some windows. Leave them in the snapshot,
+        // so the next start (or `dwmend restore`) shows them.
+        tracing::warn!(
+            count = still_hidden.len(),
+            "some windows couldn't be shown; keeping them in the recovery snapshot"
+        );
+        if let Err(e) = recovery::save_ahead(&still_hidden) {
+            tracing::warn!(error = %e, "recovery snapshot write failed");
+        }
+    }
     dwmend_platform::shutdown::cleanup_finished();
     tracing::info!("DWMend exited cleanly");
     Ok(())
