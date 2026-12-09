@@ -41,6 +41,10 @@ pub struct Config {
     /// for messages. Filled in by [`Config::parse`].
     #[serde(skip)]
     pub unknown_keys: Vec<String>,
+    /// Sizes outside their allowed range, which [`Config::parse`] clamped,
+    /// described for messages.
+    #[serde(skip)]
+    pub out_of_range: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -146,7 +150,7 @@ impl Default for General {
 #[derive(Debug, Deserialize, Clone)]
 #[serde(default)]
 pub struct Bar {
-    /// Bar height in pixels. Values <16 are clamped so text stays readable.
+    /// Bar height in pixels, 16 to 200.
     pub height: i32,
     /// Show the app icon at the very left of the bar.
     pub show_icon: bool,
@@ -488,7 +492,71 @@ impl Config {
         // binding.
         crate::hotkey::parse_modifiers(&cfg.general.modifier)
             .map_err(|e| format!("[general] mod: {e}"))?;
+        cfg.clamp_sizes();
         Ok(cfg)
+    }
+
+    /// Pull every size into a range DWMend can lay out, so a typo such as
+    /// `gap = 80000` can't overflow the layout maths or hang peek, and list
+    /// each one changed in [`Config::out_of_range`].
+    fn clamp_sizes(&mut self) {
+        let found = &mut self.out_of_range;
+        let g = &mut self.general;
+        clamp_setting(found, "general.gap", &mut g.gap, 0, 200);
+        clamp_setting(
+            found,
+            "general.outer_gap_top",
+            &mut g.outer_gap_top,
+            -200,
+            500,
+        );
+        clamp_setting(
+            found,
+            "general.outer_gap_right",
+            &mut g.outer_gap_right,
+            -200,
+            500,
+        );
+        clamp_setting(
+            found,
+            "general.outer_gap_bottom",
+            &mut g.outer_gap_bottom,
+            -200,
+            500,
+        );
+        clamp_setting(
+            found,
+            "general.outer_gap_left",
+            &mut g.outer_gap_left,
+            -200,
+            500,
+        );
+        clamp_setting(
+            found,
+            "general.workspace_count",
+            &mut g.workspace_count,
+            1,
+            50,
+        );
+        clamp_setting(found, "general.border_width", &mut g.border_width, 0, 50);
+        clamp_setting(found, "general.corner_radius", &mut g.corner_radius, 0, 100);
+        clamp_setting(found, "bar.height", &mut self.bar.height, 16, 200);
+        let p = &mut self.peek;
+        let defaults = Peek::default();
+        finite_setting(
+            found,
+            "peek.width_ratio",
+            &mut p.width_ratio,
+            defaults.width_ratio,
+        );
+        finite_setting(
+            found,
+            "peek.cell_aspect",
+            &mut p.cell_aspect,
+            defaults.cell_aspect,
+        );
+        clamp_setting(found, "peek.cell_min_w", &mut p.cell_min_w, 0, 4000);
+        clamp_setting(found, "peek.cell_max_w", &mut p.cell_max_w, 0, 4000);
     }
 
     /// Everything wrong with the config that DWMend works around rather
@@ -499,6 +567,7 @@ impl Config {
     /// loads.
     pub fn problems(&self) -> Vec<String> {
         let mut problems = self.unknown_keys.clone();
+        problems.extend(self.out_of_range.iter().cloned());
         if let Err(e) = self.compile_rules() {
             problems.push(format!("rules: {e}"));
         }
@@ -627,6 +696,36 @@ impl Config {
             });
         }
         Ok(out)
+    }
+}
+
+/// Clamp `value` into `min..=max`, describing the change in `found`.
+fn clamp_setting<T: PartialOrd + Copy + std::fmt::Display>(
+    found: &mut Vec<String>,
+    name: &str,
+    value: &mut T,
+    min: T,
+    max: T,
+) {
+    let clamped = if *value < min {
+        min
+    } else if *value > max {
+        max
+    } else {
+        return;
+    };
+    found.push(format!(
+        "{name} = {value} is out of range ({min} to {max}); using {clamped}"
+    ));
+    *value = clamped;
+}
+
+/// Replace a NaN or infinite `value` with `default`, describing the change
+/// in `found`.
+fn finite_setting(found: &mut Vec<String>, name: &str, value: &mut f32, default: f32) {
+    if !value.is_finite() {
+        found.push(format!("{name} = {value} isn't a number; using {default}"));
+        *value = default;
     }
 }
 
@@ -964,6 +1063,40 @@ mod tests {
             problems[2].starts_with("general.focused_border_color"),
             "{}",
             problems[2]
+        );
+    }
+
+    #[test]
+    fn out_of_range_sizes_are_clamped_and_reported() {
+        let cfg = Config::parse(
+            r#"
+            [general]
+            gap = 80000
+            outer_gap_left = -8
+            workspace_count = 0
+            [bar]
+            height = 5
+            [peek]
+            width_ratio = nan
+            cell_max_w = 2147483647
+            "#,
+        )
+        .unwrap();
+        assert_eq!(cfg.general.gap, 200);
+        assert_eq!(cfg.general.outer_gap_left, -8);
+        assert_eq!(cfg.general.workspace_count, 1);
+        assert_eq!(cfg.bar.height, 16);
+        assert_eq!(cfg.peek.width_ratio, Peek::default().width_ratio);
+        assert_eq!(cfg.peek.cell_max_w, 4000);
+        assert_eq!(
+            cfg.problems(),
+            [
+                "general.gap = 80000 is out of range (0 to 200); using 200",
+                "general.workspace_count = 0 is out of range (1 to 50); using 1",
+                "bar.height = 5 is out of range (16 to 200); using 16",
+                "peek.width_ratio = NaN isn't a number; using 0.8",
+                "peek.cell_max_w = 2147483647 is out of range (0 to 4000); using 4000",
+            ]
         );
     }
 
